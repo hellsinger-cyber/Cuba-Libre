@@ -113,7 +113,7 @@ pub(super) fn prioritize(before: &mut [Wanted], room: usize, order: &str) -> usi
 // each). A mesh/pixel pair is not sufficient: two have three render variants.
 // The first stage id only avoids serializing the rest of the catalog on startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11 }
+pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16 }
 
 impl WarmSet {
     pub(super) fn targets(self) -> &'static [(u64, Name)] {
@@ -126,12 +126,23 @@ impl WarmSet {
             Self::R18 => &SLOW[..71],
             Self::R19 => &SLOW[..82],
             Self::R21 => &SLOW[..87],
-            Self::Cuba11 => &SLOW,
+            Self::Cuba11 => &SLOW[..88],
+            Self::Cuba16 => &SLOW,
+        }
+    }
+
+    // Only allow new draws into slots after all previous priorities fit.
+    // A hit in local history must not pre-empt one found later in the catalog.
+    fn within(self, room: usize) -> &'static [(u64, Name)] {
+        match self {
+            Self::Cuba11 | Self::Cuba16 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
+            Self::Cuba16 => &SLOW[..room.min(SLOW.len())],
+            _ => self.targets(),
         }
     }
 }
 
-const SLOW: [(u64, Name); 88] = [
+const SLOW: [(u64, Name); 92] = [
     (0x177fdca597643074, 0xf4d8d837caacd5075a46e418e552e8bd),
     (0xc31b9984b7fa1ab1, 0xb72c12bba2c4e0a5fd4357c66debff09),
     (0x8ad7dd4e65fd5d29, 0xb96b8929c9778be9c574da9aeddc7aec),
@@ -237,6 +248,13 @@ const SLOW: [(u64, Name); 88] = [
     // Cuba Libre 1.1: R21 frame 11326, 126 ms for this cached draw at
     // 1440p Ultra Quality. Pixel fa73ce5d24d92fbe is part of the full key.
     (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885),
+    // v1.5.0, 1440p Ultra Quality: draws waited 751, 64, 21 and 20 ms
+    // for cached programs. The log shows Made::name (full non-quad draw
+    // key). The driver-specific disk names are resolved at startup.
+    (0xbc9c0ca1767c0b70, 0xcc0223b20691ed8af21cf1a75b4f7432),
+    (0x51536875960f1836, 0x1ebc9b15b828a84d3373a9dfcc7bc4d8),
+    (0x7e1f8fc4a83650d0, 0xfd9978dce05c3d17c1ed90f923b2a49f),
+    (0x5a628084114db2b9, 0xd416f262939a382d740e859cc1c7baea),
 ];
 
 fn slow_slot(p: &Pipeline, targets: &[(u64, Name)]) -> Option<usize> {
@@ -254,13 +272,7 @@ pub(super) fn protect<'a>(
     set: WarmSet, mut cached: impl FnMut(&Pipeline) -> bool,
 ) -> (usize, usize) {
     if room == 0 { return (0, 0) }
-    // With a reduced quota, even a local Cuba11 hit must not pre-empt
-    // a previous priority that still needs to be found in the catalog.
-    let targets = if set == WarmSet::Cuba11 && room < SLOW.len() {
-        WarmSet::R21.targets()
-    } else {
-        set.targets()
-    };
+    let targets = set.within(room);
     let mut have = [false; SLOW.len()];
     let have = &mut have[..targets.len()];
     let mut selected = Vec::with_capacity(SLOW.len());
@@ -615,6 +627,32 @@ mod tests {
         assert_eq!(all.len(), 88);
         assert_eq!(all[87], (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885));
         assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn v16_protects_1440p_draws_only_within_the_original_quota() {
+        let all = WarmSet::Cuba16.targets();
+        assert_eq!(all.len(), 92);
+        assert_eq!(&all[..88], WarmSet::Cuba11.targets());
+        assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+        assert_eq!(WarmSet::Cuba16.within(87), WarmSet::R21.targets());
+        for room in 88..=92 {
+            assert_eq!(WarmSet::Cuba16.within(room), &all[..room]);
+        }
+        assert_eq!(WarmSet::Cuba16.within(6144), all);
+        assert_eq!(all[88], (0xbc9c0ca1767c0b70, 0xcc0223b20691ed8af21cf1a75b4f7432));
+    }
+
+    #[test]
+    fn v16_matching_mesh_and_pixel_cannot_promote_a_different_draw() {
+        let mut other = of(&pair(1, 0x6a4f8d02a173232f));
+        other.vertex = None;
+        other.mesh = Some(0xbc9c0ca1767c0b70);
+        let mut before = vec![(other.clone(), false), (other.clone(), true)];
+        let old = before.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let catalog = [other];
+        assert_eq!(protect(&mut before, 6144, &catalog, WarmSet::Cuba16, |_| panic!("unexpected disk probe")), (0, 0));
+        assert_eq!(before.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>(), old);
     }
 
     #[test]

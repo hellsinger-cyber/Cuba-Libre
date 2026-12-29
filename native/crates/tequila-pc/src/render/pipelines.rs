@@ -2990,6 +2990,12 @@ pub(crate) mod tests {
         check_disk_variants(WarmSet::Cuba11);
     }
 
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v16_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba16);
+    }
+
     fn check_disk_variants(set: WarmSet) {
         use crate::render::ahead::{self, OFTEN, Wanted, name_of};
         use std::collections::HashSet;
@@ -3014,7 +3020,7 @@ pub(crate) mod tests {
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::with(&device, pack, 0, Some(read_only)).unwrap();
         let mut catalog = crate::render::created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
-        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11) {
+        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16) {
             // The final state was first seen on this PC. Use the same supplementary
             // catalog as startup, including it when testing an aged out history.
             catalog.extend(crate::render::created::pipelines(&root.join("Profile/cache/pipelines/pc/created.bin")).unwrap());
@@ -3030,6 +3036,7 @@ pub(crate) mod tests {
             let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
             assert_eq!(ids(&wanted), targets.iter().map(|&(_, id)| id).collect::<Vec<_>>());
             let previous = match set {
+                WarmSet::Cuba16 => WarmSet::Cuba11,
                 WarmSet::Cuba11 => WarmSet::R21,
                 WarmSet::R21 => WarmSet::R19,
                 WarmSet::R19 => WarmSet::R18,
@@ -3039,9 +3046,14 @@ pub(crate) mod tests {
                 WarmSet::R13 => WarmSet::R12,
                 _ => WarmSet::R11,
             };
-            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11) {
+            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16) {
                 let kept = previous.targets().len();
-                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba11 { &[
+                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba16 { &[
+                    (false, Some(0x6a4f8d02a173232f)),
+                    (false, None),
+                    (false, Some(0xdf70f8309d12bc6f)),
+                    (false, Some(0x76109306a6aee75d)),
+                ] } else if set == WarmSet::Cuba11 { &[
                     (false, Some(0xfa73ce5d24d92fbe)),
                 ] } else if set == WarmSet::R21 { &[
                     (false, Some(0xab52ebe4db8f2091)),
@@ -3182,6 +3194,28 @@ pub(crate) mod tests {
             let mut old = local.clone();
             assert_eq!(ahead::protect(&mut old, room, &catalog, previous, cached), (previous.targets().len(), 0));
             let original = ids(&old);
+            if set == WarmSet::Cuba16 {
+                // Force the four measured waits past the cut and recover one
+                // only from the catalog. No change to the user's real history.
+                let kept = previous.targets().len();
+                let new = &targets[kept..];
+                let mut aged = old.clone();
+                aged.retain(|(p, q)| !new.iter().any(|&(_, id)| id == name_of(p, *q)));
+                assert_eq!(aged.len() + new.len(), count);
+                assert!(aged.len() >= room);
+                aged.extend_from_slice(&wanted[kept + 1..]);
+                assert_eq!(ahead::protect(&mut aged, room, &catalog, set, cached), (n, 1));
+                assert_eq!(ids(&aged[..n]), ids(&wanted));
+                assert_eq!(ids(&aged).into_iter().collect::<HashSet<_>>().len(), count);
+                let mut partial = old.clone();
+                assert_eq!(ahead::protect(&mut partial, kept, &catalog, set, cached), (kept, 0));
+                assert_eq!(ids(&partial), original);
+                let mut rejected = old.clone();
+                let allow_old = |p: &Pipeline| name_of(p, false) != new[0].1 && cached(p);
+                assert_eq!(ahead::protect(&mut rejected, room, &catalog, set, allow_old), (n - 1, 0));
+                assert_eq!(ids(&rejected[..kept]), ids(&wanted[..kept]));
+                assert_eq!(ids(&rejected[kept..n - 1]), ids(&wanted[kept + 1..]));
+            }
             let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).unwrap() + 1).collect();
             assert_eq!(ahead::protect(&mut local, room, &catalog, set, cached), (n, 0));
             assert_eq!(ids(&local[..n]), ids(&wanted));
