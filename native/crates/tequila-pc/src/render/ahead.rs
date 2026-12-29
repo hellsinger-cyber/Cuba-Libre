@@ -113,7 +113,7 @@ pub(super) fn prioritize(before: &mut [Wanted], room: usize, order: &str) -> usi
 // each). A mesh/pixel pair is not sufficient: two have three render variants.
 // The first stage id only avoids serializing the rest of the catalog on startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18 }
+pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20 }
 
 impl WarmSet {
     pub(super) fn targets(self) -> &'static [(u64, Name)] {
@@ -128,7 +128,8 @@ impl WarmSet {
             Self::R21 => &SLOW[..87],
             Self::Cuba11 => &SLOW[..88],
             Self::Cuba16 => &SLOW[..92],
-            Self::Cuba18 => &SLOW,
+            Self::Cuba18 => &SLOW[..96],
+            Self::Cuba20 => &SLOW,
         }
     }
 
@@ -136,15 +137,15 @@ impl WarmSet {
     // A hit in local history must not pre-empt one found later in the catalog.
     fn within(self, room: usize) -> &'static [(u64, Name)] {
         match self {
-            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
-            Self::Cuba16 | Self::Cuba18 => &SLOW[..room.min(self.targets().len())],
+            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
+            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 => &SLOW[..room.min(self.targets().len())],
             _ => self.targets(),
         }
     }
 }
 
 const QUAD_DRAW: (u64, Name) = (0x9f8bed86647076d8, 0x710cf35003464fae3c10864b715ac653);
-const SLOW: [(u64, Name); 96] = [
+const SLOW: [(u64, Name); 102] = [
     (0x177fdca597643074, 0xf4d8d837caacd5075a46e418e552e8bd),
     (0xc31b9984b7fa1ab1, 0xb72c12bba2c4e0a5fd4357c66debff09),
     (0x8ad7dd4e65fd5d29, 0xb96b8929c9778be9c574da9aeddc7aec),
@@ -263,6 +264,15 @@ const SLOW: [(u64, Name); 96] = [
     (0x6b9753cb8ebb9962, 0x677f19a30018e856d9dd1a77d0a17ba7),
     (0x9f8bed86647076d8, 0x0e9347800b294ed5d030b90303937c4c),
     QUAD_DRAW,
+    // v1.9.0 mission and highway: 202, 201, 136, 127, 121 and 26 ms
+    // waiting on cached draws. Exact non-quad names, including both
+    // pixel programs of the ba02 mesh. Do not grow the startup quota.
+    (0x78683826ba8dd8a6, 0x7f04460db9fb2d9569e8c23065057bcc),
+    (0x50b9f962f6621bf3, 0x22b7df55fe9e159fbdf98e3ea579d040),
+    (0xba02be123eaf8227, 0xdefafaad398a3ec7b42e9d4b81f06929),
+    (0xba02be123eaf8227, 0xe8b5cd9ae21bd301bad8a119621d0875),
+    (0x4c1bea621471c197, 0xa05eaa728d72afcb07e940633c918fa4),
+    (0x7f5b9f2086a43c01, 0x278ec964c2a54958fb6b86deb0179077),
 ];
 
 fn slow_slot(p: &Pipeline, targets: &[(u64, Name)]) -> Option<usize> {
@@ -646,6 +656,35 @@ mod tests {
         assert_eq!(all.len(), 88);
         assert_eq!(all[87], (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885));
         assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn v20_mission_priorities_keep_the_existing_quota_and_order() {
+        let old = WarmSet::Cuba18.targets();
+        let all = WarmSet::Cuba20.targets();
+        assert_eq!(all.len(), old.len() + 6);
+        assert_eq!(&all[..old.len()], old);
+        assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+        for room in 0..=old.len() {
+            assert_eq!(WarmSet::Cuba20.within(room), WarmSet::Cuba18.within(room));
+        }
+        for room in old.len()..=all.len() {
+            assert_eq!(WarmSet::Cuba20.within(room), &all[..room]);
+        }
+        assert_eq!(WarmSet::Cuba20.within(6144), all);
+        assert_eq!(all[98].0, all[99].0);
+    }
+
+    #[test]
+    fn v20_other_states_of_a_mission_mesh_are_not_probed() {
+        let mut other = of(&pair(1, 0x352ab9ddf9128b1e));
+        other.vertex = None;
+        other.mesh = Some(0xba02be123eaf8227);
+        let mut before = vec![(other.clone(), true), (other.clone(), false)];
+        let catalog = [other];
+        assert_eq!(protect(&mut before, 6144, &catalog, WarmSet::Cuba20, |_, _| panic!("unmatched state")), (0, 0));
+        assert_eq!(before.len(), 2);
+        assert!(before[0].1 && !before[1].1);
     }
 
     #[test]
