@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v1.8.0 1440p Stability on Windows
+# Install Cuba Libre v1.9.0 Automotive Fidelity on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,10 +13,10 @@
 
 ## 1. Download and extract
 
-For a packaged release, choose **Cuba-Libre-v1.8.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For a packaged release, choose **Cuba-Libre-v1.9.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.8.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.9.0-windows-x64.zip'
 ```
 
 If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
@@ -24,7 +24,7 @@ If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new wri
 The extracted folder contains the following items, among others.
 
 ```text
-Cuba-Libre-v1.8.0/
+Cuba-Libre-v1.9.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -96,6 +96,16 @@ For this comparison turn Rain Fidelity off. Change one option in **Play → Quic
 
 - **Texture memory → Adaptive** permits one asynchronous allocation at a time with at least 512 MiB of headroom after the allocation. Up to 36 MiB of extra empty heaps may be available for uploads until the original five-second expiry. Under pressure, Adaptive can also place uploads in smaller gaps and reuse space before an optional move begins. **Original** disables these Adaptive changes. Use it for comparison if you see texture pop-in, stutters or memory pressure.
 - **RT light fix (experimental)** defaults to **Off**. With NVIDIA hardware, DXR 1.1 and active RT, it lets eligible shadow passes use stable local light structures. It does not enable Max RT. Try **On** on the same night route. Check moving headlights, contact shadows, flicker and frame time. It may have no visible effect if the scene never uses this path.
+
+### Car paint reflections
+
+The switch is below **Light & shadows** on the Play page. It defaults to on. Use hardware RT with the standard Native NVIDIA material program. Leave Max RT at its current setting. The new sampling only applies to the standard program. Wet surfaces can legitimately look different from dry ones.
+
+1. With recording software closed, return to a dry parked vehicle in stable lighting. Hold the camera still before panning slowly left and right. Check the door, handles, trim, reflection edges and fine changes in brightness.
+2. Quit the game, change **Car paint reflections** only, then repeat. Keep the same camera height, route, start point and settings. Compare real FPS and frame times after warmup.
+3. To evaluate recording overhead, repeat one condition separately with recording enabled. Keep the other settings unchanged.
+
+A new path can require automatic pipeline preparation. Keep the cache intact. The launcher's switch writes only the local profile and applies on next launch.
 
 ## Saves and updates
 

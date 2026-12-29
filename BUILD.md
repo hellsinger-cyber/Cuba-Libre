@@ -1,6 +1,6 @@
-# Build Cuba Libre v1.8.0 1440p Stability on Windows
+# Build Cuba Libre v1.9.0 Automotive Fidelity on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.8.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.9.0 source.
 
 ## Tools
 
@@ -27,7 +27,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 1. Compiles the TypeScript frontend and uses its local assets.
 2. Builds the Native library and bootstrap, then the x86-64-v3 host with `native-pack`. The host embeds the matching Native files, the Agility core and a pipeline descriptor list. The compressed input in `packaging` contains program identifiers and state descriptions. It is independent of the player's hardware and contains no compiled driver cache.
 3. Runs targeted launcher tests in temporary directories, then builds the Tauri launcher. Each invocation generates a shared build ID for its binaries. Do not mix builds.
-4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.8.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
+4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.9.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
@@ -38,6 +38,14 @@ The script does not launch a game, create a release on GitHub, sign an applicati
 - `apps/larp`, `crates` and `native` contain the compatibility host and rendering code. Internal names such as `tequila.exe` are part of the existing runtime contract.
 - `packaging/shaders.json` lists the 486 files included in this release. Retired and experimental raw variants are not shipped in the Windows ZIP.
 - Historical documentation under `docs` and `native/docs` describes upstream versions. Follow this file for the Cuba Libre build.
+
+## Automotive Fidelity
+
+The Native build embeds the checked-in variant under `native/crates/tequila-pc/shaders/paint/`. The shipped shader replacement directory stays unchanged. From the repository root with Windows SDK 10.0.26100.0 DXC available, run `node scripts/build-paint.cjs --check` to verify the original and the variant. Omit `--check` only when intentionally regenerating the embedded DXIL.
+
+The script inserts the dry base-lobe test and the eight phases in the existing material program. The renderer checks the exact source digest and bindings for the ordinary program. It can reuse a previous cache inventory only as a candidate. The new pipeline has its own bytecode key. The in-game log records selection as `dry car paint reflections requested=true, selected=true`. Selection alone does not establish that a specific pixel used a ray.
+
+The independent GPU fixture is in `scripts/tests/paint-material.cpp`. In an empty scratch directory use the x64 Visual Studio developer environment. Copy the build's `target/shader-replace/f0c91b4d2578f5bf.compute.dxil` as `original.dxil` and the checked-in paint variant as `proposed.dxil`. Compile the fixture with `cl /O2 /EHsc /std:c++17 paint-material.cpp /link d3d12.lib dxgi.lib`. Run `paint-material.exe times.csv` on an idle NVIDIA GPU. It checks a fixed selection probability, a mix of eligible and excluded materials, and eight phases. Timings cover just this compute dispatch with barriers.
 
 ## Daylight and Rain Fidelity shaders
 
