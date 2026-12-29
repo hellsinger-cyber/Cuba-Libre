@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "1.8.0"
+version = "1.9.0"
 
 [[package]]
 name = "libappindicator"
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-launcher"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "larp-modman",
