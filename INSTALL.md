@@ -1,4 +1,8 @@
+![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
+
 # Install Cuba Libre v1.0.0 on Windows
+
+[Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
 ## Before you start
 
@@ -37,9 +41,11 @@ Cuba-Libre-v1.0.0/
 ## 2. Choose the game
 
 1. Open **Cuba Libre.exe**. The first launch creates a local `Profile` with default controls. It does not import another install.
-2. Click **Choose Folder**. Select the folder that directly contains `game_scarlett_master.exe` and its accompanying game files. Select the folder, not the executable. The second check identifies the included runtime.
+2. Click **Choose Folder**. Select the folder that directly contains `game_scarlett_master.exe` and its accompanying game files. Select the enclosing folder. The second check identifies the included runtime.
 3. Run **PC Setup** and resolve any missing files. In **Runtimes**, the three bundled components are Microsoft Agility, SDL3 and Intel XeSS. Use **Recheck** if needed.
 4. Click **Play**. The first start builds local files and prepares pipelines for this PC. This can take half an hour or more. Leave the progress window open. The separate **Prepare Shaders** button requests a fuller preparation and is optional.
+
+![Choose Folder on the first launch, shown with example data](docs/cuba-libre/setup.png)
 
 ## 3. Choose graphics settings
 
@@ -48,6 +54,12 @@ For a baseline, start with the detected console profile and frame generation off
 **DLSS** is an optional download. Open **Runtimes** and install the relevant NVIDIA component for the feature you select. Ray Reconstruction and frame generation may require additional components and compatible hardware. An uninstalled optional package is normal. Third-party add-ons, including MFG-Unlocker, are outside the base installation.
 
 The Native engine stays enabled. On Series S, select a specific supported resolution such as 1920×1080, choose DLSS and then **Native / DLAA (Experimental)** when available. DLSS Ultra Quality uses a lower internal resolution. Change **Light & shadows** or **Water reflections** with the game closed, then restart it.
+
+With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 and 2560×1440. Choose a specific size instead of Auto.
+
+![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
+
+*Example settings from the launcher. Availability varies with the hardware and installed runtimes.*
 
 ## Saves and updates
 

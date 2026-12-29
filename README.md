@@ -1,42 +1,69 @@
+![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
+
 # Cuba Libre v1.0.0
 
-A portable Windows launcher and experimental Native D3D12 runtime for players who already have a compatible local copy of Grand Theft Auto VI. Cuba Libre is an independent fork of Tequila. The project is unaffiliated with Rockstar Games, Take-Two Interactive, Microsoft or the upstream developers.
+**Windows x64 · Native D3D12 · Independent Tequila fork**
 
-[Install on Windows](INSTALL.md) · [What's new](CHANGELOG.md) · [Credits](ATTRIBUTION.md) · [Third-party notices](THIRD-PARTY-NOTICES.md)
+Cuba Libre brings the graphics controls developed through Tequila Private R21 to a portable Windows launcher for *Grand Theft Auto VI*. The focus is getting a clear picture and consistent frame times on an 8 GB graphics card. You can compare lighting, reflections and resolution on the same PC while keeping an existing Tequila installation separate.
 
-![Cuba Libre showing its first-run game folder selector](docs/cuba-libre/setup.png)
+**[Install on Windows](INSTALL.md)** · [Compare with Tequila](#what-changed-from-tequila) · [Reference PC](#reference-pc) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
-## Start here
+## First launch
 
-1. Open **Releases → v1.0.0** and download **Cuba-Libre-v1.0.0-windows-x64.zip**. Choose this asset to play. The source archives are for developers.
-2. Extract **everything** into a new writable directory on an SSD. Keep `Cuba Libre.exe` and the `Play` directory together. Leave your existing game and other launchers in their own directories.
-3. Open **Cuba Libre.exe**. Select **Choose Folder** and point it to your complete game folder. You need your own legally obtained game files.
-4. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. You can skip the intro with a click or Escape.
+1. Download **Cuba-Libre-v1.0.0-windows-x64.zip** from the v1.0.0 release assets. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
+3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
-**D3D12 is included.** Leave `Play\D3D12` in place. You do not need to copy DLLs from the game, download a shader cache or compile the launcher. See [the installation guide](INSTALL.md) for requirements, optional DLSS components and troubleshooting.
+**D3D12, SDL3 and XeSS are included.** Keep both D3D12 folders as supplied. You can install optional DLSS components from **Runtimes**. The Windows ZIP is unsigned. It includes no game files, personal profile or driver cache.
 
-## What's in this fork
+| First run | Play tab |
+| :---: | :---: |
+| [![Game folder selection](docs/cuba-libre/setup.png)](docs/cuba-libre/setup.png) | [![Play tab showing the Series S profile and graphics controls](docs/cuba-libre/home.png)](docs/cuba-libre/home.png) |
 
-| Control | What it does |
+*Launcher previews use example data. Select an image to see it full size or [view the opening screen](docs/cuba-libre/intro.png). The cover is an illustration.*
+
+## What changed from Tequila
+
+The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began. Later upstream versions may differ. Native D3D12, hardware ray tracing, upscaling and frame generation come from upstream.
+
+| Area | Tequila at the branch point | Cuba Libre v1.0.0 |
+| --- | --- | --- |
+| Series S and DLAA | The renderer supported specific sizes. The launcher hid Native / DLAA and switched saved selections to Quality. | Exposes the existing 1:1 path on RTX with DLSS and one of [seven supported resolutions](INSTALL.md#3-choose-graphics-settings). |
+| Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Smooth limits sharpening on dark edges and bright highlights in the 1080p Ultra Quality path. High also raises eligible automatic lighting and shadow settings. |
+| Water reflections | Upstream reflection processing. | **Original** keeps the R5 water filter. **Fidelity** also rejects samples that fell outside the previous camera view. |
+| Texture streaming and pipelines | Existing memory budgets and pipeline preparation. | R21 spaces out optional texture moves, combines compatible uploads and prioritizes selected draw states within the existing warm-up limit. |
+| Diagnostics | Main launcher log and performance overlay. | Regular Native runs get separate session folders with frame data and settings snapshots. The F9 overlay distinguishes rendered FPS from displayed FPS. |
+| Installation | Tequila launcher, profiles and upstream updates. | A separate `Profile` per installation, manual import, Cuba Libre intro and F9/F10 panels. Updates are manual. |
+
+![Quick Settings with Series S, 1080p, DLSS Ultra Quality, XeSS 2×, Fidelity water and Smooth lighting](docs/cuba-libre/quick-settings.png)
+
+**Native PC** selects the engine. **Native / DLAA** renders at the selected resolution. **Ultra Quality** renders fewer pixels and reconstructs the output. The special Smooth sharpening path targets 1472×832 → 1920×1080. High may use more GPU time and memory.
+
+## Reference PC
+
+These are the development machine and test settings. For installation requirements, see [Before you start](INSTALL.md#before-you-start).
+
+| Component | Development system |
 | --- | --- |
-| Light & shadows | Original, Smooth or High. Smooth limits sharpening around dark edges and bright highlights on the supported 1080p DLSS Ultra Quality path. High also raises eligible automatic lighting and shadow settings. |
-| Water reflections | Choose Original or Fidelity for filtered reflections. |
-| Series S and Series X | Includes Native/DLAA selection on Series S where supported. Native rendering resolution and the Native PC engine are distinct choices. |
-| Frame generation | XeSS is bundled. DLSS and other optional components have individual runtime controls. Availability depends on hardware and drivers. |
-| F9 and F10 | View performance and open the in-game settings panel. Distinguish rendered FPS from displayed FPS with generated frames. |
+| Graphics | NVIDIA GeForce RTX 3050 desktop · 8 GB VRAM |
+| Processor | Intel Core i5-10400F · 6 cores / 12 threads |
+| Memory and OS | 32 GB RAM · Windows 11 x64 |
+| Display | 2560×1440 · G-SYNC |
 
-![Launcher example with optional DLSS settings](docs/cuba-libre/home.png)
+The primary test setup uses **Series S, hardware RT, 1920×1080 output, DLSS Ultra Quality and XeSS Frame Generation 2×**. Additional comparisons cover 1080p Native / DLAA and 1440p Ultra Quality. DLSS 4× experiments used an optional third-party setup. The Windows archive does not include that add-on.
 
-*Interface previews use example data. They are not benchmarks or recommended settings for every PC.*
+### Compare on your PC
 
-## Local data and updates
+Start with frame generation off. Repeat the same route at the same time of day and in the same weather. Check **F9** for rendered FPS, 1% lows, frame time and VRAM. Then repeat with XeSS 2×. Generated frames can raise displayed FPS without making the game render more frames. Use **F10** for in-game settings. This release has no verified performance advantage over R21.
 
-Each extracted copy keeps its own `Profile` for saves, settings, bindings, logs and caches. Nothing is imported on first launch. Back up your profile before trying a new release. Keep it private. The application does not update itself from the upstream project.
+## Profiles and updates
 
-The archive contains the runtime, replacement shaders and a list of pipeline descriptions. It includes no game executable, installed game data, personal profile, user-generated shader cache or GPU driver cache. First-run results vary with hardware, drivers and game version.
+Each installation creates its own `Profile` for saves, settings, bindings, logs and caches. Back it up with the game and launcher closed. [Import saves manually](INSTALL.md#saves-and-updates) if you want to continue existing progress. Session logs may contain local paths. Keep them private.
 
-## Development and credits
+The package contains replacement shaders and pipeline descriptions. Your PC still prepares local files for its driver and hardware. Keep `Play` next to `Cuba Libre.exe`. Internal filenames such as `Play\tequila.exe` remain for compatibility.
 
-Developers can use [BUILD.md](BUILD.md) from the matching **Cuba-Libre-v1.0.0-source.zip** or the source checkout. The UI, overlays and portable setup are based on Tequila Private R21. The core retains technical names such as `tequila.exe` for compatibility. Thanks to recompdev, Xmarc, the VODKA team and the [upstream contributors](ATTRIBUTION.md).
+## Credits and source
 
-Cuba Libre source is distributed under [GPL-3.0-or-later](LICENSE). Third-party libraries, fonts and redistributable runtime files retain their own [notices and terms](THIRD-PARTY-NOTICES.md). Review them before use or redistribution.
+Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
+
+The matching developer archive is `Cuba-Libre-v1.0.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).

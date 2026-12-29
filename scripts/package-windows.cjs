@@ -74,7 +74,8 @@ for (const name of selection) {
   put('Play/shader-replace/' + name, p.join(host, 'shader-replace', name))
 }
 for (const name of ['README.md', 'INSTALL.md', 'BUILD.md', 'LICENSE', 'ATTRIBUTION.md', 'CHANGELOG.md',
-  'THIRD-PARTY-NOTICES.md', 'docs/cuba-libre/setup.png', 'docs/cuba-libre/home.png', 'docs/cuba-libre/intro.png']) {
+  'THIRD-PARTY-NOTICES.md', 'docs/cuba-libre/cover.png', 'docs/cuba-libre/garage.png', 'docs/cuba-libre/quick-settings.png',
+  'docs/cuba-libre/setup.png', 'docs/cuba-libre/home.png', 'docs/cuba-libre/intro.png']) {
   put(name, p.join(root, name))
 }
 for (const [name, path] of Object.entries(require('../packaging/notices.json'))) put('Play/licenses/' + name, p.join(root, path))
