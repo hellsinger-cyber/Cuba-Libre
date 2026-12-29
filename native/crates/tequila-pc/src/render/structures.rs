@@ -64,9 +64,14 @@ struct Batch {
     // R15: only producers displaced from the address hints above. Each entry
     // is an index and a byte count. Zero bytes denotes an empty slot.
     keep_displaced: bool,
-    displaced: [[(u32, u32); 32]; 2],
+    // v1.8: a second way for collisions. Only immutable unpacking indices
+    // survive here, never a GPU address or a reference to another batch.
+    spare: bool,
+    displaced: [[[(u32, u32); 2]; 32]; 2],
     recovered: u64,
     recovered_bytes: u64,
+    spare_unpacks: u64,
+    spare_bytes: u64,
     corner_prefixes: bool,
     prefix_unpacks: u64,
     prefix_bytes: u64,
@@ -101,7 +106,24 @@ fn corner_prefixes() -> bool {
     *ON.get_or_init(|| keep_displaced() && super::super::dlss_inputs::says("TEQUILA_R17_DXR_PREFIX"))
 }
 
+fn spare_unpacks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = keep_displaced() && super::super::dlss_inputs::says("CUBA_V18_DXR_REUSE");
+        tracing::info!("Cuba Libre 1.8: second DXR geometry slot within a batch = {on} (CUBA_V18_DXR_REUSE)");
+        on
+    })
+}
+
 impl Batch {
+    fn take_finished(&mut self) -> Self {
+        let next = Self {
+            apart: self.apart, extended: self.extended, keep_displaced: self.keep_displaced,
+            spare: self.spare, corner_prefixes: self.corner_prefixes, ..Default::default()
+        };
+        std::mem::replace(self, next)
+    }
+
     fn bucket(from: u64) -> usize {
         // A hint only: never let a collision decide equality.
         (from.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize
@@ -124,7 +146,11 @@ impl Batch {
                 && let (Ok(n), Ok(bytes)) = (u32::try_from(i), u32::try_from(len))
             {
                 let p = &self.unpacking[i];
-                self.displaced[slot][Self::displaced_bucket(p.from[0], &p.words)] = (n, bytes);
+                let ways = &mut self.displaced[slot][Self::displaced_bucket(p.from[0], &p.words)];
+                if self.spare {
+                    ways[1] = ways[0];
+                }
+                ways[0] = (n, bytes);
             }
             self.older[slot][key] = (old, size);
         }
@@ -143,21 +169,41 @@ impl Batch {
             return Some(to);
         }
         if !self.extended { return None; }
-        let older = self.older[slot][Self::bucket(from)];
+        let key = Self::bucket(from);
+        let older = self.older[slot][key];
         if let Some(to) = matching(older) {
+            // Remove before promotion. Otherwise remember can demote this
+            // same producer into a slot needed by an unrelated geometry.
+            if self.spare {
+                self.older[slot][key] = (0, 0);
+            }
             self.remember(slot, older.0, bytes);
             self.nonadjacent += 1;
             self.nonadjacent_bytes += bytes;
             return Some(to);
         }
         if !self.keep_displaced { return None; }
-        let (index, size) = self.displaced[slot][Self::displaced_bucket(from, words)];
-        let to = matching((index as usize, u64::from(size)))?;
-        // Promote after checking the original Run. Its output is immutable
-        // until finish replaces this entire Batch, including both hint tables.
+        let ways = &mut self.displaced[slot][Self::displaced_bucket(from, words)];
+        let [(first, a), (second, b)] = *ways;
+        // Full producer equality is mandatory even on a double hash hit.
+        // Remove the hit first: remember may need this same bucket again.
+        let (index, to) = if let Some(to) = matching((first as usize, u64::from(a))) {
+            if self.spare {
+                *ways = [ways[1], (0, 0)];
+            }
+            self.recovered += 1;
+            self.recovered_bytes += bytes;
+            (first, to)
+        } else if self.spare {
+            let to = matching((second as usize, u64::from(b)))?;
+            ways[1] = (0, 0);
+            self.spare_unpacks += 1;
+            self.spare_bytes += bytes;
+            (second, to)
+        } else {
+            return None;
+        };
         self.remember(slot, index as usize, bytes);
-        self.recovered += 1;
-        self.recovered_bytes += bytes;
         Some(to)
     }
 
@@ -286,6 +332,76 @@ fn r15_displaced_unpacks_require_exact_inputs_even_when_both_hashes_collide() {
         if keep_displaced {
             assert_eq!(batch.previous(0, step, a, &words, 256, 1), Some(256));
             assert_eq!((batch.shared_unpacks, batch.recovered_bytes), (1, 256));
+        }
+    }
+}
+
+#[cfg(test)]
+mod v18_tests {
+    use super::*;
+
+    // Five 16-byte aligned, distinct sources with identical R14 and R15 hashes.
+    const SOURCES: [u64; 5] = [0x8100, 0xab10, 0xaf90, 0xb260, 0xb6e0];
+    const WORDS: [u32; 5] = [12, 4, 1024, 30, 0];
+
+    fn fill(batch: &mut Batch, n: usize) {
+        for (i, &from) in SOURCES[..n].iter().enumerate() {
+            assert_eq!(Batch::bucket(from), Batch::bucket(SOURCES[0]));
+            assert_eq!(Batch::displaced_bucket(from, &WORDS), Batch::displaced_bucket(SOURCES[0], &WORDS));
+            batch.remember(0, i, 256);
+            batch.unpacking.push(Run {
+                step: Step::Triangles, words: WORDS.to_vec(), from: [from; 2], to: (i as u64 + 1) * 256, beside: 0, groups: 1,
+            });
+        }
+    }
+
+    fn lookup(batch: &mut Batch, i: usize) -> Option<u64> {
+        batch.previous(0, Step::Triangles, SOURCES[i], &WORDS, 256, 1)
+    }
+
+    #[test]
+    fn v18_dxr_collision_promotions_leave_both_other_producers_intact() {
+        let mut batch = Batch { extended: true, keep_displaced: true, spare: true, ..Default::default() };
+        fill(&mut batch, 4);
+        // D most recent, C older, B and A displaced. Promoting C must not evict A.
+        assert_eq!(lookup(&mut batch, 2), Some(768));
+        assert_eq!(lookup(&mut batch, 0), Some(256));
+        assert_eq!(lookup(&mut batch, 3), Some(1024));
+        assert_eq!(lookup(&mut batch, 1), Some(512));
+        assert_eq!(lookup(&mut batch, 1), Some(512));
+        assert_eq!((batch.nonadjacent, batch.shared_unpacks), (1, 1));
+        assert_eq!((batch.recovered, batch.recovered_bytes), (1, 256));
+        assert_eq!((batch.spare_unpacks, batch.spare_bytes), (2, 512));
+        let done = batch.take_finished();
+        assert_eq!(done.unpacking.len(), 4);
+        assert!(batch.extended && batch.keep_displaced && batch.spare);
+        assert_eq!((batch.spare_unpacks, batch.spare_bytes), (0, 0));
+        fill(&mut batch, 1);
+        assert_eq!(lookup(&mut batch, 1), None);
+        assert_eq!(lookup(&mut batch, 2), None);
+        assert_eq!(lookup(&mut batch, 3), None);
+    }
+
+    #[test]
+    fn v18_dxr_spare_is_bounded_and_requires_an_exact_match() {
+        for spare in [false, true] {
+            let mut batch = Batch { extended: true, keep_displaced: true, spare, ..Default::default() };
+            fill(&mut batch, 5);
+            let from = SOURCES[1];
+            assert_eq!(lookup(&mut batch, 0), None, "A has fallen out of both ways");
+            for i in 0..5 {
+                let mut other = WORDS;
+                other[i] += 1;
+                assert_eq!(batch.previous(0, Step::Triangles, from, &other, 256, 1), None);
+            }
+            assert_eq!(batch.previous(0, Step::Corners, from, &WORDS, 256, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 512, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 256, 2), None);
+            batch.unpacking[1].from[1] += 16;
+            assert_eq!(lookup(&mut batch, 1), None);
+            batch.unpacking[1].from[1] = from;
+            assert_eq!(lookup(&mut batch, 1), spare.then_some(512));
+            assert_eq!((batch.spare_unpacks, batch.spare_bytes), (u64::from(spare), 256 * u64::from(spare)));
         }
     }
 }
@@ -476,7 +592,7 @@ impl Recorder {
             let r = self.shared();
             let mut batch = Batch {
                 apart: self.goes_apart(), extended: extended_unpacks(), keep_displaced: keep_displaced(),
-                corner_prefixes: corner_prefixes(), ..Default::default()
+                spare: spare_unpacks(), corner_prefixes: corner_prefixes(), ..Default::default()
             };
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
@@ -862,11 +978,7 @@ impl Recorder {
 
     /// Records everything of a batch but its builds. Those wait for the list's end, or come right behind it.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let next = Batch {
-            apart: batch.apart, extended: batch.extended, keep_displaced: batch.keep_displaced,
-            corner_prefixes: batch.corner_prefixes, ..Default::default()
-        };
-        let batch = std::mem::replace(batch, next);
+        let batch = batch.take_finished();
         if batch.builds.is_empty() {
             return;
         }
@@ -932,6 +1044,10 @@ impl Recorder {
                 if batch.recovered != 0 {
                     r.rays.counts.recovered.fetch_add(batch.recovered, Relaxed);
                     r.rays.counts.recovered_bytes.fetch_add(batch.recovered_bytes, Relaxed);
+                }
+                if batch.spare_unpacks != 0 {
+                    r.rays.counts.spare_unpacks.fetch_add(batch.spare_unpacks, Relaxed);
+                    r.rays.counts.spare_bytes.fetch_add(batch.spare_bytes, Relaxed);
                 }
                 if batch.prefix_unpacks != 0 {
                     r.rays.counts.prefix_unpacks.fetch_add(batch.prefix_unpacks, Relaxed);
