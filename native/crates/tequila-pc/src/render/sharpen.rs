@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::passes::{Is, Pass, plain, texture, turn};
+use super::passes::{Pass, plain, texture};
+#[cfg(test)]
+use super::passes::{Is, turn};
 use super::textures::Tex;
 
 /// How strong if nothing is said.
@@ -396,7 +398,8 @@ pub(super) fn ahead(device: &ID3D12Device, hdr: bool, size: [u32; 2], route: Rou
     }
 }
 
-/// Sharpens what [`between`] gave out, which shaders have just written, into `out`, which they write next. It is at home afterwards.
+/// The caller binds the intermediate for reading and the output for writing,
+/// then transitions both home together after the dispatch.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, out: &Tex, size: [u32; 2], hdr: bool, route: Route) {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
@@ -409,7 +412,6 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     let (which, wet) = wet_program(which, crate::engine::rain::wet_strength(), all.passes[RAIN].is_some());
     let mut constants = constants(kind, strength(), size, hdr);
     if which == RAIN { constants[3] = wet.to_bits(); }
-    turn(list, from, Is::Written, Is::Read);
     if all.passes[which].is_none() {
         match Pass::new(device, PROGRAMS[which], constants.len() as u32, 1, 1) {
             Ok(pass) => all.passes[which] = Some(pass),
@@ -437,7 +439,6 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
             tracing::info!("sharpening: {} at {:.1} on a picture of {of}, {}x{}", format!("{kind:?}").to_uppercase(), strength(), size[0], size[1]);
         }
     }
-    turn(list, from, Is::Read, Is::Home);
 }
 
 #[cfg(test)]

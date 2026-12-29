@@ -31,18 +31,24 @@ impl Is {
 
 /// All of a texture goes from one to the other.
 pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
-    transitions(list, [texture], from, to);
+    transitions(list, [(texture, from)], to);
 }
 
 /// Two disjoint outputs of the same pass, with no command between their transitions.
 pub(super) fn turn_pair(list: &ID3D12GraphicsCommandList7, pair: [&ID3D12Resource; 2], from: Is, to: Is) {
-    debug_assert_ne!(pair[0].as_raw(), pair[1].as_raw());
-    transitions(list, pair, from, to);
+    turn_pair_from(list, pair.map(|texture| (texture, from)), to);
 }
 
-fn transitions<const N: usize>(list: &ID3D12GraphicsCommandList7, textures: [&ID3D12Resource; N], from: Is, to: Is) {
-    let ((sync, access, layout), after) = (from.uses(), to.uses());
-    let barriers = textures.map(|texture| D3D12_TEXTURE_BARRIER {
+/// Two independent textures may have different access and sync scopes before the same boundary.
+pub(super) fn turn_pair_from(list: &ID3D12GraphicsCommandList7, pair: [(&ID3D12Resource, Is); 2], to: Is) {
+    debug_assert_ne!(pair[0].0.as_raw(), pair[1].0.as_raw());
+    transitions(list, pair, to);
+}
+
+fn transitions<const N: usize>(list: &ID3D12GraphicsCommandList7, textures: [(&ID3D12Resource, Is); N], to: Is) {
+    let after = to.uses();
+    let before = textures.map(|(texture, state)| (texture, state.uses()));
+    let barriers = before.map(|(texture, (sync, access, layout))| D3D12_TEXTURE_BARRIER {
         SyncBefore: sync,
         SyncAfter: after.0,
         AccessBefore: access,
