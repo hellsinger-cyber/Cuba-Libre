@@ -920,6 +920,24 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     }
 }
 
+// Diagnostics only. A null handle, a texture we could not find and a
+// deliberately disabled input require different follow-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WetGuide { Disabled, Empty, Unresolved, Resolved, Duplicate, Incompatible }
+
+fn wet_guide(object: Option<usize>, resolved: bool) -> WetGuide {
+    match object {
+        None => WetGuide::Disabled,
+        Some(_) if resolved => WetGuide::Resolved,
+        Some(0) => WetGuide::Empty,
+        Some(_) => WetGuide::Unresolved,
+    }
+}
+
+fn wet_report_bit(first: WetGuide, second: WetGuide) -> u64 {
+    1u64 << (first as u32 * 6 + second as u32)
+}
+
 /// # Safety
 /// The recorder's context is this thread's, and `desc` is the engine's description of a picture.
 unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(), String> {
@@ -949,9 +967,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (Nought where the engine has no such mask.)
     let policy = Masks::now().wants();
     let wants = |i: usize| asked.other.is_some() || policy[i];
-    let mut masks = [(0, 0xD8), (1, 0x108)].map(|(i, offset)| if wants(i) { renderer.textures.get(at(offset)) } else { None });
-    if asked.other.is_none() && masks[1].as_ref().is_some_and(|b| masks[0].as_ref().is_some_and(|a| a.id == b.id) || dlss_inputs::mask_format(b, render).is_none()) {
-        masks[1] = None;
+    let objects = [(0, 0xD8), (1, 0x108)].map(|(i, offset)| wants(i).then(|| at(offset)));
+    let mut masks = objects.map(|object| object.and_then(|id| renderer.textures.get(id)));
+    let mut rejected = None;
+    if asked.other.is_none() && let Some(b) = masks[1].as_ref() {
+        let duplicate = masks[0].as_ref().is_some_and(|a| a.id == b.id);
+        if duplicate || dlss_inputs::mask_format(b, render).is_none() {
+            let state = if duplicate { WetGuide::Duplicate } else { WetGuide::Incompatible };
+            rejected = Some((state, b.format, b.title.width, b.title.height));
+            masks[1] = None;
+        }
     }
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
@@ -1253,17 +1278,22 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
             let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask);
-            // Once per process and observed combination during managed rain.
-            // These flags establish which guides reached DLSS, not that any
-            // particular road or wheel fragment contributed to the guide.
+            // Once per observed pair and combiner result. These are input states,
+            // not evidence of a particular road or wheel fragment in a guide.
             if crate::engine::rain::wet_strength() > 0.0 && done.is_ok() {
-                static REPORTED: AtomicU32 = AtomicU32::new(0);
+                static REPORTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
                 let reactive = masks[0].is_some();
                 let through = masks[1].is_some();
                 let combined = made.is_some();
-                let bit = 1u32 << (u32::from(reactive) | (u32::from(through) << 1) | (u32::from(combined) << 2));
-                if REPORTED.load(Relaxed) & bit == 0 && REPORTED.fetch_or(bit, Relaxed) & bit == 0 {
-                    tracing::info!("Cuba Libre 1.3: wet DLSS inputs reactive={reactive} transparency={through} combined={combined} render={render:?}");
+                let first = wet_guide(objects[0], reactive);
+                let second = rejected.map_or_else(|| wet_guide(objects[1], through), |(state, ..)| state);
+                let bit = wet_report_bit(first, second);
+                let reported = &REPORTED[usize::from(combined)];
+                if reported.load(Relaxed) & bit == 0 && reported.fetch_or(bit, Relaxed) & bit == 0 {
+                    // The first guide may go directly to DLSS even when the combiner cannot read it.
+                    let first_combinable = masks[0].as_ref().map(|t| dlss_inputs::mask_format(t, render).is_some());
+                    let bound = mask.is_some();
+                    tracing::info!("Cuba Libre 1.4: wet DLSS inputs reactive={reactive} transparency={through} combined={combined} render={render:?} bound={bound} reactive_source={first:?} transparency_source={second:?} reactive_combinable={first_combinable:?} rejected_transparency_state_format_width_height={rejected:?}");
                 }
             }
             asked.last = done.is_ok().then_some(false);
@@ -1294,6 +1324,29 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v14_wet_guide_distinguishes_policy_empty_and_unresolved() {
+        assert_eq!(wet_guide(None, false), WetGuide::Disabled);
+        assert_eq!(wet_guide(Some(0), false), WetGuide::Empty);
+        assert_eq!(wet_guide(Some(42), false), WetGuide::Unresolved);
+        assert_eq!(wet_guide(Some(42), true), WetGuide::Resolved);
+    }
+
+    #[test]
+    fn v14_wet_reports_are_bounded_and_distinguish_each_guide_pair() {
+        use WetGuide::*;
+        let states = [Disabled, Empty, Unresolved, Resolved, Duplicate, Incompatible];
+        let mut seen = 0u64;
+        for a in states {
+            for b in states {
+                let bit = wet_report_bit(a, b);
+                assert_eq!(bit.count_ones(), 1);
+                assert_eq!(seen & bit, 0);
+                seen |= bit;
+            }
+        }
+    }
 
     #[test]
     fn pressure_releases_only_inactive_rr_without_waiting_for_idle() {
