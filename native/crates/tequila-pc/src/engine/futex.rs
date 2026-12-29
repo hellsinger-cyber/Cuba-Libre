@@ -251,6 +251,27 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
 extern "system" fn sysdep_worker_wait(slot: usize) {
     // The wait stub is installed only when the immutable futex switch is on.
     // SAFETY: `slot` is the waiting worker's own slot.
+    unsafe { worker_wait(slot, |awake| wait_on_word(awake, SYSDEP_WAIT_TIMEOUT_MS)) }
+}
+
+fn wait_on_word(awake: &AtomicU32, timeout_ms: u32) -> bool {
+    let zero = 0u32;
+    // SAFETY: both aligned words live until the call returns.
+    unsafe { WaitOnAddress(awake.as_ptr().cast(), (&raw const zero).cast(), 4, timeout_ms) != 0 }
+}
+
+// As in upstream Native worker_wait: a timeout or spurious return can
+// leave the word clear. Publish our return before checking the queues again.
+// A producer racing this CAS owns the wake only if it got there first.
+fn finish_wait(awake: &AtomicU32, signalled: bool) -> bool {
+    let claimed = awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Acquire).is_err();
+    signalled && claimed
+}
+
+/// # Safety
+/// The slot is this worker's own, and its linked pool remains valid.
+unsafe fn worker_wait(slot: usize, wait: impl FnOnce(&AtomicU32) -> bool) {
+    // SAFETY: the caller keeps the slot and the linked pool alive.
     unsafe {
         let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const AtomicU32);
         // A producer may already have claimed us before we reach the stub.
@@ -269,15 +290,7 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
                 return;
             }
         }
-        let zero: u32 = 0;
-        super::jobs::slept(slot + SYSDEP_SLOT_AWAKE, || {
-            let _ = WaitOnAddress(
-                (awake as *const AtomicU32).cast(),
-                (&zero as *const u32).cast(),
-                4,
-                SYSDEP_WAIT_TIMEOUT_MS,
-            );
-        });
+        super::jobs::slept_at_word(slot + SYSDEP_SLOT_AWAKE, || finish_wait(awake, wait(awake)));
     }
 }
 
@@ -786,9 +799,46 @@ mod tests {
         SYSDEP_FUTEX_READY.store(false, Ordering::Release);
     }
 
+    #[test]
+    fn v21_timeout_and_spurious_return_restore_awake_without_a_producer() {
+        let awake = AtomicU32::new(0);
+        let signalled = wait_on_word(&awake, 0);
+        assert!(!finish_wait(&awake, signalled));
+        assert_eq!(awake.load(Ordering::Acquire), 1);
+        awake.store(0, Ordering::SeqCst);
+        assert!(!finish_wait(&awake, true));
+        assert_eq!(awake.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn v21_return_and_exact_wake_honor_the_first_claim() {
+        let s = slots(&[0, 0]);
+        assert!(!finish_wait(&s[0], false));
+        let mut hit = Vec::new();
+        assert_eq!(wake_exact(2, 2, |i| &s[i], |i| hit.push(i)), Some(1));
+        assert_eq!(hit, [1]);
+        assert!(finish_wait(&s[1], true));
+        // A timeout racing a successful claim must not be timed as a wake.
+        assert!(!finish_wait(&s[1], false));
+        assert_eq!(s[1].load(Ordering::Acquire), 1);
+    }
+
     mod linked_recheck {
         use super::super::sysdep_fake::{Pool, Worker};
-        use super::super::{job_futex_enabled, linked_recheck_enabled, sysdep_worker_wait};
+        use super::super::{job_futex_enabled, linked_recheck_enabled, worker_wait};
+
+        fn check_wait(worker: &Worker, should_wait: bool) {
+            let mut waited = false;
+            // SAFETY: the fake slot and pools outlive the synchronous wait.
+            unsafe {
+                worker_wait(worker.at(), |_| {
+                    waited = true;
+                    false
+                });
+            }
+            assert_eq!(waited, should_wait);
+            assert_eq!(worker.awake(), 1);
+        }
 
         fn sleeper(linked: &Pool) -> Option<(Pool, Worker)> {
             if !(job_futex_enabled() && linked_recheck_enabled()) {
@@ -806,8 +856,7 @@ mod tests {
             let linked = Pool::new(1);
             let Some((_local, worker)) = sleeper(&linked) else { return };
             linked.push(1, 0xABC);
-            sysdep_worker_wait(worker.at());
-            assert_eq!(worker.awake(), 1);
+            check_wait(&worker, false);
             assert_eq!(linked.pop(1), Some(0xABC));
         }
 
@@ -816,9 +865,7 @@ mod tests {
             let linked = Pool::new(1);
             let Some((_local, worker)) = sleeper(&linked) else { return };
             let _pos = linked.reserve(0);
-            // Sleeps until the backstop timeout: nobody wakes it.
-            sysdep_worker_wait(worker.at());
-            assert_eq!(worker.awake(), 0);
+            check_wait(&worker, true);
         }
 
         #[test]
@@ -827,8 +874,7 @@ mod tests {
             let Some((local, worker)) = sleeper(&linked) else { return };
             linked.push(0, 1);
             local.link_to(None);
-            sysdep_worker_wait(worker.at());
-            assert_eq!(worker.awake(), 0);
+            check_wait(&worker, true);
         }
     }
 }
