@@ -838,6 +838,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         _ => "r15",
     };
     child.env("TEQUILA_R16_LIGHT", light);
+    // The Native renderer checks the actual input dimensions at dispatch.
+    // Original always reverts both experiments without changing either preference.
+    let visual = matches!(light, "smooth" | "high");
+    child.env("CUBA_LIBRE_V12_DAYLIGHT", if visual && launch.daylight_edges { "1" } else { "0" });
+    child.env("CUBA_LIBRE_V12_DISTANCE_SHADOWS", if visual && launch.distance_shadows { "1" } else { "0" });
     // Explicit consent for the experimental path. Never write these to the game's INI.
     child.env("CUBA_LIBRE_V11_RT_LIGHTS", if launch.rt_light_fix { "1" } else { "0" });
     if !launch.adaptive_heaps {
@@ -2393,6 +2398,42 @@ mod tests {
         assert_eq!(weather(&config).as_deref(), Some("1"));
         config.launch.weather_fix = false;
         assert_eq!(weather(&config).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn private_v12_daylight_and_sun_distance_are_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Profile");
+        let game = temp.path().join("game");
+        let play = temp.path().join("Play");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        private_r6_play_files(&play);
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::default();
+        cfg.private_paths(&base);
+        fs::write(&cfg.paths.bindings, b"fixture").unwrap();
+        cfg.paths.game_dir = game;
+        let mut old = serde_json::to_value(&cfg.launch).unwrap();
+        for key in ["daylightEdges", "distanceShadows"] { old.as_object_mut().unwrap().remove(key); }
+        cfg.launch = serde_json::from_value(old).unwrap();
+        assert!(cfg.launch.daylight_edges && !cfg.launch.distance_shadows);
+        for light in ["smooth", "high", "r15"] {
+            for (day, distance) in [(true, false), (false, true), (true, true), (false, false)] {
+                cfg.launch.private_light = light.into();
+                cfg.launch.daylight_edges = day;
+                cfg.launch.distance_shadows = distance;
+                let snapshot = serde_json::to_value(&cfg.launch).unwrap();
+                assert_eq!(snapshot["daylightEdges"], day);
+                assert_eq!(snapshot["distanceShadows"], distance);
+                let cmd = prepare_command(&cfg, &play, Kind::Play).unwrap();
+                let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name))
+                    .and_then(|(_, value)| value.and_then(|v| v.to_str()));
+                assert_eq!(env("CUBA_LIBRE_V12_DAYLIGHT"), Some(if day && light != "r15" { "1" } else { "0" }));
+                assert_eq!(env("CUBA_LIBRE_V12_DISTANCE_SHADOWS"), Some(if distance && light != "r15" { "1" } else { "0" }));
+                assert_eq!(env("LARP_RT"), Some("hardware"));
+            }
+        }
     }
 
     #[test]

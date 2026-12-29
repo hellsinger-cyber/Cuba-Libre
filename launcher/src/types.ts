@@ -54,6 +54,8 @@ export interface LaunchOptions {
   fidelityWater: boolean
   adaptiveHeaps: boolean
   rtLightFix: boolean
+  daylightEdges: boolean
+  distanceShadows: boolean
   privateLight: 'r15' | 'smooth' | 'high'
   dsTriggers: boolean
   dsTriggerStrength: string

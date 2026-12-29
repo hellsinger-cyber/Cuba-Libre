@@ -1590,6 +1590,27 @@ function renderQuickGraphicsInner(): string {
   const native = config.launch.engine === 'native'
   const mfg = fg === '3x' || fg === '4x' ? nativeMfg() : undefined
 
+  const lighting = native && (config.launch.privateLight ?? 'smooth') !== 'r15'
+  const dayEligible = lighting && up === 'dlss' && settingValue('upscaler_mode') === 'ultra quality' &&
+    ['1920x1080', '2560x1440'].includes(config.launch.resolution)
+  const visualSwitch = (key: 'daylightEdges' | 'distanceShadows', label: string, hint: string, ready: boolean) => {
+    const on = config.launch[key] ?? (key === 'daylightEdges')
+    return `
+      <div class="quick-item">
+        <div class="quick-copy">
+          <label class="quick-label" for="quick-${key}">${label}</label>
+          <small class="quick-hint">${hint}</small>
+        </div>
+        <div class="quick-pair">
+          <label class="switch">
+            <input id="quick-${key}" type="checkbox" data-option="${key}"${on ? ' checked' : ''}>
+            <span class="switch-track"></span>
+          </label>
+          <small class="quick-hint engine-state" data-no-i18n>${!on ? 'Off' : ready ? 'On' : 'Standby'}</small>
+        </div>
+      </div>`
+  }
+
   const row = (label: string, hint: string, control: string): string => `
       <div class="quick-item">
         <div class="quick-copy">
@@ -1663,10 +1684,10 @@ function renderQuickGraphicsInner(): string {
       </div>
       ${row(
         'Light & shadows',
-        'Smooth limits sharpening around dark edges and bright lights at 1080p. High also raises lighting and shadow settings on Auto. Applies at launch.',
+        'Smooth protects dark edges and highlights. High also raises eligible lighting and shadow defaults. Applies at launch.',
         renderSegmentedHtml('option', 'privateLight', config.launch.privateLight ?? 'smooth', [
           { value: 'r15', label: 'Original', title: 'Original lighting without the Smooth or High adjustments' },
-          { value: 'smooth', label: 'Smooth', title: 'Guarded HDR sharpening for 1080p DLSS Ultra Quality' },
+          { value: 'smooth', label: 'Smooth', title: 'Guarded HDR sharpening for compatible DLSS Ultra Quality modes' },
           { value: 'high', label: 'High', title: 'Also raise default lighting, local and soft shadows. May cost GPU time and VRAM.' },
         ], !native),
       )}
@@ -1680,6 +1701,10 @@ function renderQuickGraphicsInner(): string {
           <button type="button" class="btn sm" data-jump-settings="advanced">Configure</button>
         </div>
       </div>
+      ${visualSwitch('daylightEdges', 'Daylight edges',
+        'Reduces sharpening on stair-step edges. Smooth or High with DLSS Ultra Quality and HDR RCAS at 1080p or 1440p.', dayEligible)}
+      ${visualSwitch('distanceShadows', 'Sun shadow distance (test)',
+        'Tightens mid-distance filtering with Smooth or High. May harden shadow edges. Applies at launch.', lighting)}
       <div class="quick-item">
         <div class="quick-copy">
           <label class="quick-label" for="quick-texture-heaps">Texture memory</label>
@@ -3959,7 +3984,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
+  const label = key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
   const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
