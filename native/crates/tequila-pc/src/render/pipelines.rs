@@ -2984,6 +2984,12 @@ pub(crate) mod tests {
         check_disk_variants(WarmSet::R21);
     }
 
+    #[test]
+    #[ignore = "Cuba Libre 1.1 read-only R21 disk states with TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v11_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba11);
+    }
+
     fn check_disk_variants(set: WarmSet) {
         use crate::render::ahead::{self, OFTEN, Wanted, name_of};
         use std::collections::HashSet;
@@ -3008,7 +3014,7 @@ pub(crate) mod tests {
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::with(&device, pack, 0, Some(read_only)).unwrap();
         let mut catalog = crate::render::created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
-        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21) {
+        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11) {
             // The final state was first seen on this PC. Use the same supplementary
             // catalog as startup, including it when testing an aged out history.
             catalog.extend(crate::render::created::pipelines(&root.join("Profile/cache/pipelines/pc/created.bin")).unwrap());
@@ -3024,6 +3030,7 @@ pub(crate) mod tests {
             let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
             assert_eq!(ids(&wanted), targets.iter().map(|&(_, id)| id).collect::<Vec<_>>());
             let previous = match set {
+                WarmSet::Cuba11 => WarmSet::R21,
                 WarmSet::R21 => WarmSet::R19,
                 WarmSet::R19 => WarmSet::R18,
                 WarmSet::R18 => WarmSet::R16,
@@ -3032,9 +3039,11 @@ pub(crate) mod tests {
                 WarmSet::R13 => WarmSet::R12,
                 _ => WarmSet::R11,
             };
-            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21) {
+            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11) {
                 let kept = previous.targets().len();
-                let stages: &[(bool, Option<u64>)] = if set == WarmSet::R21 { &[
+                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba11 { &[
+                    (false, Some(0xfa73ce5d24d92fbe)),
+                ] } else if set == WarmSet::R21 { &[
                     (false, Some(0xab52ebe4db8f2091)),
                     (false, Some(0x907b58c9035dd872)),
                     (false, Some(0x753d7b4546e8cf9f)),

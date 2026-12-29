@@ -283,15 +283,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 WarmSet::R18
             } else if std::env::var("TEQUILA_R21_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::R19
-            } else {
+            } else if std::env::var("CUBA_LIBRE_V11_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::R21
+            } else {
+                WarmSet::Cuba11
             };
             let cached = |p: &super::desc::Pipeline| r.programs.pipelines.cached_for_start(p);
             let (protected, recovered) = if protect {
                 let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
                 super::ahead::protect(&mut before, room, all, set, cached)
             } else { (0, 0) };
-            tracing::info!(first, protected, recovered, room, recent, ?set, "Tequila Private R21: prioritized cached pipelines");
+            tracing::info!(first, protected, recovered, room, recent, ?set, "Cuba Libre 1.1: prioritized cached pipelines");
             let tail = if recent {
                 super::ahead::tail_size(before.len(), room, card::memory_used())
             } else { 0 };
