@@ -635,14 +635,14 @@ fn audit_play_inventory(check_all_supported: bool) {
     let program = native.join("tequila-native.exe");
     let legacy = Ready::new(&folder, &program, &identity, &files).has_seed(&head);
     if check_all_supported {
-        // Match before_play's exact three eligible inventory identities. A
+        // Match before_play's eligible inventory identities. A
         // focused play record still cannot seed a different installation.
         let found = |id: u128| {
             let key = [&identity[..], &id.to_le_bytes()[..]].concat();
             Ready::new(&folder, &program, &key, &files).has_seed(&head)
         };
         let current = found(super::super::pack::r7_identity());
-        let previous = super::super::pack::r7::previous_seed().is_some_and(found);
+        let previous = super::super::pack::r7::previous_seeds().any(found);
         println!("v1.2 matching full inventory: current={current} previous={previous} legacy={legacy}");
         assert!(current || previous || legacy, "no matching inventory and Windows place for play");
     } else {

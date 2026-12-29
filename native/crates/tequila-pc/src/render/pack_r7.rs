@@ -60,10 +60,37 @@ fn selected(v: &Variant, light: bool) -> &'static [u8] {
     if light && v.hash == PROBE { R20_LIGHT } else { v.code }
 }
 
-fn program_set(light: bool) -> u128 {
+// v1.9.0. Only the usual material pass. Native/swap forms and Max RT
+// programs keep the precedence and bindings assigned by Pack::program.
+const PAINT: Variant = Variant {
+    hash: 0xf0c9_1b4d_2578_f5bf,
+    binds: "9ae29088f7ee485c",
+    original: [0xda, 0xbb, 0x90, 0xcb, 0xf2, 0x11, 0xee, 0xfc, 0x6d, 0xe3, 0x49, 0x6e, 0xac, 0x06, 0x68, 0xfb],
+    code: include_bytes!("../../shaders/paint/f0c91b4d2578f5bf.compute.dxil"),
+};
+
+fn paint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::super::dlss_inputs::says("CUBA_V19_PAINT"))
+}
+
+fn paint_program(on: bool, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    if !on || usual.len() != 20404 || bindings.len() != 1036 || !compatible(&PAINT, usual, bindings) {
+        return None;
+    }
+    // Require both full identities even if a different pack reuses this key.
+    (blake3::hash(usual).to_hex().as_str() == "0ae63ee77c5fb9d740ed266670b68ede004d5b9139981156397af0394ac95263"
+        && blake3::hash(bindings).to_hex().as_str() == "9ae29088f7ee485cd1f997ba15f5f153d3c1d6db3ae595ae927235befbca4906")
+        .then_some(PAINT.code)
+}
+
+fn variant_set(light: bool, with_paint: bool) -> u128 {
     let mut h = blake3::Hasher::new();
     for v in VARIANTS {
         h.update(&v.hash.to_le_bytes()).update(v.binds.as_bytes()).update(&v.original).update(selected(v, light));
+    }
+    if with_paint {
+        h.update(&PAINT.hash.to_le_bytes()).update(PAINT.binds.as_bytes()).update(&PAINT.original).update(PAINT.code);
     }
     u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
 }
@@ -71,17 +98,30 @@ fn program_set(light: bool) -> u128 {
 pub(super) fn identity() -> u128 {
     static DIGEST: OnceLock<u128> = OnceLock::new();
     if !enabled() { return 0; }
-    *DIGEST.get_or_init(|| program_set(lighting()))
+    *DIGEST.get_or_init(|| variant_set(lighting(), paint()))
 }
 
 // The previous digest is only eligible to locate an inventory, never to skip validation.
-pub(in crate::render) fn previous_seed() -> Option<u128> {
-    (enabled() && lighting()).then(|| program_set(false))
+pub(in crate::render) fn previous_seeds() -> impl Iterator<Item = u128> {
+    // v1.8 and the earlier pre-lighting set can still locate a complete
+    // inventory. Individual PSOs remain keyed by their actual bytecode.
+    let light = lighting();
+    let on = enabled();
+    [(on && paint()).then(|| variant_set(light, false)),
+     (on && light).then(|| variant_set(false, false))].into_iter().flatten()
+}
+
+#[test]
+fn v19_paint_has_an_independent_identity_with_and_without_probe_lighting() {
+    for light in [false, true] {
+        assert_ne!(variant_set(light, true), variant_set(light, false));
+        assert!(!VARIANTS.iter().any(|v| v.hash == PAINT.hash));
+    }
 }
 
 #[test]
 fn r20_only_one_probe_program_changes_with_the_same_interface() {
-    assert_ne!(program_set(true), program_set(false));
+    assert_ne!(variant_set(true, false), variant_set(false, false));
     let mut changed = 0;
     for v in VARIANTS {
         let (old, new) = (selected(v, false), selected(v, true));
@@ -102,6 +142,15 @@ fn compatible(v: &Variant, usual: &[u8], bindings: &[u8]) -> bool {
 }
 
 pub(super) fn select(hash: u64, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    if hash == PAINT.hash {
+        let on = enabled() && paint();
+        let program = paint_program(on, usual, bindings);
+        static REPORTED: OnceLock<()> = OnceLock::new();
+        REPORTED.get_or_init(|| tracing::info!(
+            "Cuba Libre 1.9: dry car paint reflections requested={on}, selected={} (CUBA_V19_PAINT)", program.is_some()
+        ));
+        return program;
+    }
     let v = &VARIANTS[VARIANTS.binary_search_by_key(&hash, |v| v.hash).ok()?];
     if !enabled() || !compatible(v, usual, bindings) { return None; }
     static FIRST: OnceLock<()> = OnceLock::new();
@@ -117,7 +166,7 @@ pub(super) fn select(hash: u64, usual: &[u8], bindings: &[u8]) -> Option<&'stati
 pub(in crate::render) fn checked(pack: &super::Pack) -> Vec<(u64, &'static [u8])> {
     use super::{Stage, USUAL};
     assert!(VARIANTS.windows(2).all(|p| p[0].hash < p[1].hash));
-    VARIANTS.iter().map(|v| {
+    VARIANTS.iter().chain(std::iter::once(&PAINT)).map(|v| {
         let e = pack.entry((v.hash, Stage::Compute, USUAL)).expect("original in R6 pack");
         let usual = pack.code(e);
         let bindings = &pack.map.bytes()[e.at..e.at + e.bindings];
@@ -131,8 +180,24 @@ pub(in crate::render) fn checked(pack: &super::Pack) -> Vec<(u64, &'static [u8])
         assert_eq!(&*alt, &*usual);
         // Exercise the selected bytecode with the real pack and recipe, including in the
         // standalone D3D12 test where the process-global adapter may not be installed.
+        if v.hash == PAINT.hash {
+            assert_eq!(paint_program(true, &usual, bindings), Some(v.code));
+            assert!(paint_program(false, &usual, bindings).is_none());
+            let mut other = usual.to_vec();
+            *other.last_mut().unwrap() ^= 1;
+            assert!(paint_program(true, &other, bindings).is_none());
+            let mut wrong = bindings.to_vec();
+            wrong[0] ^= 1;
+            assert!(paint_program(true, &usual, &wrong).is_none());
+            assert!(paint_program(true, &usual[..12], bindings).is_none());
+        }
         let code = selected(v, lighting());
         assert!(crate::render::renewed::r7_same_interface(&usual, code));
         (v.hash, code)
     }).collect()
+}
+
+#[cfg(test)]
+pub(in crate::render) fn paint_original(pack: &super::Pack) -> super::Code {
+    pack.code(pack.entry((PAINT.hash, super::Stage::Compute, super::USUAL)).unwrap())
 }

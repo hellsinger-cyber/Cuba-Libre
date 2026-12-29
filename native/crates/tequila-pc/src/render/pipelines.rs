@@ -3314,11 +3314,18 @@ pub(crate) mod tests {
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
         let variants = super::super::pack::r7::checked(&pack);
-        assert_eq!(variants.len(), 17);
+        assert_eq!(variants.len(), 18);
         for (hash, dxil) in variants {
             let recipe = pipelines.shared.recipe(&Pipeline::compute(hash, 0), false).unwrap().1;
             // Directly call the driver's PSO constructor, without cache or retry.
             let _state = recipe.make_of(&pipelines.shared.device, dxil, None, None).unwrap();
+            if hash == 0xf0c9_1b4d_2578_f5bf {
+                let name = recipe.name_with(dxil, None);
+                let old = super::super::pack::r7::paint_original(&pack);
+                let previous = recipe.name_with(&old, None);
+                assert_ne!(previous, name);
+                println!("v1.9 paint old={previous:032x} selected={name:032x}");
+            }
             if hash == 0x6bb4_93a3_9685_ddcc {
                 let previous = include_bytes!("../../shaders/r7/6bb493a39685ddcc.compute.dxil");
                 let old = recipe.name_with(previous, None);
