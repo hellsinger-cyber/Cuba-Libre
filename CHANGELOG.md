@@ -1,5 +1,12 @@
 # Cuba Libre changes
 
+## v1.2.0 Visual Fidelity
+
+- Reduce added sharpening on stair-step corners in the existing HDR RCAS pass, using the five samples already loaded by each thread. Keep the prior 1080p and 1440p paths available for comparison and automatic fallback.
+- Add an optional middle-distance soft sun shadow experiment. Preserve the near and far caps and explicit player overrides.
+- Log the selected sharpening program when its output size changes. Keep Native / DLAA, RT limits, shader pack identity and the pipeline warm-up quota.
+- Add an off-screen A/B GPU cost test, HDR pixel comparisons, launcher migration checks and an audit of every supported full pipeline inventory.
+
 ## v1.1.0
 
 - Added bounded, budget-aware texture residency and reuse, with an Original switch for comparisons.

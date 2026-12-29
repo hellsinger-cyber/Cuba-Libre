@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v1.1.0 on Windows
+# Install Cuba Libre v1.2.0 Visual Fidelity on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,10 +13,10 @@
 
 ## 1. Download and extract
 
-For a packaged release, choose **Cuba-Libre-v1.1.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For a packaged release, choose **Cuba-Libre-v1.2.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.1.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.2.0-windows-x64.zip'
 ```
 
 If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
@@ -24,7 +24,7 @@ If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new wri
 The extracted folder contains the following items, among others.
 
 ```text
-Cuba-Libre-v1.1.0/
+Cuba-Libre-v1.2.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -64,6 +64,13 @@ With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720
 ### Comparing the two new controls
 
 Change one option in **Play → Quick Settings** with the game closed, then launch it again.
+
+1. Choose **Smooth** or **High**, DLSS Ultra Quality, 1920×1080 or 2560×1440, and RCAS with a nonzero strength. Keep the same time of day and weather. Look at a parked car in the sun, then move the camera slowly. Compare **Daylight edges** on and off while **Sun shadow distance (test)** stays off.
+2. With Daylight edges on, compare **Sun shadow distance (test)** separately. Check the shadows of cars, fences and roadside trees at medium distance. Keep it off if edges look harder or shadows change abruptly. This changes only the maximum search width of the two middle cascades where soft shadows are active. An explicit width override wins.
+
+**Daylight edges** defaults to on. It needs the NVIDIA HDR RCAS path and the expected Ultra Quality input dimensions. Native / DLAA, Ray Reconstruction, other scaling modes and Original retain their previous sharpening path. The launcher shows Standby for known incompatible selections. Look for `Daylight edges active` in the session's Native log to confirm actual use. Turning off both controls restores the 1.1.0 behavior at the same lighting preset. Neither control forces higher RT settings.
+
+### Memory and local light controls
 
 - **Texture memory → Adaptive** permits one asynchronous allocation at a time with at least 512 MiB of headroom after the allocation. Up to 36 MiB of extra empty heaps may be available for uploads until the original five-second expiry. **Original** switches both changes off. Use it for comparison if you see texture pop-in, stutters or memory pressure.
 - **RT light fix (experimental)** defaults to **Off**. With NVIDIA hardware, DXR 1.1 and active RT, it lets eligible shadow passes use stable local light structures. It does not enable Max RT. Try **On** on the same night route. Check moving headlights, contact shadows, flicker and frame time. It may have no visible effect if the scene never uses this path.

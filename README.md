@@ -1,6 +1,6 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v1.1.0
+# Cuba Libre v1.2.0 Visual Fidelity
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
@@ -8,7 +8,13 @@ Cuba Libre brings the graphics controls developed through Tequila Private R21 to
 
 **[Install on Windows](INSTALL.md)** · [Compare with Tequila](#what-changed-from-tequila) · [Reference PC](#reference-pc) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
-## New in 1.1.0
+## New in 1.2.0
+
+**Daylight edges** reduces the extra contrast from sharpening at stair-step corners. Smooth and High can use it with DLSS Ultra Quality at 1080p and 1440p. It reuses the current HDR RCAS pass and its five pixel samples. You can compare the previous image by turning it off and restarting.
+
+**Sun shadow distance (test)** changes the soft shadow search in the two middle distance bands. It stays off by default because a smaller radius may expose harder edges. [Compare one control at a time](INSTALL.md#comparing-the-two-new-controls) with a parked car in direct sunlight.
+
+## Other graphics controls
 
 - **Texture memory** defaults to **Adaptive**. The renderer can bring one texture heap at a time into local memory in the background. It checks the current budget and falls back to the original path when headroom runs low.
 - **RT light fix** is an optional experiment for local shadows on compatible NVIDIA hardware. It defaults to **Off**. It leaves the existing ray tracing and lighting presets in place.
@@ -18,7 +24,7 @@ Compare the same route with one option changed per run. A shorter wait for an in
 
 ## First launch
 
-1. For a packaged release, use **Cuba-Libre-v1.1.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+1. For a packaged release, use **Cuba-Libre-v1.2.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
 2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
 3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
@@ -34,10 +40,10 @@ Compare the same route with one option changed per run. A shorter wait for an in
 
 The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began. Later upstream versions may differ. Native D3D12, hardware ray tracing, upscaling and frame generation come from upstream.
 
-| Area | Tequila at the branch point | Cuba Libre v1.1.0 |
+| Area | Tequila at the branch point | Cuba Libre v1.2.0 |
 | --- | --- | --- |
 | Series S and DLAA | The renderer supported specific sizes. The launcher hid Native / DLAA and switched saved selections to Quality. | Exposes the existing 1:1 path on RTX with DLSS and one of [seven supported resolutions](INSTALL.md#3-choose-graphics-settings). |
-| Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Smooth limits sharpening on dark edges and bright highlights in the 1080p Ultra Quality path. High also raises eligible automatic lighting and shadow settings. |
+| Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Daylight edges protects midtone corners at both supported Ultra Quality sizes. High also raises eligible automatic lighting and shadow settings. |
 | Water reflections | Upstream reflection processing. | **Original** keeps the R5 water filter. **Fidelity** also rejects samples that fell outside the previous camera view. |
 | Texture streaming and pipelines | Existing memory budgets and pipeline preparation. | R21 spaces out optional texture moves, combines compatible uploads and prioritizes selected draw states within the existing warm-up limit. |
 | Diagnostics | Main launcher log and performance overlay. | Regular Native runs get separate session folders with frame data and settings snapshots. The F9 overlay distinguishes rendered FPS from displayed FPS. |
@@ -45,7 +51,7 @@ The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recomp
 
 ![Quick Settings with Series S, 1080p, DLSS Ultra Quality, XeSS 2×, Fidelity water and Smooth lighting](docs/cuba-libre/quick-settings.png)
 
-**Native PC** selects the engine. **Native / DLAA** renders at the selected resolution. **Ultra Quality** renders fewer pixels and reconstructs the output. The special Smooth sharpening path targets 1472×832 → 1920×1080. High may use more GPU time and memory.
+**Native PC** selects the engine. **Native / DLAA** renders at the selected resolution. **Ultra Quality** renders fewer pixels and reconstructs the output. Daylight edges targets 1472×832 → 1920×1080 and 1968×1104 → 2560×1440. Native / DLAA keeps its previous image processing. High may use more GPU time and memory.
 
 ## Reference PC
 
@@ -74,4 +80,4 @@ The package contains replacement shaders and pipeline descriptions. Your PC stil
 
 Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
 
-The corresponding source package uses the name `Cuba-Libre-v1.1.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
+The corresponding source package uses the name `Cuba-Libre-v1.2.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
