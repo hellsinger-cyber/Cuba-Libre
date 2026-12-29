@@ -563,6 +563,39 @@ struct Blend {
     interp: f32,
 }
 
+/// Rain Fidelity only touches the free-roam particle override already owned by
+/// the rain fix. The render thread only sees a weight, never title pointers.
+fn rain_fidelity() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CUBA_LIBRE_V13_RAIN_FIDELITY").as_deref() == Ok("1"))
+}
+
+static WET_WEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Original precipitation, smoothly gated for the renderer. This is not a
+/// measurement of accumulated puddles or wet surfaces after the rain stops.
+pub(crate) fn wet_strength() -> f32 {
+    f32::from_bits(WET_WEIGHT.load(Ordering::Relaxed))
+}
+
+fn smooth_band(value: f32, from: f32, to: f32) -> f32 {
+    let x = ((value - from) / (to - from)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn wet_gate(amount: f32) -> f32 {
+    if amount.is_finite() { smooth_band(amount, 0.08, 0.34) } else { 0.0 }
+}
+
+/// At most eight percentage points. Keep the low and high ends exact and
+/// preserve the order of intensities even on the descending side of the lift.
+fn visible_rain(amount: f32) -> f32 {
+    if !(0.08..0.78).contains(&amount) {
+        return amount;
+    }
+    amount + 0.08 * wet_gate(amount) * (1.0 - smooth_band(amount, 0.40, 0.78))
+}
+
 struct Plan {
     patches: [Option<Patch>; 2],
     intensity: f32,
@@ -577,6 +610,7 @@ struct State {
     rain_pair: Option<(u32, u32)>,
     // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
     logged_active: Option<(i32, i32, u8, bool)>,
+    logged_wet_gate: f32,
     logged_disabled_wet: bool,
     // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
     last_roots: (usize, usize),
@@ -614,13 +648,61 @@ impl State {
         }
     }
 
+    // Only enhance a pair we can own together. The original rain fix still
+    // handles one channel when the other belongs to a script or is disabled.
+    fn drive(
+        &mut self,
+        types: Option<Types>,
+        blend: Option<Blend>,
+        fx: &AtomicU32,
+        second: &AtomicU32,
+        paired: bool,
+        fidelity: bool,
+    ) -> (f32, f32) {
+        let eligible = fidelity && paired && blend.is_some() && {
+            let bits = second.load(Ordering::Relaxed);
+            let value = f32::from_bits(bits);
+            self.rain_pair.is_some_and(|(_, mine)| mine == bits) || (value.is_finite() && value < 0.0)
+        };
+        let source = self.update_fx(types, blend, fx, eligible);
+        self.pair_rain(second, paired);
+        if !eligible || source <= 0.0 {
+            return (source, 0.0);
+        }
+        let Some((before, mine)) = self.fx else { return (source, 0.0) };
+        if fx.load(Ordering::Relaxed) != mine {
+            // A script took the main channel during the update. Give up the
+            // other one only if it still contains our own value.
+            self.fx = None;
+            self.pair_rain(second, false);
+            return (source, 0.0);
+        }
+        if self.rain_pair.is_some_and(|(_, value)| value == mine) && second.load(Ordering::Relaxed) == mine {
+            return (source, wet_gate(source));
+        }
+        // Lost the other channel between the eligibility check and the write.
+        // Fall back to the original intensity without overwriting a new owner.
+        self.pair_rain(second, false);
+        let plain = source.to_bits();
+        if mine != plain {
+            self.fx = fx.compare_exchange(mine, plain, Ordering::Relaxed, Ordering::Relaxed).ok().map(|_| (before, plain));
+        }
+        (source, 0.0)
+    }
+
+    #[cfg(test)]
     fn update(&mut self, types: Option<Types>, blend: Option<Blend>, fx: &AtomicU32) {
+        self.update_fx(types, blend, fx, false);
+    }
+
+    /// Return the original amount only after acquiring or retaining our FX.
+    fn update_fx(&mut self, types: Option<Types>, blend: Option<Blend>, fx: &AtomicU32, lift: bool) -> f32 {
         let Some(types) = types else {
             // A transient invalid table or count drops our FX override but keeps
             // remembered preset patches so disabling later can still restore them
             // if the same table returns.
             self.release_fx(fx);
-            return;
+            return 0.0;
         };
         if self.table.is_some_and(|old| old.table != types.table) {
             self.release_fx(fx);
@@ -654,7 +736,7 @@ impl State {
             }
             self.patches = kept_unresolved;
             self.release_fx(fx);
-            return;
+            return 0.0;
         }
         for (i, change) in wanted.iter().enumerate() {
             let Some(patch) = *change else { continue };
@@ -689,7 +771,7 @@ impl State {
                     }
                     self.patches = [None; 2];
                     self.release_fx(fx);
-                    return;
+                    return 0.0;
                 }
                 wrote_preset = true;
             }
@@ -717,13 +799,13 @@ impl State {
                 }
                 self.patches = [None; 2];
                 self.release_fx(fx);
-                return;
+                return 0.0;
             }
         }
         self.patches = wanted;
         let Some(plan) = plan else {
             self.release_fx(fx);
-            return;
+            return 0.0;
         };
         let now = fx.load(Ordering::Relaxed);
         let owned = self.fx.filter(|&(_, mine)| mine == now);
@@ -732,19 +814,24 @@ impl State {
             let current = f32::from_bits(now);
             // Acquire only from the game's finite negative inactive sentinel (e.g. -1.0).
             if !(current.is_finite() && current < 0.0) {
-                return;
+                return 0.0;
             }
         }
         let original = owned.map_or(now, |(saved, _)| saved);
-        let mine = plan.intensity.to_bits();
+        let mine = (if lift { visible_rain(plan.intensity) } else { plan.intensity }).to_bits();
         if self.fx == Some((original, mine)) && now == mine {
-            return;
+            return plan.intensity;
         }
         if fx
             .compare_exchange(now, mine, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
             self.fx = Some((original, mine));
+            plan.intensity
+        } else {
+            // Lost the compare-exchange. Do not copy a stale value to the other channel.
+            self.fx = None;
+            0.0
         }
     }
 }
@@ -762,6 +849,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     fx: None,
     rain_pair: None,
     logged_active: None,
+    logged_wet_gate: 0.0,
     logged_disabled_wet: false,
     last_roots: (0, 0),
     mapped_cache: MappedCache::new(),
@@ -881,15 +969,16 @@ pub(crate) unsafe fn tick() {
     let enabled = asked().unwrap_or(site.default_on);
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: SITE was validated at install and the caller keeps the records live.
-    unsafe { tick_at(site, &mut state, enabled) }
+    let wet = unsafe { tick_at(site, &mut state, enabled) };
+    WET_WEIGHT.store(wet.to_bits(), Ordering::Relaxed);
 }
 
 // Same safety requirements as tick, with a validated site and exclusive state.
-unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
+unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) -> f32 {
     let check_disabled_rain =
         !enabled && !state.logged_disabled_wet && tracing::enabled!(tracing::Level::INFO);
-    if !enabled && !check_disabled_rain && state.fx.is_none() && state.patches == [None; 2] {
-        return;
+    if !enabled && !check_disabled_rain && state.fx.is_none() && state.rain_pair.is_none() && state.patches == [None; 2] {
+        return 0.0;
     }
     // SAFETY: on the weather thread after its update. All globals were checked
     // at install. Only this tick holds references into the live weather table.
@@ -909,12 +998,13 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
         let mission = site.mission_or_cutscene_with(&mut state.mapped_cache);
         let blend = (enabled && !mission).then(|| site.active_blend());
         let fx = AtomicU32::from_ptr((base + RAIN_FX_OVERRIDE) as *mut u32);
-        state.update(types, blend, fx);
         // Both words belong to RAIN_SET (see trainer::rain_override).
         // valid_image checks the aligned, writable pair before installing.
         let second = AtomicU32::from_ptr((base + RAIN_FX_OVERRIDE + 4) as *mut u32);
         static PAIR: OnceLock<bool> = OnceLock::new();
-        state.pair_rain(second, *PAIR.get_or_init(|| std::env::var("TEQUILA_R4_RAIN").as_deref() != Ok("0")));
+        let paired = *PAIR.get_or_init(|| std::env::var("TEQUILA_R4_RAIN").as_deref() != Ok("0"));
+        let fidelity = rain_fidelity();
+        let (source, wet) = state.drive(types, blend, fx, second, paired, fidelity);
         // Inspect only contributing records, after restoring any live F10 patches.
         if check_disabled_rain
             && !mission
@@ -934,7 +1024,9 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
             (b.prev, b.next, patched, f32::from_bits(mine))
         });
         let compact = active_key.map(|(p, n, c, _)| (p, n, c, state.rain_pair.is_some()));
-        if compact != state.logged_active {
+        // Report transitions and substantial changes in the wet gate, not each interpolation step.
+        if compact != state.logged_active || (wet - state.logged_wet_gate).abs() >= 0.25 {
+            state.logged_wet_gate = wet;
             state.logged_active = compact;
             if let Some((prev, next, patched, intensity)) = active_key {
                 let atmosphere = state
@@ -962,6 +1054,9 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
                     next,
                     patched,
                     intensity,
+                    original_intensity = source,
+                    rain_fidelity = fidelity,
+                    wet_strength = wet,
                     atmosphere = %atmosphere,
                     precipitation = %precipitation,
                     paired = state.rain_pair.is_some(),
@@ -979,6 +1074,7 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
                 tracing::info!(reason, "rain fix: released");
             }
         }
+        wet
     }
 }
 
@@ -1161,6 +1257,82 @@ mod tests {
         fn intensity(&self) -> f32 {
             f32::from_bits(self.fx.load(Ordering::Relaxed))
         }
+    }
+
+    #[test]
+    fn v13_visibility_is_bounded_monotone_and_fades_without_forcing_rain() {
+        let mut last = 0.0;
+        for i in 0..=10_000 {
+            let source = i as f32 / 10_000.0;
+            let fx = visible_rain(source);
+            assert!(fx >= last && fx >= source && fx <= source + 0.080001 && fx <= 1.0);
+            assert!(fx - last < 0.0002);
+            if source <= 0.08 || source >= 0.78 {
+                assert_eq!(fx, source);
+            }
+            last = fx;
+        }
+        assert!((visible_rain(0.35) - 0.43).abs() < 0.00001);
+        assert_eq!(wet_gate(0.08), 0.0);
+        assert_eq!(wet_gate(0.34), 1.0);
+        assert_eq!(wet_gate(1.0), 1.0);
+        assert_eq!(wet_gate(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn v13_rain_uses_unmodified_blend_and_releases_both_channels() {
+        let world = World::new();
+        let types = world.init();
+        let original = types.preset(17);
+        let mut state = State::default();
+        let second = AtomicU32::new((-2.0f32).to_bits());
+        let second_value = || f32::from_bits(second.load(Ordering::Relaxed));
+        let wet = Some(Blend { prev: 0, next: 17, interp: 0.25 });
+        for stop in [Some(DRY), None] {
+            for _ in 0..3 {
+                let (base, weight) = state.drive(Some(types), wet, &world.fx, &second, true, true);
+                assert_eq!(base, 0.1875);
+                assert_eq!(weight, wet_gate(base));
+                assert!(weight > 0.0 && weight < 1.0);
+                assert_eq!(world.intensity(), visible_rain(base));
+                assert_eq!(second_value(), world.intensity());
+                assert_eq!(types.preset(17), types.preset(8));
+            }
+            assert_eq!(state.drive(Some(types), stop, &world.fx, &second, true, true), (0.0, 0.0));
+            assert_eq!(world.intensity(), -1.0);
+            assert_eq!(second_value(), -2.0);
+            assert_eq!(types.preset(17), original);
+        }
+        assert!(state.drive(Some(types), wet, &world.fx, &second, true, true).1 > 0.0);
+        assert_eq!(state.drive(None, wet, &world.fx, &second, true, true), (0.0, 0.0));
+        assert_eq!(world.intensity(), -1.0);
+        assert_eq!(second_value(), -2.0);
+    }
+
+    #[test]
+    fn v13_rain_honours_disabled_pair_and_external_owners() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let second = AtomicU32::new((-1.0f32).to_bits());
+        let wet = Some(Blend { prev: 0, next: 17, interp: 0.5 });
+        let mut run = |paired, fidelity| state.drive(Some(types), wet, &world.fx, &second, paired, fidelity);
+        assert_eq!(run(true, false), (0.375, 0.0));
+        assert_eq!(world.intensity(), 0.375);
+        assert_eq!(run(false, true), (0.375, 0.0));
+        assert_eq!(world.intensity(), 0.375);
+        assert_eq!(second.load(Ordering::Relaxed), (-1.0f32).to_bits());
+        assert_eq!(run(true, true), (0.375, 1.0));
+        second.store(0.7f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(run(true, true), (0.375, 0.0));
+        assert_eq!(world.intensity(), 0.375);
+        assert_eq!(second.load(Ordering::Relaxed), 0.7f32.to_bits());
+        second.store((-1.0f32).to_bits(), Ordering::Relaxed);
+        assert_eq!(run(true, true), (0.375, 1.0));
+        world.fx.store(0.1f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(run(true, true), (0.0, 0.0));
+        assert_eq!(world.intensity(), 0.1);
+        assert_eq!(second.load(Ordering::Relaxed), (-1.0f32).to_bits());
     }
 
     #[test]
