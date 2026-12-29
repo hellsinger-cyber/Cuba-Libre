@@ -1,6 +1,6 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v2.0.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v2.1.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
@@ -63,3 +63,7 @@ The paired precipitation adjustment builds on the existing rain fix by Enlil, kG
 - **Darner / TrustNo1 and PengVIn (Panzanella)** ([7eff0099](https://git.gtahub.st/TrustNo1/Darner/src/commit/7eff00991daebd878f74a6fe1694925d005a0aa9/native/crates/darner-pc/src/render/smooth/water.rs), GPL-3.0-or-later) — water reflection gather, shader and tests, adapted for Private R4.
 - **Sebastiannnnnnnnnnnnnnnn** ([#176](https://github.com/recompdev/tequila/pull/176), [#177](https://github.com/recompdev/tequila/pull/177), GPL-3.0-or-later) — Max RT distance checks during pauses and decommit retries around refused pages.
 - **Sebastiannnnnnnnnnnnnnnn** ([#182](https://github.com/recompdev/tequila/pull/182), [#183](https://github.com/recompdev/tequila/pull/183), GPL-3.0-or-later) — empty-text handling and typed null descriptors, adapted to Private R5 lazy depth views.
+
+## v2.1.0 Native performance work
+
+The bounded barrier storage and descriptor sweep draw on [Tequila Native PR #392](https://github.com/recompdev/tequila/pull/392) by MagdalenaBaie, reviewed at 78a0b9b7. The local implementations retain Cuba Libre's descriptor types and resource lifetime checks. The worker state restoration follows the [prior upstream wait logic](https://github.com/recompdev/tequila/blob/dc9231d5cbbde13a357e1c938f038ff3d7272c9a/native/crates/tequila-pc/src/engine/futex.rs#L438-L474). The Tequila license and existing notices continue to apply.
