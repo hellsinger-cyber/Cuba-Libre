@@ -24,7 +24,7 @@ function show(host: HTMLElement, logo: string, coast: string): void {
     <div class="isla-shade"></div>
     <div class="isla-lockup" data-no-i18n>
       <div class="isla-sign"><img alt="Cuba Libre" draggable="false"><div class="isla-sheen"></div></div>
-      <div class="isla-edition">v1.9.0 · Automotive Fidelity</div>
+      <div class="isla-edition">v2.0.0 · Character & Motion Fidelity</div>
     </div>
     <div class="isla-skip">Click anywhere to skip</div>`
   panel.querySelector('img')!.src = logo
