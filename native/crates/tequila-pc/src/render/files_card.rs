@@ -271,31 +271,47 @@ fn preflight_enabled() -> bool {
     *ENABLED.get_or_init(|| super::dlss_inputs::says("TEQUILA_R20_PREFLIGHT"))
 }
 
-/// Keep first fit unless a nearby local heap has an exact hole. Under pressure
-/// this can leave a larger contiguous span for the next upload or OnlyFree copy.
-/// Only inspect cached lengths on neighbours, never scan their allocation maps.
-fn open_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool) -> Option<(usize, bool)> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hole {
+    First,
+    Exact,
+    Tighter,
+}
+
+/// R14 exact matches still win. For an adaptive upload, also remember a
+/// tighter fit in those same eight neighbours. The longest span is cached:
+/// no extra map walk, allocation, DXGI query or copy under the heap lock.
+/// Compaction still follows the exact placement rule simulated by Preview.
+fn open_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool, adaptive: bool) -> Option<(usize, Hole)> {
     let first = heaps.iter().position(|h| h.as_ref().is_some_and(|h| {
         h.beside == beside && h.closing.is_none() && (!h.spare || upload) && h.stretches.longest >= bytes
     }))?;
-    let fallback = Some((first, false));
+    let mut choice = (first, Hole::First);
     if !pack || beside {
-        return fallback;
+        return Some(choice);
     }
     let holes = &heaps[first].as_ref()?.stretches;
-    // The existing within-heap best fit already handles exact holes. Keep the extra
-    // work bounded even for highly fragmented heaps while holding the heap lock.
-    if holes.longest == bytes || holes.free.len() > 8 || holes.free.values().any(|&len| len == bytes) {
-        return fallback;
+    // Stretches::take already uses the smallest adequate span in the chosen
+    // heap. A neighbour must improve on that span, not just its maximum.
+    if holes.longest == bytes || holes.free.len() > 8 {
+        return Some(choice);
+    }
+    let mut best = holes.longest;
+    for &len in holes.free.values() {
+        if len == bytes { return Some(choice); }
+        if len > bytes { best = best.min(len); }
     }
     for (n, h) in heaps.iter().enumerate().skip(first + 1).take(8) {
-        if let Some(h) = h
-            && !h.beside && h.closing.is_none() && h.used != 0 && h.stretches.longest == bytes
-        {
-            return Some((n, true));
+        let Some(h) = h else { continue };
+        if h.beside || h.closing.is_some() || h.used == 0 || h.spare { continue; }
+        let span = h.stretches.longest;
+        if span == bytes { return Some((n, Hole::Exact)); }
+        if adaptive && upload && span > bytes && span < best {
+            best = span;
+            choice = (n, Hole::Tighter);
         }
     }
-    fallback
+    Some(choice)
 }
 
 // R20, after Tequila #275 and VODKA Continued #634. Under the existing heap
@@ -674,6 +690,8 @@ pub(super) struct Counts {
     async_fallbacks: AtomicU64,
     spare_saves: AtomicU64,
     spare_hits: AtomicU64,
+    tighter_uploads: AtomicU64,
+    pending_reused: AtomicU64,
 }
 
 /// See the module.
@@ -804,14 +822,18 @@ impl Card {
     fn take_with_policy(&self, kind: usize, bytes: u64, of: &Weak<Tex>, request: Allocation, enabled: bool) -> Result<Option<(ID3D12Heap, Place)>, String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let size = HEAP[kind].max(bytes);
-        let pack = enabled && request != Allocation::Move && (request == Allocation::OnlyFree || bytes >= HEAP[kind] / 16) && self.short.load(Relaxed);
+        // Use the existing pressure flag. Include 1 MiB uploads on the 32 MiB
+        // heaps in the adaptive search, leaving small suballocations alone.
+        let adaptive = self.reuse_heaps && request == Allocation::Upload && bytes >= HEAP[kind] / 32;
+        let pack = enabled && request != Allocation::Move
+            && (request == Allocation::OnlyFree || bytes >= HEAP[kind] / 16 || adaptive) && self.short.load(Relaxed);
         let mut gate = None;
         let (heaps, full) = loop {
             let mut heaps = lock(&self.heaps);
             // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
             let full = request != Allocation::OnlyFree && limit::beside() && self.left.load(Relaxed) < size as i64;
             for beside in [false, true].into_iter().take(1 + usize::from(full)) {
-                if let Some((n, packed)) = open_heap(&heaps[kind], beside, bytes, pack, request == Allocation::Upload)
+                if let Some((n, packed)) = open_heap(&heaps[kind], beside, bytes, pack, request == Allocation::Upload, adaptive && !full)
                     && let Some(h) = &mut heaps[kind][n]
                     && let Some(at) = h.stretches.take(bytes)
                 {
@@ -822,7 +844,9 @@ impl Card {
                     h.empty = None;
                     h.used += bytes;
                     h.of.insert(at, of.clone());
-                    if packed {
+                    if packed == Hole::Tighter {
+                        self.counts.tighter_uploads.fetch_add(1, Relaxed);
+                    } else if packed == Hole::Exact {
                         self.counts.exact_holes.fetch_add(1, Relaxed);
                         self.counts.exact_bytes.fetch_add(bytes, Relaxed);
                     }
@@ -834,20 +858,28 @@ impl Card {
             if request == Allocation::OnlyFree {
                 return Ok(None);
             }
-            // A new upload would grow local memory. Reopen only an unstarted local compaction
-            // that cannot finish with the current holes. If even the average allocation exceeds
-            // the longest hole, at least one will fail. Never interrupt a copy or a migration.
+            // If the average allocation exceeds the longest hole, compaction
+            // cannot finish. Under urgent pressure also let an adaptive upload
+            // use the empty part of an unstarted local compaction rather than
+            // grow a new heap to replace the one about to be retired. A worker
+            // clears pending under this lock before starting the first copy.
+            // Migrations, system heaps and moves already started are excluded.
             if request == Allocation::Upload && !full && self.short.load(Relaxed) {
+                let urgent = adaptive && self.headroom.load(Relaxed) < URGENT;
                 let open = heaps[kind].iter().flatten().filter(|h| !h.beside && !h.spare && h.closing.is_none());
                 let longest = open.map(|h| h.stretches.longest).max().unwrap_or(0);
                 for (n, h) in heaps[kind].iter_mut().enumerate() {
                     if let Some(h) = h
                         && h.pending && h.closing.is_some() && !h.beside && h.bytes == HEAP[kind]
-                        && h.used > longest.saturating_mul(h.of.len() as u64)
+                        && h.used != 0 && h.empty.is_none() && !h.spare
+                        && (urgent || h.used > longest.saturating_mul(h.of.len() as u64))
                         && let Some(at) = h.stretches.take(bytes)
                     {
                         // Same cooldown as an OnlyFree miss. The queued source check sees
                         // the cancellation under this lock, before issuing any new work.
+                        if urgent && h.used <= longest.saturating_mul(h.of.len() as u64) {
+                            self.counts.pending_reused.fetch_add(1, Relaxed);
+                        }
                         (h.closing, h.pending, h.rests) = (None, false, Some(Instant::now()));
                         h.used += bytes;
                         h.of.insert(at, of.clone());
@@ -1440,7 +1472,7 @@ impl Card {
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; {} allocation queries reused; R14 heaps reopened={} r14_exact_holes={} r14_exact_mib={}; \
              r20_preflight={} r20_fit={} r20_reject={} r20_fallback={} r20_alternate={}; \
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
-             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}",
+             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1467,6 +1499,7 @@ impl Card {
             u8::from(self.pace_moves), n(&c.move_limited), n(&c.move_urgent), n(&c.rebounds), n(&c.calm_skips), n(&c.queue_busy),
             u8::from(self.residency.is_some()), n(&c.heap_calls), n(&c.heap_us), n(&c.heap_max_us), n(&c.async_heaps), n(&c.async_fallbacks),
             u8::from(self.reuse_heaps), n(&c.spare_saves), n(&c.spare_hits),
+            n(&c.tighter_uploads), n(&c.pending_reused),
         )
     }
 }
@@ -1867,6 +1900,99 @@ mod tests {
     use super::super::testgpu::Gpu;
     use super::*;
 
+    // Exercise both Texture memory settings without changing the environment
+    // of another test. Card::new only registers a Weak for emergency cleanup.
+    fn v16_card(device: &ID3D12Device, adaptive: bool) -> Arc<Card> {
+        let mut card = Arc::into_inner(Card::new(device).unwrap()).unwrap();
+        card.reuse_heaps = adaptive;
+        Arc::new(card)
+    }
+
+    #[test]
+    fn v16_tighter_upload_leaves_a_large_span_for_the_next_texture() {
+        let gpu = Gpu::get().expect("texture heap test requires D3D12");
+        let run = |adaptive, short, purpose| {
+            let card = v16_card(&gpu.device, adaptive);
+            let take = |n, how| card.take_with_policy(1, n, &Weak::new(), how, true).unwrap().unwrap().1;
+            // Keep a 16 MiB hole in the first heap and a 10 MiB hole in
+            // the next. Neither is an exact fit for the 8 MiB request.
+            let large = take(16 << 20, Allocation::Upload);
+            let b = take(16 << 20, Allocation::Upload);
+            let medium = take(10 << 20, Allocation::Upload);
+            let d = take(22 << 20, Allocation::Upload);
+            card.give(large);
+            card.give(medium);
+            card.short.store(short, Relaxed);
+            let small = take(8 << 20, purpose);
+            let next = take(16 << 20, Allocation::Upload);
+            let tight = adaptive && short && purpose == Allocation::Upload;
+            assert_eq!(small.heap == medium.heap, tight);
+            assert_eq!(next == large, tight);
+            assert_eq!(card.counts.tighter_uploads.load(Relaxed), u64::from(tight));
+            assert_eq!(card.counts.exact_holes.load(Relaxed), 0);
+            let peak = card.memory().0;
+            for p in [small, next, b, d] { card.give(p); }
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+            peak
+        };
+        let original = run(false, true, Allocation::Upload);
+        let adaptive = run(true, true, Allocation::Upload);
+        println!("v16 synthetic texture heap peak original={original} adaptive={adaptive} bytes");
+        assert_eq!((original, adaptive), (3 * HEAP[1], 2 * HEAP[1]));
+        assert_eq!(run(true, false, Allocation::Upload), original);
+        assert_eq!(run(true, true, Allocation::OnlyFree), original);
+        assert_eq!(run(true, true, Allocation::Move), original);
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    #[test]
+    fn v16_pending_upload_reuse_respects_copy_start_pressure_and_original() {
+        let gpu = Gpu::get().expect("texture heap test requires D3D12");
+        let run = |adaptive, pending, margin| {
+            let card = v16_card(&gpu.device, adaptive);
+            let take = |n| card.take_with_policy(1, n, &Weak::new(), Allocation::Upload, true).unwrap().unwrap().1;
+            let a = take(24 << 20);
+            let b = take(8 << 20);
+            let key = described(3, 2048, 1024, 1, 1, 28);
+            let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
+            let old = tex.there().unwrap();
+            let p = old.place;
+            assert_eq!((p.heap, p.bytes), (1, 8 << 20));
+            card.give(b);
+            // The move is feasible, but an incoming 16 MiB texture would
+            // otherwise require a whole new heap before that move finishes.
+            {
+                let mut heaps = lock(&card.heaps);
+                let h = heaps[1][p.heap].as_mut().unwrap();
+                h.closing = Some(Instant::now());
+                h.pending = pending;
+            }
+            lock(&card.moves).push_back((Arc::downgrade(&tex), Relocate::OnlyFree { heap: p.heap, at: p.at }));
+            card.short.store(true, Relaxed);
+            card.headroom.store(margin, Relaxed);
+            let upload = take(16 << 20);
+            let reused = adaptive && pending && margin < URGENT;
+            assert_eq!(upload.heap == p.heap, reused);
+            assert_eq!(card.counts.pending_reused.load(Relaxed), u64::from(reused));
+            assert_eq!(card.memory().0, if reused { 2 * HEAP[1] } else { 3 * HEAP[1] });
+            if reused {
+                assert!(upload.at >= p.at + p.bytes);
+                let mut worker = Worker::default();
+                worker.moves(&card);
+                assert!(worker.flights.is_empty() && lock(&card.moves).is_empty());
+                assert!(Arc::ptr_eq(&old, &tex.there().unwrap()));
+            }
+            card.give(a);
+            card.give(upload);
+        };
+        run(true, true, URGENT - 1);
+        run(true, false, URGENT - 1);
+        run(true, true, URGENT);
+        run(false, true, URGENT - 1);
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
     #[test]
     fn v11_growth_needs_fresh_and_cached_margin_after_the_allocation() {
         let n = HEAP[1];
@@ -2181,13 +2307,13 @@ mod tests {
         {
             let mut heaps = lock(&card.heaps);
             let small = &mut heaps[0];
-            assert_eq!(open_heap(small, false, part, true, true), Some((1, true)));
+            assert_eq!(open_heap(small, false, part, true, true, false), Some((1, Hole::Exact)));
             small[1].as_mut().unwrap().closing = Some(Instant::now());
-            assert_eq!(open_heap(small, false, part, true, true), Some((0, false)));
+            assert_eq!(open_heap(small, false, part, true, true, false), Some((0, Hole::First)));
             small[1].as_mut().unwrap().closing = None;
             small[1].as_mut().unwrap().beside = true;
-            assert_eq!(open_heap(small, false, part, true, true), Some((0, false)));
-            assert_eq!(open_heap(small, true, part, true, true), Some((1, false)));
+            assert_eq!(open_heap(small, false, part, true, true, false), Some((0, Hole::First)));
+            assert_eq!(open_heap(small, true, part, true, true, false), Some((1, Hole::First)));
             small[1].as_mut().unwrap().beside = false;
         }
         card.give(first);
