@@ -5,6 +5,7 @@
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -Fo water_fidelity.dxil water_gather.hlsl
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D PRIVATE_R10=1 -Fo water_r10.dxil water_gather.hlsl
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D CUBA_WATER_15=1 -Fo water_15.dxil water_gather.hlsl
+//   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D CUBA_WATER_15=1 -D CUBA_WATER_16=1 -Fo water_16.dxil water_gather.hlsl
 //
 // The engine sends one ray for each four points of its water and only blends the frames before over them. Here a point takes the light of the rays
 // around it that fit the slope of its own wave, and of its own frames before what is not further from it than those rays are from each other.
@@ -146,8 +147,13 @@ bool surface_at(int2 q, float2 size, out Surface s) {
 }
 
 // How unlikely it is for a surface to send a ray to a place, from 1 at the middle of its lobe. The lobe falls with the square of this.
+#ifdef CUBA_WATER_16
+float unlikely(Surface s, float3 to, float3 eye) {
+    float3 middle = normalize(to - s.place) - eye;
+#else
 float unlikely(Surface s, float3 to) {
     float3 middle = normalize(to - s.place) - normalize(s.place);
+#endif
     float along = dot(middle, s.normal), square = along * along;
     return along <= 0.0 ? 1e3 : 1.0 + (dot(middle, middle) - square) / (square * s.alpha * s.alpha);
 }
@@ -185,8 +191,19 @@ void load(int at, int2 p, int2 count, float2 size, float k) {
     if (!surface_at(p * EACH + int2(spot & 1u, spot >> 1), size, s)) return;
     float far = distances[p].x;
     float3 to = s.place + octahedral(ray) * (far > 0.0 && far < SKY ? far : SKY);
+#ifdef CUBA_WATER_16
+    // Store the subpixel location once per shared ray. The only packed
+    // numbers are exact half-steps in [0.5, 10] and [0.5, 8]. Bias both
+    // origins by 0.5 so even the first row yields a normal positive
+    // float in hits.w. Invalid hits still use -1. No lighting is rounded.
+    float2 tile = float2(at % SIDE_X, at / SIDE_X);
+    float2 tap_location = tile + 0.5 + float2(spot & 1u, spot >> 1) * 0.5;
+    hits[at] = float4(to, asfloat(f32tof16(tap_location.x) | (f32tof16(tap_location.y) << 16)));
+    lights[at] = float4(hold_down(max(colour, 0.0), k), unlikely(s, to, normalize(s.place)));
+#else
     hits[at] = float4(to, float(spot));
     lights[at] = float4(hold_down(max(colour, 0.0), k), unlikely(s, to));
+#endif
 }
 
 // Where in the frame before the water faced the way it does here now, so that a wave takes its picture along.
@@ -247,7 +264,13 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
     float flatness = clamp(length(s.place) / max(abs(s.place.z), 1e-3), 1.0, FLATTEST);
     float2 shape = float2(1.0 / flatness, flatness) * -0.5;
     int2 own = int2(within), middle = own / EACH + REACH;
+#ifdef CUBA_WATER_16
+    // DXC otherwise emits a separate normalization in every unrolled tap.
+    float3 eye = normalize(s.place);
+    float2 origin = float2(own) * 0.5 + float2(REACH) + 0.5;
+#else
     float2 spot = float2(own & 1) * 0.5 - 0.25;
+#endif
     float4 sum = 0.0, mean = 0.0;
     float3 square = 0.0;
     [unroll] for (int y = -2; y <= 2; ++y) {
@@ -257,8 +280,14 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
             int at = (middle.y + y) * SIDE_X + middle.x + x;
             float4 hit = hits[at], light = lights[at];
             if (hit.w < 0.0) continue;
+#ifdef CUBA_WATER_16
+            uint location = asuint(hit.w);
+            float2 away = float2(f16tof32(location), f16tof32(location >> 16)) - origin;
+            float part = min(light.a / unlikely(s, hit.xyz, eye), 1.0), fits = part * part + ANY, far = dot(away * away, shape);
+#else
             float2 away = float2(x, y) + float2(int(hit.w) & 1, int(hit.w) >> 1) * 0.5 - 0.25 - spot;
             float part = min(light.a / unlikely(s, hit.xyz), 1.0), fits = part * part + ANY, far = dot(away * away, shape);
+#endif
             if (abs(y) < REACH.y && abs(x) < REACH.x) sum += float4(light.rgb, 1.0) * fits * exp(far / (NEAR * NEAR));
             float w = fits * exp(far / (AROUND * AROUND));
             mean += float4(light.rgb, 1.0) * w;

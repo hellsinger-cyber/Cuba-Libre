@@ -40,6 +40,7 @@ const WEIGHT: u64 = 0x90;
 const PREVIOUS: &[u8] = include_bytes!("../../../shaders/water_gather.dxil");
 const FIDELITY: &[u8] = include_bytes!("../../../shaders/water_fidelity.dxil");
 const WATER_15: &[u8] = include_bytes!("../../../shaders/water_15.dxil");
+const WATER_16: &[u8] = include_bytes!("../../../shaders/water_16.dxil");
 #[cfg(test)]
 const DRY_TILES: &[u8] = include_bytes!("../../../shaders/water_r10.dxil");
 fn fidelity_enabled() -> bool {
@@ -260,10 +261,13 @@ fn make_pass(device: &ID3D12Device, shader: &[u8]) -> Result<Pass, String> {
 }
 
 // Use the same choice at warmup and at first draw. Retain the proven
-// v1.4 program as a fallback if a driver rejects the new pipeline.
+// v1.5 and v1.4 programs in case a driver rejects the new pipeline.
 fn make_fidelity(device: &ID3D12Device) -> Result<Pass, String> {
-    make_pass(device, WATER_15).or_else(|why| {
-        tracing::warn!(why, "Cuba Libre 1.5: water shader rejected, using v1.4 Fidelity");
+    make_pass(device, WATER_16).or_else(|why| {
+        tracing::warn!(why, "Cuba Libre 1.6: water shader rejected, using v1.5 Fidelity");
+        make_pass(device, WATER_15)
+    }).or_else(|why| {
+        tracing::warn!(why, "Cuba Libre 1.6: v1.5 water shader rejected, using v1.4 Fidelity");
         make_pass(device, FIDELITY)
     })
 }
@@ -273,8 +277,8 @@ pub(super) fn warm_fidelity(device: &ID3D12Device) {
     let started = Instant::now();
     match try_warm(&KEPT, || make_fidelity(device)) {
         Ok(installed) => tracing::info!(installed, ms = started.elapsed().as_millis() as u64,
-            "Cuba Libre 1.5: Fidelity water program warmup"),
-        Err(why) => tracing::warn!(why, "Cuba Libre 1.5: Fidelity water warmup failed, retrying on demand"),
+            "Cuba Libre 1.6: Fidelity water program warmup"),
+        Err(why) => tracing::warn!(why, "Cuba Libre 1.6: Fidelity water warmup failed, retrying on demand"),
     }
 }
 
@@ -326,7 +330,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w
         });
     }
     if first_history {
-        tracing::info!("Cuba Libre 1.5 water history: {} {}x{}", if fidelity_enabled() { "Fidelity" } else { "R5" }, of[0], of[1]);
+        tracing::info!("Cuba Libre 1.6 water history: {} {}x{}", if fidelity_enabled() { "Fidelity" } else { "R5" }, of[0], of[1]);
     }
     let (Some(pass), Some(history)) = (&mut kept.pass, &mut kept.history) else { return Err("no program".into()) };
 
@@ -375,13 +379,19 @@ pub(super) struct Alternate(Kept);
 
 #[cfg(test)]
 impl Alternate {
-    pub(super) fn new(device: &ID3D12Device) -> Self {
-        Self(Kept { pass: Some(make_pass(device, WATER_15).unwrap()), history: None, left: Vec::new() })
+    pub(super) fn new(device: &ID3D12Device, v16: bool) -> Self {
+        let shader = if v16 { WATER_16 } else { WATER_15 };
+        Self(Kept { pass: Some(make_pass(device, shader).unwrap()), history: None, left: Vec::new() })
     }
 
     pub(super) fn exchange(&mut self) {
         std::mem::swap(&mut self.0, &mut *held(&KEPT));
     }
+}
+
+#[cfg(test)]
+pub(super) fn select_v16_for_test(device: &ID3D12Device, newer: bool) {
+    select_program(device, if newer { WATER_16 } else { WATER_15 });
 }
 
 #[cfg(test)]

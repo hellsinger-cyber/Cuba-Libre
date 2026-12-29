@@ -294,7 +294,7 @@ fn water_case(dimensions: [u32; 2], scene: WaterScene, timed: bool) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WaterTest { Original, Fidelity, Detail, History }
+enum WaterTest { Original, Fidelity, Detail, History, SharedRays }
 
 fn grey_ray(power: u32) -> u32 {
     (15 + power) << 6 | (15 + power) << 17 | (15 + power) << 27
@@ -329,6 +329,26 @@ fn v15_water_timestamps() {
     }
 }
 
+#[test]
+fn v16_water_matches_fidelity_light_and_history() {
+    // Includes partial groups, a moving shoreline and all four ray origins.
+    for size in [[74, 54], [1472, 832], [1968, 1104]] {
+        for scene in [WaterScene::Dry, WaterScene::Mixed, WaterScene::Wet] {
+            water_comparison(size, scene, false, WaterTest::SharedRays);
+        }
+    }
+}
+
+#[test]
+#[ignore = "paired D3D12 timings for v1.5 and v1.6 on both Ultra Quality input sizes"]
+fn v16_water_timestamps() {
+    for size in [[1472, 832], [1968, 1104]] {
+        for scene in [WaterScene::Dry, WaterScene::Mixed, WaterScene::Wet] {
+            water_comparison(size, scene, true, WaterTest::SharedRays);
+        }
+    }
+}
+
 fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check: WaterTest) {
     let _one = held(&ONE);
     let gpu = Gpu::get().expect("water timing needs a D3D12 device");
@@ -354,10 +374,15 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
         gpu.copy_rows(&tex.resource, &buffer, DXGI_FORMAT(tex.format as i32), [w,h], pitch, true);
     };
     let [width, height] = dimensions;
+    let v16 = check == WaterTest::SharedRays;
     let faces = |x: u32, y: u32| match scene {
         WaterScene::Dry => 0,
         // A sloping shore, a single wet point at the outer edge and fully dry groups.
         WaterScene::Mixed if x + y / 3 < width / 2 && !(x == 0 && y == height - 1) => 0,
+        _ if v16 && scene == WaterScene::Mixed => {
+            let slope = 0.035 * ((x + y) as f32 * 0.55).sin();
+            direction([slope, 0.0, (1.0 - slope*slope).sqrt()]) | (16 << 24)
+        }
         _ => 0x1080_0800,
     };
     for tex in [&surfaces, &before] { fill_full(tex, &faces); }
@@ -369,8 +394,9 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
     let no_depth = |x: u32, y: u32| scene == WaterScene::Mixed && x >= width - 10 && y < 8;
     fill_full(&depth, &|x,y| if no_depth(x,y) { 0 } else { (NEAR * -dir(x,y)[2] / at[2]).to_bits() });
     fill_full(&rays, &|x,y| {
-        let [i,j,k] = dir(2*x+1, 2*y);
-        direction([i,j,-k]) | (1 << 24)
+        let spot = if v16 { (x + 3*y) & 3 } else { 1 };
+        let [i,j,k] = dir(2*x + (spot & 1), 2*y + (spot >> 1));
+        direction([i,j,-k]) | (spot << 24)
     });
     fill_full(&distances, &|_,_| 0x4900);
     fill_full(&given, &|x,y| {
@@ -480,7 +506,9 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
             rows
         };
         let sample = |tiles| {
-            if check == WaterTest::Fidelity {
+            if v16 {
+                water::select_v16_for_test(&gpu.device, tiles);
+            } else if check == WaterTest::Fidelity {
                 water::select_v15_for_test(&gpu.device, tiles);
             } else {
                 water::select_tiles_for_test(&gpu.device, tiles);
@@ -499,7 +527,7 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
         let (old, old_history) = sample(false);
         let (new, new_history) = sample(true);
         let first = |a: &[u8], b: &[u8]| a.iter().zip(b).position(|(a, b)| a != b);
-        if check == WaterTest::Original {
+        if v16 || check == WaterTest::Original {
             assert_eq!(first(&old, &new), None, "{scene:?} {dimensions:?} light byte");
             assert_eq!(first(&old_history, &new_history), None, "{scene:?} {dimensions:?} history byte");
         } else {
@@ -524,7 +552,9 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
             changed += usize::from(pixel != 7u32.to_le_bytes());
         }
         assert_eq!(changed > 0, scene != WaterScene::Dry);
-        if check == WaterTest::Original {
+        if v16 {
+            println!("WATER_V16_EXACT scene={scene:?} width={width} height={height} lit={changed} light_bytes={} history_bytes={}", new.len(), new_history.len());
+        } else if check == WaterTest::Original {
             println!("WATER_R10 {scene:?} {dimensions:?} light and history identical, {changed} lit");
         } else {
             println!("WATER_V15_COVERAGE scene={scene:?} width={width} height={height} lit={changed}");
@@ -533,9 +563,10 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
         water::forget();
         return;
     }
-    if check == WaterTest::Fidelity {
-        water::select_v15_for_test(&gpu.device, false);
-        let mut other = water::Alternate::new(&gpu.device);
+    if v16 || check == WaterTest::Fidelity {
+        water::select_v15_for_test(&gpu.device, v16);
+        let mut other = water::Alternate::new(&gpu.device, v16);
+        let label = if v16 { "WATER_V16" } else { "WATER_V15" };
         // SAFETY: four timestamps per pair and the fence inside gpu.run
         // completes both histories before either buffer can be released.
         unsafe {
@@ -571,7 +602,7 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
                         let j = 2*usize::from(newer);
                         let ms = pair[j+1].checked_sub(pair[j]).unwrap() as f64 * 1000.0/rate;
                         assert!(ms.is_finite() && ms > 0.0);
-                        println!("WATER_V15 width={width} height={height} round={round} scene={scene:?} newer={newer} ms={ms:.6}");
+                        println!("{label} width={width} height={height} round={round} scene={scene:?} newer={newer} ms={ms:.6}");
                     }
                 }
             }
