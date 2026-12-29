@@ -501,7 +501,8 @@ impl Types {
         } else {
             self.sample(usize::try_from(blend.next).ok()?, old, cache)?
         };
-        let amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
+        let t = sanitize_interp(blend.interp);
+        let amount = blend_rain(prev, blend.next, next, t);
         if amount <= 0.0 {
             return None;
         }
@@ -516,6 +517,13 @@ impl Types {
         Some(Plan {
             patches,
             intensity: amount.min(1.0),
+            // Suppress only the extra particle lift during a transition to a
+            // confirmed dry preset. The game's own blended rain still runs.
+            lift_weight: if prev > 0.0 && blend.next >= 0 && next == 0.0 {
+                1.0 - smooth_band(t, 0.40, 0.70)
+            } else {
+                1.0
+            },
         })
     }
 
@@ -599,6 +607,20 @@ fn visible_rain(amount: f32) -> f32 {
 struct Plan {
     patches: [Option<Patch>; 2],
     intensity: f32,
+    lift_weight: f32,
+}
+
+impl Plan {
+    fn particle_rain(&self, lift: bool) -> f32 {
+        if !lift || self.lift_weight <= 0.0 {
+            return self.intensity;
+        }
+        let enhanced = visible_rain(self.intensity);
+        if self.lift_weight >= 1.0 {
+            return enhanced;
+        }
+        self.intensity + (enhanced - self.intensity) * self.lift_weight
+    }
 }
 
 #[derive(Default)]
@@ -818,7 +840,7 @@ impl State {
             }
         }
         let original = owned.map_or(now, |(saved, _)| saved);
-        let mine = (if lift { visible_rain(plan.intensity) } else { plan.intensity }).to_bits();
+        let mine = plan.particle_rain(lift).to_bits();
         if self.fx == Some((original, mine)) && now == mine {
             return plan.intensity;
         }
@@ -1055,6 +1077,8 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) -> f32 {
                     patched,
                     intensity,
                     original_intensity = source,
+                    extra_rain = intensity - source,
+                    transition = blend.map_or(0.0, |b| sanitize_interp(b.interp)),
                     rain_fidelity = fidelity,
                     wet_strength = wet,
                     atmosphere = %atmosphere,
@@ -1256,6 +1280,55 @@ mod tests {
 
         fn intensity(&self) -> f32 {
             f32::from_bits(self.fx.load(Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn v14_clearing_drops_only_the_extra_lift_and_releases_both_channels() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let second = AtomicU32::new((-2.0f32).to_bits());
+        let original = types.preset(17);
+        let mut last = 1.0;
+        for i in 0..=1000 {
+            let t = i as f32 / 1000.0;
+            let rain = Some(Blend { prev: 17, next: 0, interp: t });
+            let (base, gate) = state.drive(Some(types), rain, &world.fx, &second, true, true);
+            assert_eq!(base, 0.75 * (1.0 - t));
+            assert_eq!(gate, wet_gate(base));
+            let fx = world.intensity();
+            if i == 1000 {
+                assert_eq!(fx, -1.0);
+                assert_eq!(second.load(Ordering::Relaxed), (-2.0f32).to_bits());
+                assert_eq!(types.preset(17), original);
+                break;
+            }
+            assert_eq!(fx.to_bits(), second.load(Ordering::Relaxed));
+            assert!(fx <= last && fx >= base && fx <= visible_rain(base));
+            if i <= 400 {
+                assert_eq!(fx, visible_rain(base));
+            } else if i >= 700 {
+                assert_eq!(fx, base);
+            } else if i == 550 {
+                assert!((fx - (base + visible_rain(base)) * 0.5).abs() < 1e-6);
+            }
+            last = fx;
+        }
+    }
+
+    #[test]
+    fn v14_no_taper_during_onset_steady_rain_or_transition_between_showers() {
+        let world = World::new();
+        let types = world.init();
+        let mut state = State::default();
+        let second = AtomicU32::new((-1.0f32).to_bits());
+        for (prev, next) in [(0, 17), (17, -1), (17, 18), (18, 18)] {
+            let blend = Some(Blend { prev, next, interp: 0.75 });
+            let (base, _) = state.drive(Some(types), blend, &world.fx, &second, true, true);
+            assert!(base > 0.0 && visible_rain(base) > base);
+            assert_eq!(world.intensity(), visible_rain(base));
+            assert_eq!(second.load(Ordering::Relaxed), world.intensity().to_bits());
         }
     }
 
