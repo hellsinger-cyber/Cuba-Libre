@@ -17,7 +17,7 @@ fn facts() -> Facts {
         made: Made { upscaler: Some(("DLSS", [1704, 960])), hdr: true, reflex: 1, rays: true },
         each: Some(Each { draws: 5312.0, late: 0.0, held }),
         pipelines: 8421,
-        card: Some([[gb(8.6), gb(11.0)], [gb(0.7), gb(15.6)]]),
+        card: [Some([gb(8.6), gb(11.0)]), Some([gb(0.7), gb(15.6)])],
         kept: Kept { files: gb(4.1), free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9), rays: gb(0.2) },
         memory: Some(Memory { game: gb(9.4), committed: gb(14.2), free: gb(12.6), all: gb(31.2), left: gb(30.1) }),
         warm: Some(("64 °C".into(), temps::Heat::Normal)),
@@ -34,6 +34,20 @@ fn values(rows: &[Row]) -> Vec<(&str, &str)> {
 #[test]
 fn f3_shows_all_or_nothing() {
     assert_eq!([0, 1, 2].map(shown_or_not), [2, 0, 0]);
+}
+
+#[test]
+fn v11_partial_memory_readings_stay_independent() {
+    for unavailable in 0..2 {
+        let mut sample = facts();
+        sample.card[unavailable] = None;
+        let stats = sample.stats(&Look::default());
+        let shown = values(&stats.rows);
+        for (i, label) in ["VRAM", "SHARED"].iter().enumerate() {
+            assert_eq!(shown.iter().any(|(name, _)| name == label), i != unavailable);
+        }
+        assert_eq!(sample.on_card().is_empty(), unavailable == 0);
+    }
 }
 
 #[test]

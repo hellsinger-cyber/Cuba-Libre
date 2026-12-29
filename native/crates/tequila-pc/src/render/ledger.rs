@@ -3,8 +3,8 @@
 //! Windows says how much of the card's memory this process has, and each part of ours how much it asked for. What lies between the two no sum of
 //! ours shows: the upscaler's library makes textures with the same device, and the driver keeps programs on the card. So all memory made with the
 //! device is written down here, whoever makes it, with the calls that led there, and struck out when it goes: each piece carries an object of ours
-//! that Direct3D lets go of together with it. What Windows counts beyond that is the driver's own. The log has the sums by library with the other
-//! lines, and a line for each jump of what is the driver's; the file has every place that has memory, the largest first.
+//! that Direct3D lets go of together with it. These two accounting methods can disagree. The log has the sums by library with the other
+//! lines, and a line for each sustained jump of the difference; the file has every place that has memory, the largest first.
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
 /// Callers that are kept of one place.
 const DEEP: usize = 24;
-/// How often the driver's share is looked at, and how much it has to change by for a line.
+/// How often the difference is looked at, and how much it has to change by for a line.
 const EVERY: Duration = Duration::from_millis(50);
 const JUMP: i64 = 16 << 20;
 
@@ -243,24 +243,27 @@ pub(super) fn start(device: &ID3D12Device) {
     }
 }
 
-/// What Windows counts and nobody made with the device: the driver's own.
-fn drivers() -> Option<i64> {
+/// What Windows counts and nobody keeps in the ledger. Evicted allocations or delayed counters can also leave a negative balance.
+fn untracked() -> Option<i64> {
     let ours = books()?.all[0].bytes;
-    Some(super::card::groups()?[0][1] as i64 - ours as i64)
+    Some(super::card::memory_used()?[0] as i64 - ours as i64)
 }
 
-/// A line whenever the driver's own has grown or shrunk by much since the last one.
+fn confirmed(last: i64, before: Option<i64>, now: Option<i64>) -> Option<i64> {
+    let (a, b) = (before? - last, now? - last);
+    (a.abs() >= JUMP && b.abs() >= JUMP && a.signum() == b.signum() && (b - a).abs() < JUMP / 4).then_some(now?)
+}
+
 fn watch() {
-    let (began, mut last, mut before) = (Instant::now(), 0i64, 0i64);
+    let (began, mut last, mut before) = (Instant::now(), 0i64, None);
     loop {
         std::thread::sleep(EVERY);
-        let Some(now) = drivers() else { continue };
-        // (Windows counts memory a moment after it is made: twice the same says that it has.)
-        if (now - last).abs() >= JUMP && (now - before).abs() < JUMP / 4 {
-            tracing::info!("the card's memory: the driver's own went from {} to {} MiB, {:.1} s after the device", last >> 20, now >> 20, began.elapsed().as_secs_f32());
+        let sample = untracked();
+        if let Some(now) = confirmed(last, before, sample) {
+            tracing::info!("the card's memory: unattributed difference went from {} to {} MiB, {:.1} s after the device", last >> 20, now >> 20, began.elapsed().as_secs_f32());
             last = now;
         }
-        before = now;
+        before = sample;
     }
 }
 
@@ -302,19 +305,30 @@ pub(super) fn line() -> Option<String> {
     libraries.sort_by_key(|(_, [card, beside])| std::cmp::Reverse(card.bytes + beside.bytes));
     let named: Vec<_> = libraries.iter().map(|(name, [card, beside])| format!("{name} {} MiB in {} and {} beside in {}", card.bytes >> 20, card.pieces, beside.bytes >> 20, beside.pieces)).collect();
     Some(format!(
-        "the card's memory by who made it: {} MiB in {} pieces and {} beside in {}: {}; the driver's own {} MiB",
+        "the card's memory by who made it: {} MiB in {} pieces and {} beside in {}: {}; unattributed difference {}",
         all[0].bytes >> 20,
         all[0].pieces,
         all[1].bytes >> 20,
         all[1].pieces,
         named.join(", "),
-        drivers().unwrap_or(0) >> 20
+        untracked().map_or_else(|| "unknown".to_owned(), |d| format!("{} MiB", d >> 20))
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v11_missing_or_short_memory_spikes_are_not_confirmed() {
+        assert_eq!(confirmed(0, None, Some(JUMP)), None);
+        assert_eq!(confirmed(0, Some(JUMP), None), None);
+        assert_eq!(confirmed(0, Some(JUMP - 1), Some(JUMP)), None);
+        assert_eq!(confirmed(0, Some(JUMP), Some(-JUMP)), None);
+        assert_eq!(confirmed(0, Some(JUMP), Some(JUMP + JUMP / 4)), None);
+        assert_eq!(confirmed(JUMP, Some(0), Some(0)), Some(0));
+        assert_eq!(confirmed(0, Some(JUMP), Some(JUMP)), Some(JUMP));
+    }
 
     #[test]
     fn what_goes_is_struck_out_where_it_was_made() {

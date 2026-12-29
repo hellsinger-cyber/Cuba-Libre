@@ -71,14 +71,14 @@ fn adapter() -> Option<&'static IDXGIAdapter3> {
 }
 
 /// What the game has, and what Windows gives it: of the card's own memory, and of the PC's that the card reads.
-pub(crate) fn memory() -> Option<[[u64; 2]; 2]> {
+pub(crate) fn memory() -> [Option<[u64; 2]>; 2] {
     let of = |kind| {
         let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain question, with room for the answer.
         unsafe { adapter()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
         Some([said.CurrentUsage, said.Budget])
     };
-    Some([of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?, of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?])
+    [of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)]
 }
 
 /// The card's name as Windows has it.
