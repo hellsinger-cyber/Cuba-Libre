@@ -565,7 +565,7 @@ struct Blend {
 
 /// Rain Fidelity only touches the free-roam particle override already owned by
 /// the rain fix. The render thread only sees a weight, never title pointers.
-fn rain_fidelity() -> bool {
+pub(crate) fn rain_fidelity() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("CUBA_LIBRE_V13_RAIN_FIDELITY").as_deref() == Ok("1"))
 }

@@ -6,7 +6,7 @@ type Pixel = [u16; 4];
 
 /// Alternate the two dispatches within a single command list. Every pass has
 /// its own 64 descriptor sets. Copies, validation and CPU work are outside the timestamps.
-fn measure(gpu: &Gpu, [width, height]: [u32; 2], mut dispatch: impl FnMut(&ID3D12GraphicsCommandList7, usize)) {
+fn measure(gpu: &Gpu, [width, height]: [u32; 2], labels: [&str; 2], mut dispatch: impl FnMut(&ID3D12GraphicsCommandList7, usize)) {
     const PAIRS: u32 = 48;
     // SAFETY: four timestamps per pair, resources live through the queue fence.
     unsafe {
@@ -32,7 +32,7 @@ fn measure(gpu: &Gpu, [width, height]: [u32; 2], mut dispatch: impl FnMut(&ID3D1
         buffer.Map(0, None, Some(&mut ptr)).unwrap();
         let ticks = std::slice::from_raw_parts(ptr.cast::<u64>(), desc.Count as usize).to_vec();
         buffer.Unmap(0, None);
-        for (i, label) in ["v1.1", "v1.2"].iter().enumerate() {
+        for (i, label) in labels.iter().enumerate() {
             let mut times: Vec<_> = ticks.chunks_exact(4).skip(8).map(|p| p[2 * i + 1].checked_sub(p[2 * i]).unwrap()).collect();
             times.sort_unstable();
             assert!(times[0] > 0);
@@ -43,8 +43,14 @@ fn measure(gpu: &Gpu, [width, height]: [u32; 2], mut dispatch: impl FnMut(&ID3D1
     }
 }
 
-/// The same input texture, constants and layout transitions for each version.
-fn compare(gpu: &Gpu, size @ [width, height]: [u32; 2], old: usize, timed: bool, pixel: impl Fn(u32, u32) -> Pixel) -> [Vec<Pixel>; 2] {
+fn compare(gpu: &Gpu, size: [u32; 2], old: usize, timed: bool, pixel: impl Fn(u32, u32) -> Pixel) -> [Vec<Pixel>; 2] {
+    compare_pair(gpu, size, [old, DAY], 0.0, timed, pixel)
+}
+
+/// Share input, RCAS strength and layout transitions. Only RAIN uses the fourth constant.
+fn compare_pair(
+    gpu: &Gpu, size @ [width, height]: [u32; 2], programs: [usize; 2], rain: f32, timed: bool, pixel: impl Fn(u32, u32) -> Pixel,
+) -> [Vec<Pixel>; 2] {
     let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let pitch = (width * 8).next_multiple_of(256);
     let len = (pitch * height) as usize;
@@ -62,18 +68,22 @@ fn compare(gpu: &Gpu, size @ [width, height]: [u32; 2], old: usize, timed: bool,
     let to = [(); 2].map(|_| texture(&gpu.device, size, format).unwrap());
     gpu.write_buffer(&data, 0, &image);
     gpu.copy_rows(&from, &data, format, size, pitch, true);
-    let constants = constants(Kind::Rcas, 0.2, size, true);
-    let programs = [old, DAY];
+    let params = programs.map(|n| {
+        let mut c = constants(Kind::Rcas, 0.2, size, true);
+        if n == RAIN { c[3] = rain.to_bits(); }
+        c
+    });
     let mut passes = programs.map(|n| Pass::new(&gpu.device, PROGRAMS[n], 4, 1, 1).unwrap());
     let mut dispatch = |list: &ID3D12GraphicsCommandList7, i: usize| {
         turn(list, &from, Is::Home, Is::Read);
         turn(list, &to[i], Is::Home, Is::Written);
-        passes[i].run(&gpu.device, list, &constants, &[Some((&from, format))], &[(&to[i], format)], groups_for(Kind::Rcas, programs[i], size));
+        passes[i].run(&gpu.device, list, &params[i], &[Some((&from, format))], &[(&to[i], format)], groups_for(Kind::Rcas, programs[i], size));
         turn(list, &to[i], Is::Written, Is::Home);
         turn(list, &from, Is::Read, Is::Home);
     };
     if timed {
-        measure(gpu, size, dispatch);
+        let labels = if programs[1] == RAIN { ["v1.2", "v1.3"] } else { ["v1.1", "v1.2"] };
+        measure(gpu, size, labels, dispatch);
     } else {
         gpu.run(|list| {
             dispatch(list, 0);
@@ -160,4 +170,122 @@ fn v12_gpu_cost() {
         let corner = 35 * size[0] as usize + 19;
         assert_ne!(a[corner], b[corner], "the shadow corner must differ at {size:?}");
     }
+}
+
+// Neutral droplets in linear HDR, with straight edges, a thin dark line,
+// bright streaks and a point reflection at the same brightness as the dry test.
+const DROPS: [(u32, u32, u16); 2] = [(7, 7, 0x3400), (16, 8, 0x3666)]; // 0.25 and ~0.4
+
+fn wet_detail(x: u32, y: u32) -> Pixel {
+    let v = match (x, y) {
+        (4, 3) => 0,                                // black
+        (7, 7) => DROPS[0].2,
+        (16, 8) => DROPS[1].2,                     // group boundary
+        (7, 12) => 0x4800,                         // isolated glint
+        (4..=18, 15) | (11, 1..=10) => 0x3400,   // one-pixel dark lines
+        (24, 1..=15) | (20..=29, 13) => 0x4400,  // thin bright streaks
+        (31..=34, _) => ONE,                      // straight step
+        _ => HALF,
+    };
+    [v, v, v, 0x3000 + (y * 35 + x) as u16]
+}
+
+#[test]
+fn v13_rain_speckles_preserve_thin_details() {
+    let gpu = Gpu::get().expect("D3D12 for wet HDR detail");
+    let [day, dry] = compare_pair(&gpu, [35, 17], [DAY, RAIN], 0.0, false, wet_detail);
+    let [_, damp] = compare_pair(&gpu, [35, 17], [DAY, RAIN], 0.5, false, wet_detail);
+    let [_, wet] = compare_pair(&gpu, [35, 17], [DAY, RAIN], 1.0, false, wet_detail);
+    for i in 0..day.len() {
+        let speck = DROPS.iter().any(|&(x, y, _)| i == (35 * y + x) as usize);
+        for c in 0..3 {
+            assert!(day[i][c].abs_diff(dry[i][c]) <= 1, "dry at {i} channel {c}");
+            if !speck {
+                assert!(day[i][c].abs_diff(damp[i][c]) <= 1, "damp detail at {i} channel {c}");
+                assert!(day[i][c].abs_diff(wet[i][c]) <= 1, "wet detail at {i} channel {c}");
+            }
+        }
+    }
+    assert!(wet[3 * 35 + 4][..3].iter().all(|v| (*v & 0x7fff) == 0));
+    let mut lifted = false;
+    for (x, y, src) in DROPS {
+        let i = (y * 35 + x) as usize;
+        let (a, b, c) = (day[i][0], damp[i][0], wet[i][0]);
+        // All positive half values from 0.25 to 0.5 are spaced by 1/4096.
+        let limit = src + (HALF - src) / 3;
+        assert!(a <= b + 1 && b <= c + 1 && c <= limit, "rain response at {x},{y}: {a:#x}, {b:#x}, {c:#x}");
+        lifted |= a < b && b < c;
+        println!("HDR drop {x},{y} input={src:#x} DAY={a:#x} RAIN(0.5)={b:#x} RAIN(1)={c:#x}");
+    }
+    assert!(lifted, "at least one speckle must respond gradually to rain strength");
+}
+
+#[test]
+fn v13_rain_clamped_edges_and_hdr() {
+    let gpu = Gpu::get().expect("D3D12 for rain boundaries");
+    let sample = |x: u32, y: u32| match (x, y) {
+        (0, 0) | (34, 16) | (16, 0) | (0, 8) | (34, 9) | (17, 16) => [0x3400, 0x3400, 0x3400, 0x3500],
+        (12, 12) => [0x7c00, 0x7e00, 0x7bff, HALF],
+        _ => wet_detail(x, y),
+    };
+    let [_, crop] = compare_pair(&gpu, [35, 17], [DAY, RAIN], 1.0, false, sample);
+    let [_, padded] = compare_pair(&gpu, [48, 24], [DAY, RAIN], 1.0, false, |x, y| sample(x.clamp(1, 35) - 1, y.clamp(1, 17) - 1));
+    for y in 0..17 {
+        for x in 0..35 {
+            assert_eq!(crop[35 * y + x], padded[48 * (y + 1) + x + 1], "rain edge at {x},{y}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "off-screen GPU timing on a quiet adapter"]
+fn v13_gpu_cost() {
+    let gpu = Gpu::get().expect("D3D12 for wet RCAS timing");
+    for size in [[1920, 1080], [2560, 1440]] {
+        let [a, b] = compare_pair(&gpu, size, [DAY, RAIN], 1.0, true, |x, y| {
+            let v = match (x % 97, y % 67) {
+                (a, b) if a < 48 && b < 48 && a % 8 == 4 && b % 8 == 4 => DROPS[((a / 8) % 2) as usize].2,
+                (0..=47, 0..=47) => HALF,
+                (51, 2..=48) => 0x4800,
+                (a, b) if a / 2 + b / 2 < 48 => ONE,
+                _ => 0x3400 + ((x * 53 + y * 7) % 0x1000) as u16,
+            };
+            [v, v, v, ONE]
+        });
+        let i = 4 * size[0] as usize + 4;
+        assert!(b[i][0] > a[i][0] || b[i + 8][0] > a[i + 8][0], "no wet response at {size:?}");
+    }
+}
+
+#[test]
+fn v13_wet_road_small_clusters_keep_markings_and_glints() {
+    let gpu = Gpu::get().expect("D3D12 for wet road clusters");
+    // A group on the 16 x 8 tile seam and one inside a tile. Also a strong
+    // contrast object, pale road markings, a glint and a soft linear ramp.
+    let sample = |x: u32, y: u32| {
+        let v = match (x, y) {
+            (15..=16, 7..=8) | (4..=5, 3..=4) => 0x3666,
+            (8..=9, 3..=4) => 0x2000,
+            (21, 0..=16) | (29, 4) => 0x4800,
+            (23..=34, 10..=16) => 0x3400 + 32 * (x - 23) as u16,
+            _ => HALF,
+        };
+        [v, v, v, ONE]
+    };
+    let [base, wet] = compare_pair(&gpu, [35, 17], [DAY, RAIN], 1.0, false, sample);
+    let mut count = 0;
+    for y in 1..16 {
+        for x in 1..34 {
+            let i = (y * 35 + x) as usize;
+            let (before, after) = (base[i][0], wet[i][0]);
+            if sample(x, y)[0] == 0x3666 {
+                count += 1;
+                assert!(after > before && after > 0x3666 && after < 0x36d0, "wet cluster {x} {y}: {before:#x}->{after:#x}");
+            } else if x < 22 || y < 9 || (x >= 25 && y >= 11) {
+                assert!(before.abs_diff(after) <= 1, "detail at {x},{y}");
+            }
+        }
+    }
+    assert_eq!(count, 8);
+    println!("HDR wet cluster across tile edge input=0x3666 DAY={:#x} RAIN={:#x}", base[7*35+15][0], wet[7*35+15][0]);
 }

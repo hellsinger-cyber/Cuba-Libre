@@ -1253,6 +1253,19 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
             let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask);
+            // Once per process and observed combination during managed rain.
+            // These flags establish which guides reached DLSS, not that any
+            // particular road or wheel fragment contributed to the guide.
+            if crate::engine::rain::wet_strength() > 0.0 && done.is_ok() {
+                static REPORTED: AtomicU32 = AtomicU32::new(0);
+                let reactive = masks[0].is_some();
+                let through = masks[1].is_some();
+                let combined = made.is_some();
+                let bit = 1u32 << (u32::from(reactive) | (u32::from(through) << 1) | (u32::from(combined) << 2));
+                if REPORTED.load(Relaxed) & bit == 0 && REPORTED.fetch_or(bit, Relaxed) & bit == 0 {
+                    tracing::info!("Cuba Libre 1.3: wet DLSS inputs reactive={reactive} transparency={through} combined={combined} render={render:?}");
+                }
+            }
             asked.last = done.is_ok().then_some(false);
             done
         })();

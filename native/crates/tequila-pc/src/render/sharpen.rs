@@ -48,7 +48,7 @@ pub(super) fn strength() -> f32 {
 }
 
 /// RCAS, CAS, NIS; then the tiled and highlight-protected variants of linear RCAS.
-const PROGRAMS: [&[u8]; 12] = [
+const PROGRAMS: [&[u8]; 13] = [
     include_bytes!("../../shaders/rcas.dxbc"),
     include_bytes!("../../shaders/rcas_hdr.dxbc"),
     include_bytes!("../../shaders/cas.dxbc"),
@@ -65,6 +65,8 @@ const PROGRAMS: [&[u8]; 12] = [
     include_bytes!("../../shaders/rcas_hdr_light17.dxbc"),
     // Same command as WIDE with /D CUBA_DAYLIGHT_EDGES=1 /Fo rcas_hdr_day12.dxbc
     include_bytes!("../../shaders/rcas_hdr_day12.dxbc"),
+    // Same command as DAY with /D CUBA_RAIN_FIDELITY=1 /Fo rcas_hdr_rain13.dxbc
+    include_bytes!("../../shaders/rcas_hdr_rain13.dxbc"),
 ];
 
 /// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).
@@ -79,9 +81,20 @@ const PEAKS_TILE: usize = 8;
 const LIGHT: usize = 9;
 const WIDE: usize = 10;
 const DAY: usize = 11;
+const RAIN: usize = 12;
+
+/// Only the known Daylight path uses the 16x8 rain shader. The actual
+/// output is always v1.2 for dry weather, DLAA, RR, or an unavailable PSO.
+fn wet_program(program: usize, amount: f32, ready: bool) -> (usize, f32) {
+    if program == DAY && ready && amount.is_finite() && amount > 0.0 {
+        (RAIN, amount.min(1.0))
+    } else {
+        (program, 0.0)
+    }
+}
 
 fn groups_for(kind: Kind, program: usize, size: [u32; 2]) -> [u32; 2] {
-    if matches!(program, WIDE | DAY) {
+    if matches!(program, WIDE | DAY | RAIN) {
         [size[0].div_ceil(16), size[1].div_ceil(8)]
     } else {
         size.map(|s| s.div_ceil(block(kind)))
@@ -223,6 +236,7 @@ struct All {
     light_failed: bool,
     wide_failed: bool,
     day_failed: bool,
+    rain_failed: bool,
     broken: bool,
     said: Option<(usize, [u32; 2])>,
 }
@@ -275,7 +289,20 @@ impl All {
                     }
                 }
             }
-            if self.passes[DAY].is_some() { return DAY; }
+            if self.passes[DAY].is_some() {
+                // Warm the sibling PSO alongside the dry path, before the
+                // first storm. A driver refusal must not disable Daylight.
+                if !self.rain_failed && self.passes[RAIN].is_none() && crate::engine::rain::rain_fidelity() {
+                    match Pass::new(device, PROGRAMS[RAIN], 4, 1, 1) {
+                        Ok(pass) => self.passes[RAIN] = Some(pass),
+                        Err(why) => {
+                            self.rain_failed = true;
+                            tracing::warn!("Cuba Libre 1.3: wet PSO unavailable, keeping Daylight edges: {why}");
+                        }
+                    }
+                }
+                return DAY;
+            }
         }
         let route = original_route(route, size);
         if route == Route::Light && normal == PEAKS && nvidia && enabled && !self.light_failed {
@@ -355,7 +382,9 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         all.passes[PEAKS] = Pass::new(device, PROGRAMS[PEAKS], 4, 1, 1).ok();
         if all.passes[PEAKS].is_none() { which = 1; }
     }
-    let constants = constants(kind, strength(), size, hdr);
+    let (which, wet) = wet_program(which, crate::engine::rain::wet_strength(), all.passes[RAIN].is_some());
+    let mut constants = constants(kind, strength(), size, hdr);
+    if which == RAIN { constants[3] = wet.to_bits(); }
     turn(list, from, Is::Written, Is::Read);
     if all.passes[which].is_none() {
         match Pass::new(device, PROGRAMS[which], constants.len() as u32, 1, 1) {
@@ -367,6 +396,9 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
         pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], groups_for(kind, which, size));
         if all.said.replace((which, size)) != Some((which, size)) {
+            if which == RAIN {
+                tracing::info!("Cuba Libre 1.3: Rain Fidelity active with Daylight edges, {}x{}, wet_strength={wet:.3}", size[0], size[1]);
+            }
             if which == DAY {
                 tracing::info!("Cuba Libre 1.2: Daylight edges active, DLSS Ultra Quality {}x{}, HDR RCAS 16x8", size[0], size[1]);
             }

@@ -452,3 +452,19 @@ fn r16_hdr_shadow_and_lamp_boundaries_keep_detail() {
     }
     assert!(gpu.complaints().is_empty());
 }
+
+#[test]
+fn v13_wet_route_respects_rain_and_fallbacks() {
+    for old in [1, PEAKS, PEAKS_TILE, LIGHT, WIDE] {
+        assert_eq!(wet_program(old, 0.75, true), (old, 0.0));
+    }
+    for dry in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+        assert_eq!(wet_program(DAY, dry, true), (DAY, 0.0));
+    }
+    assert_eq!(wet_program(DAY, 0.75, false), (DAY, 0.0));
+    assert_eq!(wet_program(DAY, 0.75, true), (RAIN, 0.75));
+    assert_eq!(wet_program(DAY, 1.1, true), (RAIN, 1.0));
+    for size in [[1920, 1080], [2560, 1440], [35, 17]] {
+        assert_eq!(groups_for(Kind::Rcas, RAIN, size), groups_for(Kind::Rcas, DAY, size));
+    }
+}

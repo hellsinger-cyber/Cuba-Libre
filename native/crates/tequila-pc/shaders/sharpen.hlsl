@@ -159,6 +159,20 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
 
     // RCAS limit: 0.25 - 1/16 = 0.1875.
     float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
+#if defined(CUBA_RAIN_FIDELITY) && defined(CUBA_DAYLIGHT_EDGES)
+    // The title gives us no road-material ID here. Look for an isolated
+    // dark sample or a dark corner with a step on BOTH axes (e.g. 2x2
+    // spray). A slope or a brighter centre loses confidence. Reject broad
+    // contrast, pure black and strong light, including glints and streaks.
+    float cluster = min(crossStep, maxL - eL) - 2.0 * (eL - minL);
+    float drop = saturate((max(lowest - eL, cluster) - 0.003) * 64.0);
+    float tones = saturate(min(min(eL - 0.025, 0.30 - eL), 0.115 - (maxL - minL)) * 24.0);
+    float wet = saturate(asfloat(g_pad)) * drop * tones;
+    // At full response, reverse RCAS undershoot with a bounded positive
+    // weight per neighbour (at most 1/7 for all four after normalization).
+    // No new taps, history buffer, dispatch, or change to the alpha channel.
+    lobe = lerp(lobe, 1.0 / 24.0, wet);
+#endif
     return (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
 }
 #endif
