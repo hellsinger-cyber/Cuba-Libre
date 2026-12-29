@@ -33,6 +33,24 @@ use crate::d3d::err;
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
+// Cuba Libre v1.1.0, inspired by Darner 529881de and 738fa445 (TrustNo1).
+// Only real upload misses can grow the pool. At most one residency request is
+// outstanding, and no speculative heap is ever allocated.
+#[derive(Default)]
+struct Growth {
+    last: u64,
+    // Keep an extra reference until the residency fence signals, including
+    // when placement fails, a copy is cancelled or emergency cleanup runs.
+    pending: Option<ID3D12Heap>,
+}
+
+fn has_margin(sample: Option<(u64, u64)>, remaining: i64, size: u64, tight: bool) -> bool {
+    !tight && sample.is_some_and(|(room, used)| {
+        let needed = (URGENT as u64).saturating_add(size);
+        room.saturating_sub(used) >= needed && remaining.max(0) as u64 >= needed
+    })
+}
+
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory.
@@ -207,6 +225,10 @@ impl Heaps {
 
 struct Heap {
     heap: ID3D12Heap,
+    ready: u64,
+    // Reclaimed from a closing heap or retained during moderate pressure.
+    // Exclusively for real uploads, never a compaction destination.
+    spare: bool,
     bytes: u64,
     used: u64,
     stretches: Stretches,
@@ -252,8 +274,10 @@ fn preflight_enabled() -> bool {
 /// Keep first fit unless a nearby local heap has an exact hole. Under pressure
 /// this can leave a larger contiguous span for the next upload or OnlyFree copy.
 /// Only inspect cached lengths on neighbours, never scan their allocation maps.
-fn open_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool) -> Option<(usize, bool)> {
-    let first = heaps.iter().position(|h| h.as_ref().is_some_and(|h| h.beside == beside && h.closing.is_none() && h.stretches.longest >= bytes))?;
+fn open_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool) -> Option<(usize, bool)> {
+    let first = heaps.iter().position(|h| h.as_ref().is_some_and(|h| {
+        h.beside == beside && h.closing.is_none() && (!h.spare || upload) && h.stretches.longest >= bytes
+    }))?;
     let fallback = Some((first, false));
     if !pack || beside {
         return fallback;
@@ -342,7 +366,7 @@ fn preflight(heaps: &[Option<Heap>], source: usize, step: u64, pack: bool) -> Op
     if heaps.len() > CHECK_HEAPS || h.of.len() > 128 { return None; }
     let mut p = Preview::new();
     for (i, dst) in heaps.iter().enumerate() {
-        let open = dst.as_ref().filter(|d| i != source && !d.beside && d.closing.is_none());
+        let open = dst.as_ref().filter(|d| i != source && !d.beside && !d.spare && d.closing.is_none());
         p.append(i, step, open.map(|d| (&d.stretches, d.used != 0)))?;
     }
     if (heaps.len() + p.ends[heaps.len()]) * h.of.len() > CHECK_WORK { return None; }
@@ -366,6 +390,7 @@ fn preflight(heaps: &[Option<Heap>], source: usize, step: u64, pack: bool) -> Op
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
     kind: usize,
+    ready: u64,
     heap: usize,
     at: u64,
     bytes: u64,
@@ -449,6 +474,15 @@ impl Tex {
 
     /// Where it lies now; it is made if it was not. `None`: the card would not.
     pub(super) fn there(&self) -> Option<Arc<Made>> {
+        let made = self.for_copy()?;
+        // Files::publish normally runs only after the upload fence. This
+        // additional check also covers failed recording and readbacks.
+        self.card.resident(made.place.ready).then_some(made)
+    }
+
+    /// Recording a copy can overlap residency. Only the files' queue may
+    /// access this resource before its residency fence has completed.
+    fn for_copy(&self) -> Option<Arc<Made>> {
         let mut made = lock(&self.made);
         if let Stand::New = *made {
             *made = self.make(Allocation::Upload).map_or(Stand::Failed, Stand::There);
@@ -633,6 +667,13 @@ pub(super) struct Counts {
     rebounds: AtomicU64,
     calm_skips: AtomicU64,
     queue_busy: AtomicU64,
+    heap_calls: AtomicU64,
+    heap_us: AtomicU64,
+    heap_max_us: AtomicU64,
+    async_heaps: AtomicU64,
+    async_fallbacks: AtomicU64,
+    spare_saves: AtomicU64,
+    spare_hits: AtomicU64,
 }
 
 /// See the module.
@@ -655,6 +696,10 @@ pub(super) struct Card {
     broken_blocks: bool,
     sizes: Sizes,
     heaps: Mutex<Heaps>,
+    growth: Mutex<Growth>,
+    residency: Option<ID3D12Fence>,
+    completed: AtomicU64,
+    reuse_heaps: bool,
     pace_moves: bool,
     move_wait: AtomicBool,
     headroom: AtomicI64,
@@ -682,6 +727,11 @@ pub(super) struct Card {
 
 impl Drop for Card {
     fn drop(&mut self) {
+        let growth = self.growth.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if growth.pending.is_some() && let Some(fence) = &self.residency {
+            // SAFETY: pending holds the heap, and the fence is owned by this card.
+            let _ = unsafe { fence.SetEventOnCompletion(growth.last, HANDLE::default()) };
+        }
         let sent = *lock(&self.sent);
         if sent > 0 {
             // SAFETY: our fence; without an event the call returns when it has come so far.
@@ -705,6 +755,12 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 heaps: Mutex::default(),
+                growth: Mutex::default(),
+                residency: if super::dlss_inputs::says("CUBA_LIBRE_V11_ASYNC_HEAPS") {
+                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()
+                } else { None },
+                completed: AtomicU64::new(0),
+                reuse_heaps: super::dlss_inputs::says("CUBA_LIBRE_V11_REUSE_HEAPS"),
                 pace_moves: super::dlss_inputs::says("TEQUILA_R21_PACE"),
                 move_wait: AtomicBool::new(false),
                 headroom: AtomicI64::new(0),
@@ -749,87 +805,130 @@ impl Card {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let size = HEAP[kind].max(bytes);
         let pack = enabled && request != Allocation::Move && (request == Allocation::OnlyFree || bytes >= HEAP[kind] / 16) && self.short.load(Relaxed);
-        let mut heaps = lock(&self.heaps);
-        // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
-        let full = request != Allocation::OnlyFree && limit::beside() && self.left.load(Relaxed) < size as i64;
-        for beside in [false, true].into_iter().take(1 + usize::from(full)) {
-            if let Some((n, packed)) = open_heap(&heaps[kind], beside, bytes, pack)
-                && let Some(h) = &mut heaps[kind][n]
-                && let Some(at) = h.stretches.take(bytes)
-            {
-                h.empty = None;
-                h.used += bytes;
-                h.of.insert(at, of.clone());
-                if packed {
-                    self.counts.exact_holes.fetch_add(1, Relaxed);
-                    self.counts.exact_bytes.fetch_add(bytes, Relaxed);
-                }
-                return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
-            }
-        }
-        // Fragmented holes can look large enough in aggregate. Never allocate another
-        // heap to compact one under pressure. A miss is not a D3D12 failure.
-        if request == Allocation::OnlyFree {
-            return Ok(None);
-        }
-        // A new upload would grow local memory. Reopen only an unstarted local compaction
-        // that cannot finish with the current holes. If even the average allocation exceeds
-        // the longest hole, at least one will fail. Never interrupt a copy or a migration.
-        if request == Allocation::Upload && !full && self.short.load(Relaxed) {
-            let open = heaps[kind].iter().flatten().filter(|h| !h.beside && h.closing.is_none());
-            let longest = open.map(|h| h.stretches.longest).max().unwrap_or(0);
-            for (n, h) in heaps[kind].iter_mut().enumerate() {
-                if let Some(h) = h
-                    && h.pending && h.closing.is_some() && !h.beside && h.bytes == HEAP[kind]
-                    && h.used > longest.saturating_mul(h.of.len() as u64)
+        let mut gate = None;
+        let (heaps, full) = loop {
+            let mut heaps = lock(&self.heaps);
+            // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
+            let full = request != Allocation::OnlyFree && limit::beside() && self.left.load(Relaxed) < size as i64;
+            for beside in [false, true].into_iter().take(1 + usize::from(full)) {
+                if let Some((n, packed)) = open_heap(&heaps[kind], beside, bytes, pack, request == Allocation::Upload)
+                    && let Some(h) = &mut heaps[kind][n]
                     && let Some(at) = h.stretches.take(bytes)
                 {
-                    // Same cooldown as an OnlyFree miss. The queued source check sees
-                    // the cancellation under this lock, before issuing any new work.
-                    (h.closing, h.pending, h.rests) = (None, false, Some(Instant::now()));
+                    if h.spare {
+                        h.spare = false;
+                        self.counts.spare_hits.fetch_add(1, Relaxed);
+                    }
+                    h.empty = None;
                     h.used += bytes;
                     h.of.insert(at, of.clone());
-                    self.counts.reopened.fetch_add(1, Relaxed);
-                    return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
+                    if packed {
+                        self.counts.exact_holes.fetch_add(1, Relaxed);
+                        self.counts.exact_bytes.fetch_add(bytes, Relaxed);
+                    }
+                    return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes, ready: h.ready })));
                 }
             }
-        }
-        let make = |properties: D3D12_HEAP_PROPERTIES| {
+            // Fragmented holes can look large enough in aggregate. Never allocate another
+            // heap to compact one under pressure. A miss is not a D3D12 failure.
+            if request == Allocation::OnlyFree {
+                return Ok(None);
+            }
+            // A new upload would grow local memory. Reopen only an unstarted local compaction
+            // that cannot finish with the current holes. If even the average allocation exceeds
+            // the longest hole, at least one will fail. Never interrupt a copy or a migration.
+            if request == Allocation::Upload && !full && self.short.load(Relaxed) {
+                let open = heaps[kind].iter().flatten().filter(|h| !h.beside && !h.spare && h.closing.is_none());
+                let longest = open.map(|h| h.stretches.longest).max().unwrap_or(0);
+                for (n, h) in heaps[kind].iter_mut().enumerate() {
+                    if let Some(h) = h
+                        && h.pending && h.closing.is_some() && !h.beside && h.bytes == HEAP[kind]
+                        && h.used > longest.saturating_mul(h.of.len() as u64)
+                        && let Some(at) = h.stretches.take(bytes)
+                    {
+                        // Same cooldown as an OnlyFree miss. The queued source check sees
+                        // the cancellation under this lock, before issuing any new work.
+                        (h.closing, h.pending, h.rests) = (None, false, Some(Instant::now()));
+                        h.used += bytes;
+                        h.of.insert(at, of.clone());
+                        self.counts.reopened.fetch_add(1, Relaxed);
+                        return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes, ready: h.ready })));
+                    }
+                }
+            }
+            if self.residency.is_none() || gate.is_some() { break (heaps, full); }
+            // Serialize growth, not suballocations. Never wait for this gate under
+            // the heap lock. Recheck all holes and the pressure policy on entry.
+            drop(heaps);
+            gate = Some(lock(&self.growth));
+        };
+        let started = Instant::now();
+        let mut locked = if gate.is_some() { drop(heaps); None } else { Some(heaps) };
+        let make = |properties: D3D12_HEAP_PROPERTIES, extra: D3D12_HEAP_FLAGS| {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: size,
                 Properties: properties,
-                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED | extra,
                 ..Default::default()
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: a plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
         };
-        let ordinary = (full && limit::ordinary_has(size)).then(|| make(limit::ordinary()).ok().flatten()).flatten();
+        let ordinary = (full && limit::ordinary_has(size)).then(|| make(limit::ordinary(), D3D12_HEAP_FLAG_NONE).ok().flatten()).flatten();
         let beside = ordinary.is_some();
+        let mut ready = 0;
         let heap = match ordinary {
-            Some(heap) => Some(heap),
+            Some(heap) => heap,
             None => {
-                let of_the_card = || make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
-                let heap = card::again(of_the_card, || {
-                    heaps.iter_mut().flatten().filter(|h| h.as_ref().is_some_and(|h| h.empty.is_some())).for_each(|h| *h = None);
-                });
-                let heap = heap.map_err(err("a heap for textures"))?;
-                self.left.fetch_sub(size as i64, Relaxed);
-                if self.pace_moves {
-                    self.headroom.fetch_sub(size as i64, Relaxed);
-                    if request == Allocation::Upload && size == HEAP[kind] && heaps.grew(kind, Instant::now()) {
-                        self.counts.rebounds.fetch_add(1, Relaxed);
+                let local = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut background = None;
+                if let Some(growth) = gate.as_deref_mut()
+                    && request == Allocation::Upload && !full && size == HEAP[kind]
+                {
+                    self.reap(growth);
+                    if growth.pending.is_none() && self.safe_room(size) {
+                        if let Ok(Some(heap)) = make(local, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT) {
+                            background = self.enqueue(growth, heap)?;
+                        }
+                        if background.is_none() { self.counts.async_fallbacks.fetch_add(1, Relaxed); }
                     }
                 }
+                let heap = match background {
+                    Some((heap, token)) => {
+                        ready = token;
+                        self.counts.async_heaps.fetch_add(1, Relaxed);
+                        heap
+                    }
+                    None => card::again(|| make(local, D3D12_HEAP_FLAG_NONE), || {
+                        let mut rescued;
+                        let table = match locked.as_deref_mut() {
+                            Some(table) => table,
+                            None => {
+                                rescued = lock(&self.heaps);
+                                &mut *rescued
+                            }
+                        };
+                        table.iter_mut().flatten().filter(|h| h.as_ref().is_some_and(|h| h.empty.is_some())).for_each(|h| *h = None);
+                    }).map_err(err("a heap for textures"))?.ok_or("no heap for textures")?,
+                };
+                self.left.fetch_sub(size as i64, Relaxed);
+                if self.pace_moves { self.headroom.fetch_sub(size as i64, Relaxed); }
                 heap
             }
         };
-        let heap = heap.ok_or("no heap for textures")?;
+        let us = started.elapsed().as_micros() as u64;
+        self.counts.heap_calls.fetch_add(1, Relaxed);
+        self.counts.heap_us.fetch_add(us, Relaxed);
+        self.counts.heap_max_us.fetch_max(us, Relaxed);
+        let mut heaps = locked.unwrap_or_else(|| lock(&self.heaps));
+        if !beside && self.pace_moves && request == Allocation::Upload && size == HEAP[kind] && heaps.grew(kind, Instant::now()) {
+            self.counts.rebounds.fetch_add(1, Relaxed);
+        }
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, pending: false, rests: None, beside });
+        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, pending: false, rests: None, beside, ready, spare: false });
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -840,7 +939,7 @@ impl Card {
                 heaps[kind].len() - 1
             }
         };
-        Ok(Some((heap, Place { kind, heap: n, at, bytes })))
+        Ok(Some((heap, Place { kind, heap: n, at, bytes, ready })))
     }
 
     fn empties(&self) {
@@ -885,7 +984,7 @@ impl Card {
                     self.counts.stubborn.fetch_add(1, Relaxed);
                 }
                 closing += usize::from(h.closing.is_some());
-                if !h.beside {
+                if !h.beside && !h.spare {
                     all += h.bytes;
                     if !short || h.closing.is_none() {
                         free += h.bytes - h.used;
@@ -1023,18 +1122,78 @@ impl Card {
         heaps.iter().flatten().flatten().filter(|h| h.beside == beside).fold((0, 0), |(all, free), h| (all + h.bytes, free + h.bytes - h.used))
     }
 
-    /// What we may have of the card's memory, and what we have.
-    pub(super) fn budget(&self) -> Option<(u64, u64)> {
+    fn resident(&self, ready: u64) -> bool {
+        if ready == 0 || self.completed.load(Relaxed) >= ready { return true; }
+        let Some(fence) = &self.residency else { return false };
+        // SAFETY: this card owns the fence. Device removal is not completion.
+        let now = unsafe { fence.GetCompletedValue() };
+        if now == u64::MAX { return false; }
+        self.completed.fetch_max(now, Relaxed);
+        now >= ready
+    }
+
+    fn reap(&self, growth: &mut Growth) {
+        if growth.pending.is_some() && self.resident(growth.last) { growth.pending = None; }
+    }
+
+    fn enqueue(&self, growth: &mut Growth, heap: ID3D12Heap) -> Result<Option<(ID3D12Heap, u64)>, String> {
+        let Some(fence) = &self.residency else { return Ok(None) };
+        let Ok(page) = heap.cast::<ID3D12Pageable>() else { return Ok(None) };
+        let token = growth.last + 1;
+        // SAFETY: the sole outstanding request has its own increasing fence.
+        // On refusal discard the unbacked heap before trying the original path.
+        if unsafe { self.device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &[Some(page)], fence, token) }.is_err() {
+            return Ok(None);
+        }
+        growth.last = token;
+        growth.pending = Some(heap.clone());
+        if !self.resident(token) {
+            // Serialize Wait with execute() before sharing the heap. The COPY queue
+            // owns first access. Other queues only see resident resources via there().
+            let _guard = lock(&self.sent);
+            // SAFETY: fence and heap remain live in Card, even on recording failure.
+            if unsafe { self.queue.Wait(fence, token) }.is_err() {
+                // A failed GPU wait cannot allow a copy to race residency.
+                // SAFETY: null event waits on this thread, only on that error path.
+                unsafe { fence.SetEventOnCompletion(token, HANDLE::default()) }.map_err(err("texture residency"))?;
+                if !self.resident(token) { return Err("texture heap residency failed".into()); }
+            }
+        }
+        Ok(Some((heap, token)))
+    }
+
+    fn sample(&self) -> Option<(u64, u64)> {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
-        if unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err() {
+        unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
+        Some((limit::of(info.Budget), info.CurrentUsage))
+    }
+
+    fn safe_room(&self, size: u64) -> bool {
+        self.pacing() && (!limit::beside() || self.left.load(Relaxed) >= size as i64)
+            && has_margin(self.sample(), self.headroom.load(Relaxed), size, card::tight())
+    }
+
+    /// What we may have of the card's memory, and what we have.
+    pub(super) fn budget(&self) -> Option<(u64, u64)> {
+        let Some((room, used)) = self.sample() else {
             self.headroom.store(0, Relaxed);
             return None;
+        };
+        // A DXGI sample can lag a just-enqueued request. Tighten the local
+        // estimates while a heap is in flight, never erase its reservation
+        // or charge its bytes twice. Never wait here on an allocating thread.
+        let margin = room.saturating_sub(used) as i64;
+        let left = limit::left([used, room]);
+        let growth = self.growth.try_lock().ok();
+        if self.residency.is_some() && growth.as_ref().is_none_or(|g| g.pending.is_some()) {
+            self.headroom.fetch_min(margin, Relaxed);
+            self.left.fetch_min(left, Relaxed);
+        } else {
+            self.headroom.store(margin, Relaxed);
+            self.left.store(left, Relaxed);
         }
-        let (room, used) = (limit::of(info.Budget), info.CurrentUsage);
-        self.headroom.store(room.saturating_sub(used) as i64, Relaxed);
         self.short.store(used + SHORT > room, Relaxed);
-        self.left.store(limit::left([used, room]), Relaxed);
         Some((room, used))
     }
 
@@ -1280,7 +1439,8 @@ impl Card {
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; {} allocation queries reused; R14 heaps reopened={} r14_exact_holes={} r14_exact_mib={}; \
              r20_preflight={} r20_fit={} r20_reject={} r20_fallback={} r20_alternate={}; \
-             r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}",
+             r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
+             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1305,6 +1465,8 @@ impl Card {
             n(&c.exact_bytes) >> 20,
             u8::from(preflight_enabled()), n(&c.preflight_fit), n(&c.preflight_reject), n(&c.preflight_fallback), n(&c.preflight_alternate),
             u8::from(self.pace_moves), n(&c.move_limited), n(&c.move_urgent), n(&c.rebounds), n(&c.calm_skips), n(&c.queue_busy),
+            u8::from(self.residency.is_some()), n(&c.heap_calls), n(&c.heap_us), n(&c.heap_max_us), n(&c.async_heaps), n(&c.async_fallbacks),
+            u8::from(self.reuse_heaps), n(&c.spare_saves), n(&c.spare_hits),
         )
     }
 }
@@ -1343,11 +1505,11 @@ type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
     for job in jobs {
-        let Some(into) = job.into.there() else { continue };
+        let Some(into) = job.into.for_copy() else { continue };
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
         unsafe {
             if let Some((old, parts)) = &job.kept
-                && let Some(old) = old.there()
+                && let Some(old) = old.for_copy()
             {
                 // (The older one may have been filled a moment ago, in this list.)
                 let b = [D3D12_GLOBAL_BARRIER {
@@ -1489,6 +1651,7 @@ pub(super) struct Worker {
 impl Worker {
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order. Whether it tidied up.
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) -> bool {
+        if let Ok(mut growth) = card.growth.try_lock() { card.reap(&mut growth); }
         loop {
             let jobs = card.next(&mut self.pace);
             if jobs.is_empty() {
@@ -1620,6 +1783,10 @@ impl Worker {
 
     /// Gives back what nobody has used for a while.
     fn tidy(card: &Card) {
+        Self::tidy_with(card, card.reuse_heaps && card.safe_room(0));
+    }
+
+    fn tidy_with(card: &Card, protect: bool) {
         let mut gone = Vec::new();
         let short = card.short.load(Relaxed);
         // Limit normal worker-side destruction only. A refusal always goes
@@ -1628,9 +1795,27 @@ impl Worker {
         let mut heaps = lock(&card.heaps);
         let Heaps { all, compacted, .. } = &mut *heaps;
         for (kind, group) in all.iter_mut().enumerate() {
+            // At most one extra local empty heap of each normal size (36 MiB
+            // combined), only until its original five-second idle deadline.
+            let mut saved = group.iter().flatten().any(|h| h.spare);
             for slot in group.iter_mut() {
-                if left == 0 { break; }
-                if let Some(h) = slot.take_if(|h| h.empty.is_some_and(|e| short || h.closing.is_some() || e.elapsed() >= KEPT)) {
+                let Some(h) = slot.as_mut() else { continue };
+                let Some(since) = h.empty else { continue };
+                let expired = since.elapsed() >= KEPT;
+                if !short && h.closing.is_none() && !h.spare && !expired { continue; }
+                if protect && !expired && !h.beside && h.bytes == HEAP[kind]
+                    && (h.spare || !saved) && card.resident(h.ready)
+                {
+                    if !h.spare {
+                        card.counts.spare_saves.fetch_add(1, Relaxed);
+                        if h.closing.is_some() { card.counts.emptied.fetch_add(1, Relaxed); }
+                        (h.spare, h.closing, h.pending) = (true, None, false);
+                        saved = true;
+                    }
+                    continue;
+                }
+                if left == 0 && !h.spare { continue; }
+                if let Some(h) = slot.take() {
                     if h.closing.is_some() {
                         card.counts.emptied.fetch_add(1, Relaxed);
                         if card.pace_moves && !h.beside && h.bytes == HEAP[kind] {
@@ -1681,6 +1866,72 @@ mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn v11_growth_needs_fresh_and_cached_margin_after_the_allocation() {
+        let n = HEAP[1];
+        let need = URGENT as u64 + n;
+        let enough = Some((need + 10, 10));
+        assert!(has_margin(enough, need as i64, n, false));
+        assert!(!has_margin(enough, need as i64 - 1, n, false));
+        assert!(!has_margin(Some((need + 9, 10)), need as i64, n, false));
+        assert!(!has_margin(None, i64::MAX, n, false));
+        assert!(!has_margin(enough, i64::MAX, n, true));
+        assert!(!has_margin(Some((100, 200)), i64::MAX, 0, false));
+        assert!(!has_margin(enough, -1, 0, false));
+    }
+
+    #[test]
+    fn v11_spare_is_bounded_upload_only_and_released_in_an_emergency() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let take = |how| card.take(0, HEAP[0], &Weak::new(), how).unwrap().map(|(_, p)| p);
+        let a = take(Allocation::Upload).unwrap();
+        let b = take(Allocation::Upload).unwrap();
+        card.give(a);
+        card.give(b);
+        card.short.store(true, Relaxed);
+        Worker::tidy_with(&card, true);
+        Worker::tidy_with(&card, true);
+        assert_eq!(card.memory(), (HEAP[0], HEAP[0]));
+        assert_eq!(card.counts.spare_saves.load(Relaxed), 1);
+        assert!(take(Allocation::OnlyFree).is_none());
+        let again = take(Allocation::Upload).unwrap();
+        assert_eq!(card.counts.spare_hits.load(Relaxed), 1);
+        assert_eq!(card.counts.heap_calls.load(Relaxed), 2);
+        card.give(again);
+        Worker::tidy_with(&card, true);
+        Worker::tidy_with(&card, false);
+        assert_eq!(card.memory(), (0, 0));
+        card.give(take(Allocation::Upload).unwrap());
+        Worker::tidy_with(&card, true);
+        card.empties();
+        assert_eq!(card.memory(), (0, 0));
+    }
+
+    #[test]
+    fn v11_copy_queue_completes_after_texture_residency_or_sync_fallback() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
+        let _ = card.budget();
+        card.begins();
+        let made = tex.for_copy().unwrap();
+        // SAFETY: this test is the only sender on this private copy queue.
+        unsafe {
+            card.queue.Signal(&card.fence, 1).unwrap();
+            card.fence.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+        }
+        assert!(card.resident(made.place.ready));
+        assert!(Arc::ptr_eq(&made, &tex.there().unwrap()));
+        let mut growth = lock(&card.growth);
+        card.reap(&mut growth);
+        assert!(growth.pending.is_none());
+        assert_eq!(card.counts.heap_calls.load(Relaxed), 1);
+        assert_eq!(card.counts.async_heaps.load(Relaxed), u64::from(made.place.ready != 0));
+        println!("v1.1.0 texture residency token={} fallback={} (0 token means synchronous)", made.place.ready, card.counts.async_fallbacks.load(Relaxed));
+    }
 
     #[test]
     fn r21_moves_share_the_budget_and_a_large_first_texture_cannot_block_the_queue() {
@@ -1930,13 +2181,13 @@ mod tests {
         {
             let mut heaps = lock(&card.heaps);
             let small = &mut heaps[0];
-            assert_eq!(open_heap(small, false, part, true), Some((1, true)));
+            assert_eq!(open_heap(small, false, part, true, true), Some((1, true)));
             small[1].as_mut().unwrap().closing = Some(Instant::now());
-            assert_eq!(open_heap(small, false, part, true), Some((0, false)));
+            assert_eq!(open_heap(small, false, part, true, true), Some((0, false)));
             small[1].as_mut().unwrap().closing = None;
             small[1].as_mut().unwrap().beside = true;
-            assert_eq!(open_heap(small, false, part, true), Some((0, false)));
-            assert_eq!(open_heap(small, true, part, true), Some((1, false)));
+            assert_eq!(open_heap(small, false, part, true, true), Some((0, false)));
+            assert_eq!(open_heap(small, true, part, true, true), Some((1, false)));
             small[1].as_mut().unwrap().beside = false;
         }
         card.give(first);
