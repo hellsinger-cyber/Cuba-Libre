@@ -25,6 +25,21 @@ fn limits(percent: f32) -> [f32; 4] {
     MOST.map(|most| most * percent / 100.0)
 }
 
+// Optional comparison. The first cascade covers near detail. The last can
+// skip the wide blocker search. Only tighten its two middle search caps.
+// An explicit launch width always wins, including the original-width override.
+fn distance_limits(explicit: Option<&str>, enabled: bool) -> Option<[f32; 4]> {
+    if let Some(value) = explicit {
+        return percent(value).map(limits);
+    }
+    let mut caps = limits(75.0);
+    if enabled {
+        caps[1] = 16.0;
+        caps[2] = 14.0;
+    }
+    Some(caps)
+}
+
 /// `vminps xmm0, xmm0, [the limits behind this code]`, the engine's own store, `ret`, the limits.
 fn stub(limits: [f32; 4]) -> [u8; 33] {
     let mut s = [0u8; 33];
@@ -40,15 +55,15 @@ fn stub(limits: [f32; 4]) -> [u8; 33] {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) {
-    let said = std::env::var("LARP_SUN_SHADOW_WIDTH").unwrap_or_else(|_| "75".to_string());
-    let Some(percent) = percent(&said) else {
-        tracing::info!("the engine: LARP_SUN_SHADOW_WIDTH={said}: soft sun shadows are as wide as the engine makes them (1 to 99 narrows them)");
+    let said = std::env::var("LARP_SUN_SHADOW_WIDTH").ok();
+    let distance = said.is_none() && std::env::var("CUBA_LIBRE_V12_DISTANCE_SHADOWS").as_deref() == Ok("1");
+    let Some(limits) = distance_limits(said.as_deref(), distance) else {
+        tracing::info!("the engine: soft sun shadows use the engine's full radii");
         return;
     };
-    let limits = limits(percent);
     // SAFETY: by contract; the bytes are compared, and are one whole instruction that nothing jumps to.
     match unsafe { larp_loader::call_stub(base + PUT, &CODE, &stub(limits)) } {
-        Ok(()) => tracing::info!("the engine: soft sun shadows are at most {percent} % as wide as its own limit: {limits:?} texels"),
+        Ok(()) => tracing::info!("Cuba Libre 1.2: sun shadow distance tuning={distance}, maximum radii {limits:?} texels"),
         Err(e) => tracing::warn!("the engine: soft sun shadows stay as wide as they are: {e}"),
     }
 }
@@ -56,6 +71,15 @@ pub(super) unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v12_distance_changes_only_middle_caps_and_respects_overrides() {
+        assert_eq!(distance_limits(None, false), Some(limits(75.0)));
+        assert_eq!(distance_limits(None, true), Some([72.0, 16.0, 14.0, 6.0]));
+        for opt in ["0", "off", "100", "40", "75", "80.25%"] {
+            assert_eq!(distance_limits(Some(opt), true), percent(opt).map(limits));
+        }
+    }
 
     #[test]
     fn only_a_share_of_the_engines_limit_counts() {
