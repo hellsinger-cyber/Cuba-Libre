@@ -61,7 +61,7 @@ $baseFlags = @('-C','link-arg=/PDBALTPATH:%_PDB%',"--remap-path-prefix=$user=~",
 $env:RUSTFLAGS = $null
 $env:CARGO_ENCODED_RUSTFLAGS = (@('-C','target-cpu=x86-64-v3')+$baseFlags) -join [char]31
 $env:CC_SHELL_ESCAPED_FLAGS = '1'
-$env:CFLAGS = "'/d1trimfile:$root\'"
+$env:CFLAGS = "'/d1trimfile:$repo\'"
 $triple = 'x86_64-pc-windows-msvc'
 Push-Location -LiteralPath $repo
 try {

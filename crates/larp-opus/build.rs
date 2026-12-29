@@ -256,7 +256,8 @@ fn add_audio_dispatch(root: &Path, common: &mut [PathBuf], avx2: &mut Vec<PathBu
             &src[..body], &src[body..]
         );
         let baseline = out.join(format!("{name}_dispatch.c"));
-        std::fs::write(&baseline, dispatch).unwrap();
+        // Keep __FILE__ in Opus diagnostics relative even when OUT_DIR is absolute.
+        std::fs::write(&baseline, format!("#line 1 \"{name}_dispatch.c\"\n{dispatch}")).unwrap();
         *common.iter_mut().find(|p| p.ends_with(file)).unwrap() = baseline;
 
         // Include the private helpers used by this kernel, excluding other
@@ -282,7 +283,7 @@ fn add_audio_dispatch(root: &Path, common: &mut [PathBuf], avx2: &mut Vec<PathBu
         prefix.push_str(&src[body - 2..end]);
         prefix.push('\n');
         let fast = out.join(format!("{name}_avx2.c"));
-        std::fs::write(&fast, prefix).unwrap();
+        std::fs::write(&fast, format!("#line 1 \"{name}_avx2.c\"\n{prefix}")).unwrap();
         avx2.push(fast);
     }
 }
