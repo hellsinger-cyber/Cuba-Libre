@@ -1,9 +1,13 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v1.2.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v1.3.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
+
+## Rain Fidelity
+
+The paired precipitation adjustment builds on the existing rain fix by Enlil, kGierek and KetcappDev. See the original credits and license references in `native/crates/tequila-pc/src/engine/rain.rs` in the source tree. The wet image variant extends the existing AMD FidelityFX RCAS path and preserves the shader attribution.
 
 ## References for the 1.1.0 changes
 

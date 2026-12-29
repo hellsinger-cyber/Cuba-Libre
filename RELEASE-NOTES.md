@@ -1,18 +1,25 @@
-# Cuba Libre v1.2.0 Visual Fidelity
+# Cuba Libre v1.3.0 Rain Fidelity
 
 Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This release brings the R21 graphics options, a new opening sequence and matching F9 and F10 panels to a clean installation.
 
 ## Planned package layout
 
-- **Cuba-Libre-v1.2.0-windows-x64.zip** contains the playable runtime and the English installation guide.
-- **Cuba-Libre-v1.2.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
+- **Cuba-Libre-v1.3.0-windows-x64.zip** contains the playable runtime and the English installation guide.
+- **Cuba-Libre-v1.3.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
 - **SHA256SUMS.txt** contains the SHA-256 values for both archives.
 
 Extract the complete Windows ZIP into its own writable folder, launch **Cuba Libre.exe** and choose your game folder. Agility D3D12, SDL3 and XeSS are included. No files need to be copied from your game's D3D12 directory. DLSS and other optional runtimes are selected separately.
 
-## Changes since 1.1.0
+## v1.3.0 Rain Fidelity
 
-Daylight edges reduces excess sharpening at stair-step corners at 1080p and 1440p DLSS Ultra Quality. Sun shadow distance is a separate, optional comparison for mid-distance shadows. [Compare them independently](INSTALL.md#comparing-the-two-new-controls). Neither setting requires a new full-screen buffer. Game performance and visible changes depend on the scene.
+- Add a Native launch switch for controlled comparisons with v1.2.0. Use a smooth, bounded lift only on paired free-roam rain channels controlled by the active rain fix.
+- Reduce dark single-pixel and cluster outliers during showers inside the existing five-tap HDR Daylight pass. Retain the old program for dry runs, unsupported paths or shader creation failure.
+- Keep DLSS mask semantics, Native / DLAA, RT limits, texture quality, the shader catalogue and pipeline validation unchanged.
+- Add off-screen GPU tests and diagnostics for the rain blend, DLSS inputs and actual shader selection. Gameplay results depend on the scene and hardware.
+
+## Daylight options from 1.2.0
+
+Daylight edges reduces excess sharpening at stair-step corners at 1080p and 1440p DLSS Ultra Quality. Sun shadow distance is a separate, optional comparison for mid-distance shadows. [Compare them independently](INSTALL.md#comparing-the-daylight-controls). Neither setting requires a new full-screen buffer. Game performance and visible changes depend on the scene.
 
 ## Included
 

@@ -1,5 +1,12 @@
 # Cuba Libre changes
 
+## v1.3.0 Rain Fidelity
+
+- Add a Native launch switch for controlled comparisons with v1.2.0. Use a smooth, bounded lift only on paired free-roam rain channels controlled by the active rain fix.
+- Reduce dark single-pixel and cluster outliers during showers inside the existing five-tap HDR Daylight pass. Retain the old program for dry runs, unsupported paths or shader creation failure.
+- Keep DLSS mask semantics, Native / DLAA, RT limits, texture quality, the shader catalogue and pipeline validation unchanged.
+- Add off-screen GPU tests and diagnostics for the rain blend, DLSS inputs and actual shader selection. Gameplay results depend on the scene and hardware.
+
 ## v1.2.0 Visual Fidelity
 
 - Reduce added sharpening on stair-step corners in the existing HDR RCAS pass, using the five samples already loaded by each thread. Keep the prior 1080p and 1440p paths available for comparison and automatic fallback.
