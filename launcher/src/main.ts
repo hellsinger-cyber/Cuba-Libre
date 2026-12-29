@@ -387,7 +387,7 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
-  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.6.0 uses the Native PC renderer.' }
+  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.8.0 uses the Native PC renderer.' }
   // (First: with the native engine nothing else brings such a row to life.)
   if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
 
@@ -5952,7 +5952,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v1.6.0 · 1440p Performance</span>
+                    <span class="cuba-edition" data-no-i18n>v1.8.0 · 1440p Stability</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
