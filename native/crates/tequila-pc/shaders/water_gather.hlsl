@@ -4,6 +4,7 @@
 //   dxc -T cs_6_0 -E main -Fo water_gather.dxil water_gather.hlsl
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -Fo water_fidelity.dxil water_gather.hlsl
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D PRIVATE_R10=1 -Fo water_r10.dxil water_gather.hlsl
+//   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D CUBA_WATER_15=1 -Fo water_15.dxil water_gather.hlsl
 //
 // The engine sends one ray for each four points of its water and only blends the frames before over them. Here a point takes the light of the rays
 // around it that fit the slope of its own wave, and of its own frames before what is not further from it than those rays are from each other.
@@ -49,7 +50,13 @@ static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 static const int EACH = 2;
 static const int2 REACH = int2(3, 2);
 // How far the light of a ray carries, and that of the rays the frames before are held to, in rays.
+#ifdef CUBA_WATER_15
+// Narrow only the current-frame estimate. Retain the broad statistics
+// and the fallback for sparsely sampled or almost horizontal surfaces.
+static const float NEAR = 0.475;
+#else
 static const float NEAR = 0.5;
+#endif
 static const float AROUND = 1.4;
 // How many rays the frames before may count for, and how many those around do where few of the closest fit.
 static const float MOST = 6.0;
@@ -229,7 +236,13 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
     }
     float3 across, down;
     float rough = s.alpha * s.alpha, turns = turning(surfaces, q, last, s.normal, across, down);
+#ifdef CUBA_WATER_15
+    // Keep material roughness. Allow slightly less angular mixing around
+    // coherent changes of slope without changing the motion solver.
+    s.alpha = sqrt(rough + 0.875 * turns);
+#else
     s.alpha = sqrt(rough + turns);
+#endif
     // Water seen at a flat angle changes faster down the picture than across it.
     float flatness = clamp(length(s.place) / max(abs(s.place.z), 1e-3), 1.0, FLATTEST);
     float2 shape = float2(1.0 / flatness, flatness) * -0.5;
@@ -278,7 +291,10 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
         float2 part = at - float2(corner);
         float slack = max(rough * 0.25 + turns, 1e-6);
         float4 old = 0.0;
-        float total = 0.0, alike = 0.0;
+        float total = 0.0;
+#ifndef CUBA_WATER_15
+        float alike = 0.0;
+#endif
         [unroll] for (int i = 0; i < 4; ++i) {
             int2 next = int2(i & 1, i >> 1), from = corner + next;
             if (any(from < 0) || any(from > last)) continue;
@@ -289,11 +305,19 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
             float same = exp(-dot(turned, turned) / slack), w = (same + 1e-4) * share.x * share.y;
             old += float4(hold_down(then.rgb, k), then.a) * w;
             total += w;
+#ifndef CUBA_WATER_15
             alike = max(alike, same);
+#endif
         }
         if (total > 0.0) {
             old /= total;
             float3 loose = 2.0 * sqrt(max(square / mean.a - mean.rgb * mean.rgb, 0.0)) + 0.1 * mean.rgb;
+#ifdef CUBA_WATER_15
+            // A perfect normal on a zero-share neighbour must not validate
+            // stale light on a moving wave. Use actual bilinear support.
+            // Remove the numerical floor conservatively at a partial edge.
+            float alike = saturate(total - 1e-4);
+#endif
             float kept = min(old.a, MOST) * alike;
             now = (clamp(old.rgb, mean.rgb - loose, mean.rgb + loose) * kept + now * sure) / (kept + sure);
             sure += kept;
