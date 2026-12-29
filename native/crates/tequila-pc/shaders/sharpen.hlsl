@@ -127,8 +127,16 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     // Under UQ, faint subpixel peaks can change contrast between frames.
     // Reuse both existing RCAS gates. Continuous lines have a matching tap
     // and ramps straddle the centre, so neither loses its sharpening here.
+#if defined(CUBA_DETAIL_20)
+    // Keep an isolated, low-amplitude extremum (distant road grain or a
+    // spoke) closer to its reconstructed value as it crosses pixels. The
+    // change is to the *negative* RCAS lobe only. No temporal history.
+    const float noiseFloor = 0.0015;
+    const float noiseSpan = 0.013;
+#else
     const float noiseFloor = 0.0025;
     const float noiseSpan = 0.022;
+#endif
 #else
     const float noiseFloor = 0.008;
     const float noiseSpan = 0.030;
@@ -152,8 +160,16 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     // The thresholds use log-compressed HDR luma, not absolute scene nits.
     float crossStep = min(abs(bL - hL), abs(dL - fL));
     float ramp = min(maxL - eL, eL - minL);
+#if defined(CUBA_DETAIL_20)
+    // Include shallow stair steps and darker contact regions. On a
+    // continuous seam, including a garment edge or lane marking, one
+    // axis is quiet. Symmetric ramps still fail the two-axis test.
+    float corner = saturate((crossStep - 2.0 * ramp - 0.004) * 40.0);
+    float mid = saturate(min(eL - 0.045, 0.39 - eL) * 18.0);
+#else
     float corner = saturate((crossStep - 2.0 * ramp - 0.012) * 20.0);
     float mid = saturate(min(eL - 0.085, 0.39 - eL) * 15.0);
+#endif
     guard = max(guard, corner * mid);
 #endif
     nz *= 1.0 - 0.75 * guard;

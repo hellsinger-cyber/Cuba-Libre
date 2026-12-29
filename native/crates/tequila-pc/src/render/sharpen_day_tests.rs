@@ -60,6 +60,15 @@ fn compare_programs(
     gpu: &Gpu, [width, height]: [u32; 2], programs: [usize; 2], rain: f32, timed: bool,
     baseline: bool, pixel: impl Fn(u32, u32) -> Pixel,
 ) -> [Vec<Pixel>; 2] {
+    compare_revision(gpu, [width, height], programs, rain, timed, baseline, false, pixel)
+}
+
+/// With v20, benchmark the same weather program before and after the
+/// change. Both passes read exactly the same prebuilt FP16 surface.
+fn compare_revision(
+    gpu: &Gpu, [width, height]: [u32; 2], programs: [usize; 2], rain: f32, timed: bool,
+    baseline: bool, v20: bool, pixel: impl Fn(u32, u32) -> Pixel,
+) -> [Vec<Pixel>; 2] {
     let size = [width, height];
     let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let pitch = (width * 8).next_multiple_of(256);
@@ -84,6 +93,10 @@ fn compare_programs(
         c
     });
     let mut code = programs.map(|n| PROGRAMS[n]);
+    if v20 {
+        assert!(!baseline && programs[0] == programs[1]);
+        code[1] = detail_code(programs[1]);
+    }
     if baseline {
         code[0] = match programs[0] {
             DAY => include_bytes!("../../shaders/rcas_hdr_day12.dxbc"),
@@ -101,6 +114,8 @@ fn compare_programs(
     };
     if timed {
         let labels = match (baseline, programs[1]) {
+            (_, RAIN) if v20 => ["v19-wet", "v20-wet"],
+            (_, DAY) if v20 => ["v19-dry", "v20-dry"],
             (true, RAIN) => ["rain13", "rain14"],
             (true, DAY) => ["dry13", "dry14"],
             (_, RAIN) => ["day14", "rain14"],
@@ -400,6 +415,67 @@ fn v14_gpu_cost() {
             let [old, new] = compare_programs(&gpu, size, [program; 2], 1.0, true, true, v14_pattern);
             let i = if program == RAIN { 7 * size[0] + 15 } else { 12 * size[0] + 2 } as usize;
             assert!(old[i][0] > new[i][0]);
+        }
+    }
+}
+
+fn road20(x: u32, y: u32) -> Pixel {
+    let v = match (x % 48, y % 24) {
+        (15..=16, 7..=8) | (4..=5, 3..=4) => 0x3666, // contact corner on and off a tile seam
+        (22, 7) => 0x3740, // small negative excursion on asphalt
+        (25, 7) => 0x3850, // and its positive counterpart
+        (1..=12, 14..=22) if x % 48 < y % 24 - 13 => 0x3666, // shallow stair edge
+        (32, _) => 0x3900, // continuous thin marking
+        (36, _) => 0x3666, // cable
+        (40, 4) => 0x4800, // hard glint
+        (41..=47, 10..=18) => 0x3600 + 56 * (x % 48 - 41) as u16,
+        _ => HALF,
+    };
+    if y % 24 > 13 && (18..=29).contains(&(x % 48)) {
+        // Coloured seam over denim. Both sides are constant on the Y axis.
+        return if x % 48 == 23 { [0x3600, 0x3700, 0x3900, ONE] }
+               else { [0x3500, 0x3600, HALF, ONE] };
+    }
+    [v, v, v, 0x3000 + (y % 24 * 48 + x % 48) as u16]
+}
+
+#[test]
+fn v20_contact_road_and_seam() {
+    let gpu = Gpu::get().expect("D3D12 for detail guard");
+    for (p, wet) in [(DAY, 0.), (RAIN, 0.), (RAIN, 0.5), (RAIN, 1.)] {
+        let [a, b] = compare_revision(&gpu, [48, 24], [p; 2], wet, false, false, true, road20);
+        for (x,y) in [(4,3),(15,7),(16,8),(22,7),(25,7),(4,18)] {
+            let at = y * 48 + x;
+            let src = road20(x as u32,y as u32)[0];
+            let (old,new) = (a[at][0],b[at][0]);
+            println!("v20 p={p} wet={wet} x={x} y={y} src={src:#x} old={old:#x} new={new:#x}");
+            if wet == 0. {
+                assert!(old.abs_diff(src) > new.abs_diff(src), "extra contrast at {x},{y}");
+                assert!((old.min(src)..=old.max(src)).contains(&new), "no blur at {x},{y}");
+            } else {
+                // In rain the existing explicit smoothing can cross the centre.
+                assert!(old.min(HALF).saturating_sub(1) <= new && new <= old.max(HALF)+1);
+            }
+        }
+        for (x,y) in [(0,0),(32,6),(36,7),(40,4),(43,14),(44,14),(23,19),(24,19),(20,21)] {
+            let at = y * 48 + x;
+            for c in 0..4 {
+                assert!(a[at][c].abs_diff(b[at][c]) <= 1, "seam / marking / glint at {x},{y}, channel {c}");
+            }
+        }
+        assert_eq!(b[3*48+4][0],b[7*48+15][0]);
+    }
+}
+
+#[test]
+#[ignore = "dedicated D3D12 timing, no game"]
+fn v20_detail_gpu_cost() {
+    let gpu = Gpu::get().expect("D3D12 timestamps");
+    for size in [[1920,1080], [2560,1440]] {
+        for p in [DAY,RAIN] {
+            let [old, new] = compare_revision(&gpu, size, [p; 2], 0.5, true, false, true, road20);
+            let at = (size[0] * 7 + 25) as usize;
+            assert!(new[at][0] < old[at][0]);
         }
     }
 }

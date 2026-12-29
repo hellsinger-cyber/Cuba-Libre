@@ -83,6 +83,30 @@ const WIDE: usize = 10;
 const DAY: usize = 11;
 const RAIN: usize = 12;
 
+// The replacement is a constant-only tuning of the existing five-tap
+// program. Use the same slot, dispatch, descriptors and weather constant.
+// The old shader is still available if the driver declines the new one.
+fn detail_code(which: usize) -> &'static [u8] {
+    match which {
+        DAY => include_bytes!("../../shaders/rcas_hdr_day20.dxbc"),
+        RAIN => include_bytes!("../../shaders/rcas_hdr_rain20.dxbc"),
+        _ => unreachable!("only the Ultra Quality daylight pair"),
+    }
+}
+
+fn detail_pass(device: &ID3D12Device, which: usize) -> Result<Pass, String> {
+    if std::env::var("CUBA_V20_DETAIL").as_deref() != Ok("0") {
+        match Pass::new(device, detail_code(which), 4, 1, 1) {
+            Ok(pass) => {
+                tracing::info!("Cuba Libre 2.0: detail guard ready, rain={}", which == RAIN);
+                return Ok(pass);
+            }
+            Err(why) => tracing::warn!("Cuba Libre 2.0: retaining 1.9 edge filter: {why}"),
+        }
+    }
+    Pass::new(device, PROGRAMS[which], 4, 1, 1)
+}
+
 /// Only the known Daylight path uses the 16x8 rain shader. The actual
 /// dry Daylight pass stays active without rain. DLAA and RR keep their own routes.
 fn wet_program(program: usize, amount: f32, ready: bool) -> (usize, f32) {
@@ -281,7 +305,7 @@ impl All {
             && matches!(size, [1920, 1080] | [2560, 1440])
         {
             if self.passes[DAY].is_none() {
-                match Pass::new(device, PROGRAMS[DAY], 4, 1, 1) {
+                match detail_pass(device, DAY) {
                     Ok(pass) => self.passes[DAY] = Some(pass),
                     Err(why) => {
                         self.day_failed = true;
@@ -293,7 +317,7 @@ impl All {
                 // Warm the sibling PSO alongside the dry path, before the
                 // first storm. A driver refusal must not disable Daylight.
                 if !self.rain_failed && self.passes[RAIN].is_none() && crate::engine::rain::rain_fidelity() {
-                    match Pass::new(device, PROGRAMS[RAIN], 4, 1, 1) {
+                    match detail_pass(device, RAIN) {
                         Ok(pass) => self.passes[RAIN] = Some(pass),
                         Err(why) => {
                             self.rain_failed = true;
