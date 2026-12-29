@@ -113,7 +113,7 @@ pub(super) fn prioritize(before: &mut [Wanted], room: usize, order: &str) -> usi
 // each). A mesh/pixel pair is not sufficient: two have three render variants.
 // The first stage id only avoids serializing the rest of the catalog on startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20 }
+pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21 }
 
 impl WarmSet {
     pub(super) fn targets(self) -> &'static [(u64, Name)] {
@@ -129,7 +129,8 @@ impl WarmSet {
             Self::Cuba11 => &SLOW[..88],
             Self::Cuba16 => &SLOW[..92],
             Self::Cuba18 => &SLOW[..96],
-            Self::Cuba20 => &SLOW,
+            Self::Cuba20 => &SLOW[..102],
+            Self::Cuba21 => &SLOW,
         }
     }
 
@@ -137,15 +138,15 @@ impl WarmSet {
     // A hit in local history must not pre-empt one found later in the catalog.
     fn within(self, room: usize) -> &'static [(u64, Name)] {
         match self {
-            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
-            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 => &SLOW[..room.min(self.targets().len())],
+            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
+            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 => &SLOW[..room.min(self.targets().len())],
             _ => self.targets(),
         }
     }
 }
 
 const QUAD_DRAW: (u64, Name) = (0x9f8bed86647076d8, 0x710cf35003464fae3c10864b715ac653);
-const SLOW: [(u64, Name); 102] = [
+const SLOW: [(u64, Name); 105] = [
     (0x177fdca597643074, 0xf4d8d837caacd5075a46e418e552e8bd),
     (0xc31b9984b7fa1ab1, 0xb72c12bba2c4e0a5fd4357c66debff09),
     (0x8ad7dd4e65fd5d29, 0xb96b8929c9778be9c574da9aeddc7aec),
@@ -273,6 +274,11 @@ const SLOW: [(u64, Name); 102] = [
     (0xba02be123eaf8227, 0xe8b5cd9ae21bd301bad8a119621d0875),
     (0x4c1bea621471c197, 0xa05eaa728d72afcb07e940633c918fa4),
     (0x7f5b9f2086a43c01, 0x278ec964c2a54958fb6b86deb0179077),
+    // v2.0.0 disk-backed draw waits: 284 ms (UQ), 105 ms (DLAA)
+    // and 21 ms (compute before the UQ draw). Match complete state only.
+    (0x4e373e758440fce9, 0xc7fb02fa53b36e78fec363c58c410e40),
+    (0x7922388936c7b2ea, 0xe1aa48ebe8363849c058c90912142884),
+    (0x1bc30d0ea2567f45, 0xf78f8947f8dcca5d982ef03fcdef615f),
 ];
 
 fn slow_slot(p: &Pipeline, targets: &[(u64, Name)]) -> Option<usize> {
@@ -656,6 +662,34 @@ mod tests {
         assert_eq!(all.len(), 88);
         assert_eq!(all[87], (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885));
         assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn v21_two_draws_and_one_compute_keep_v20_priority_and_quota() {
+        let old = WarmSet::Cuba20.targets();
+        let all = WarmSet::Cuba21.targets();
+        assert_eq!(all.len(), old.len() + 3);
+        assert_eq!(&all[..old.len()], old);
+        assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+        for room in 0..=old.len() {
+            assert_eq!(WarmSet::Cuba21.within(room), WarmSet::Cuba20.within(room));
+        }
+        for room in old.len()..=all.len() {
+            assert_eq!(WarmSet::Cuba21.within(room), &all[..room]);
+        }
+        assert_eq!(WarmSet::Cuba21.within(6144), all);
+    }
+
+    #[test]
+    fn v21_unrelated_variants_never_reach_the_cache_probe() {
+        let mut mesh = of(&pair(1, 0x1234));
+        mesh.vertex = None;
+        mesh.mesh = Some(0x4e373e758440fce9);
+        let compute = Pipeline::compute(0x1bc30d0ea2567f45, 1);
+        let mut before = vec![(mesh.clone(), false)];
+        let catalog = [mesh, compute];
+        assert_eq!(protect(&mut before, 6144, &catalog, WarmSet::Cuba21, |_, _| panic!("unmatched state")), (0, 0));
+        assert_eq!(before.len(), 1);
     }
 
     #[test]
