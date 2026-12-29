@@ -378,6 +378,24 @@ fn r18_wide_smooth_keeps_the_high_path_and_respects_both_controls() {
 }
 
 #[test]
+fn v12_daylight_only_for_supported_ultra_quality_and_preserves_old_routes() {
+    for (input, output, old) in [([1472, 832], [1920, 1080], Route::Light), ([1968, 1104], [2560, 1440], Route::Tiled)] {
+        assert_eq!(fidelity_route(input, output, 2, true, true), Route::Day);
+        assert_eq!(fidelity_route(input, output, 2, true, false), old);
+        assert_eq!(original_route(Route::Day, output), old);
+        assert_eq!(fidelity_route(input, output, 2, false, true), select_route(input, output, 2, false));
+        assert_eq!(fidelity_route(output, output, 5, true, true), select_route(output, output, 5, true));
+        assert_eq!(fidelity_route([input[0] - 8, input[1]], output, 2, true, true), Route::Ordinary);
+        assert_eq!(fidelity_route(input, output, 1, true, true), Route::Ordinary);
+    }
+    assert_eq!(groups_for(Kind::Rcas, DAY, [2560, 1440]), [160, 180]);
+    assert_eq!(groups_for(Kind::Rcas, DAY, [1920, 1080]), [120, 135]);
+}
+
+#[path = "sharpen_day_tests.rs"]
+mod daylight;
+
+#[test]
 fn r17_only_wide_light_uses_16_by_8_groups() {
     assert_eq!(groups_for(Kind::Rcas, WIDE, [1920, 1080]), [120, 135]);
     assert_eq!(groups_for(Kind::Rcas, WIDE, [1919, 1079]), [120, 135]);

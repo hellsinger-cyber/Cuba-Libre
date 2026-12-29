@@ -48,7 +48,7 @@ pub(super) fn strength() -> f32 {
 }
 
 /// RCAS, CAS, NIS; then the tiled and highlight-protected variants of linear RCAS.
-const PROGRAMS: [&[u8]; 11] = [
+const PROGRAMS: [&[u8]; 12] = [
     include_bytes!("../../shaders/rcas.dxbc"),
     include_bytes!("../../shaders/rcas_hdr.dxbc"),
     include_bytes!("../../shaders/cas.dxbc"),
@@ -63,6 +63,8 @@ const PROGRAMS: [&[u8]; 11] = [
     include_bytes!("../../shaders/rcas_hdr_light16.dxbc"),
     // Same as LIGHT with /D TEQUILA_R17_WIDE=1 /Fo rcas_hdr_light17.dxbc
     include_bytes!("../../shaders/rcas_hdr_light17.dxbc"),
+    // Same command as WIDE with /D CUBA_DAYLIGHT_EDGES=1 /Fo rcas_hdr_day12.dxbc
+    include_bytes!("../../shaders/rcas_hdr_day12.dxbc"),
 ];
 
 /// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).
@@ -76,9 +78,10 @@ const PEAKS: usize = 7;
 const PEAKS_TILE: usize = 8;
 const LIGHT: usize = 9;
 const WIDE: usize = 10;
+const DAY: usize = 11;
 
 fn groups_for(kind: Kind, program: usize, size: [u32; 2]) -> [u32; 2] {
-    if program == WIDE {
+    if matches!(program, WIDE | DAY) {
         [size[0].div_ceil(16), size[1].div_ceil(8)]
     } else {
         size.map(|s| s.div_ceil(block(kind)))
@@ -86,7 +89,7 @@ fn groups_for(kind: Kind, program: usize, size: [u32; 2]) -> [u32; 2] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Route { Ordinary, Tiled, Light }
+pub(super) enum Route { Ordinary, Tiled, Light, Day }
 
 fn select_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool) -> Route {
     if light && render == [1472, 832] && output == [1920, 1080] && quality == 2 {
@@ -98,10 +101,37 @@ fn select_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool) -
     }
 }
 
+// Choose by the actual DLSS dimensions. Preserve the prior program for native
+// DLAA, non-UQ inputs, a disabled preset, or a rejected daylight pipeline.
+fn fidelity_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool, day: bool) -> Route {
+    let old = select_route(render, output, quality, light);
+    if day && light && quality == 2 && matches!(old, Route::Light | Route::Tiled) {
+        Route::Day
+    } else {
+        old
+    }
+}
+
+fn original_route(route: Route, output: [u32; 2]) -> Route {
+    match (route, output) {
+        (Route::Day, [1920, 1080]) => Route::Light,
+        (Route::Day, [2560, 1440]) => Route::Tiled,
+        (Route::Day, _) => Route::Ordinary,
+        _ => route,
+    }
+}
+
 pub(super) fn route(render: [u32; 2], output: [u32; 2], quality: i32) -> Route {
     static LIGHT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = LIGHT_ON.get_or_init(|| matches!(std::env::var("TEQUILA_R16_LIGHT").as_deref(), Ok("smooth" | "high")));
-    select_route(render, output, quality, *on)
+    static DAY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let day = DAY_ON.get_or_init(|| super::dlss_inputs::says("CUBA_LIBRE_V12_DAYLIGHT")
+        && wide_light(
+            std::env::var("TEQUILA_R16_LIGHT").ok().as_deref(),
+            super::dlss_inputs::says("TEQUILA_R17_WIDE"),
+            super::dlss_inputs::says("TEQUILA_R18_SMOOTH_WIDE"),
+        ));
+    fidelity_route(render, output, quality, *on, *day)
 }
 
 // Both profiles run the same light shader. Keep the global opt-out and
@@ -192,8 +222,9 @@ struct All {
     tile_failed: bool,
     light_failed: bool,
     wide_failed: bool,
+    day_failed: bool,
     broken: bool,
-    said: Option<usize>,
+    said: Option<(usize, [u32; 2])>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -232,6 +263,21 @@ impl All {
         let enabled = enabled && (size != [2560, 1440] || *QHD.get_or_init(|| super::dlss_inputs::says("TEQUILA_R12_RCAS")));
         let normal = active(kind, hdr);
         let nvidia = super::is_nvidia();
+        if route == Route::Day && normal == PEAKS && nvidia && enabled && !self.day_failed
+            && matches!(size, [1920, 1080] | [2560, 1440])
+        {
+            if self.passes[DAY].is_none() {
+                match Pass::new(device, PROGRAMS[DAY], 4, 1, 1) {
+                    Ok(pass) => self.passes[DAY] = Some(pass),
+                    Err(why) => {
+                        self.day_failed = true;
+                        tracing::warn!("Cuba Libre 1.2: reverting to 1.1 edge filter: {why}");
+                    }
+                }
+            }
+            if self.passes[DAY].is_some() { return DAY; }
+        }
+        let route = original_route(route, size);
         if route == Route::Light && normal == PEAKS && nvidia && enabled && !self.light_failed {
             // The same light/shadow math and precision as LIGHT. Keep the 8x8
             // program for explicit opt-out or a rejected 16x8 PSO.
@@ -320,7 +366,10 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     if let Some(pass) = &mut all.passes[which] {
         let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
         pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], groups_for(kind, which, size));
-        if all.said.replace(which) != Some(which) {
+        if all.said.replace((which, size)) != Some((which, size)) {
+            if which == DAY {
+                tracing::info!("Cuba Libre 1.2: Daylight edges active, DLSS Ultra Quality {}x{}, HDR RCAS 16x8", size[0], size[1]);
+            }
             if which == PEAKS { tracing::info!("Private R21: RCAS isolated highlight guard active"); }
             if which == WIDE { tracing::info!("Private R21: 1080p Ultra Quality HDR shadow and light guard active (16x8)"); }
             if which == LIGHT { tracing::info!("Private R21: 1080p Ultra Quality HDR shadow and light guard active"); }

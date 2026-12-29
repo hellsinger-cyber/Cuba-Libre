@@ -135,6 +135,17 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     float dark = saturate((0.145 - eL) * 10.0);
     float light = saturate((eL - 0.31) * 8.0);
     float guard = max(valley, jump * max(dark, light));
+#if defined(CUBA_DAYLIGHT_EDGES)
+    // An axial edge has a quiet axis. A ramp has neighbours on both sides
+    // of the centre value. A stair corner has two perpendicular steps of
+    // the same sign. Reduce the RCAS boost there using the existing taps.
+    // The thresholds use log-compressed HDR luma, not absolute scene nits.
+    float crossStep = min(abs(bL - hL), abs(dL - fL));
+    float ramp = min(maxL - eL, eL - minL);
+    float corner = saturate((crossStep - 2.0 * ramp - 0.012) * 20.0);
+    float mid = saturate(min(eL - 0.085, 0.39 - eL) * 15.0);
+    guard = max(guard, corner * mid);
+#endif
     nz *= 1.0 - 0.75 * guard;
 #endif
 #endif
