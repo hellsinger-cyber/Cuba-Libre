@@ -40,7 +40,7 @@ pub(crate) mod gpu {
     use std::sync::atomic::Ordering::*;
 
     pub(crate) fn build_name() -> &'static str {
-        "Cuba Libre v1.1.0"
+        "Cuba Libre v1.2.0"
     }
 
     /// The card traces no rays for this program, whatever the row says.

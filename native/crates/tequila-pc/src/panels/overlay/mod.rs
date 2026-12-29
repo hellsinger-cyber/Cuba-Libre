@@ -367,7 +367,7 @@ impl Overlay {
             numbers: numbers.clone(),
             size,
             model: crate::system::model(),
-            build: "Cuba Libre v1.1.0",
+            build: "Cuba Libre v1.2.0",
             made: render::figures::made(size),
             each: self.each,
             pipelines: counted.pipelines,

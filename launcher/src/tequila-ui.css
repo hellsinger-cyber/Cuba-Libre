@@ -49,6 +49,7 @@
   font:700 clamp(12px,1.36vw,30px)/1.2 var(--font-display); letter-spacing:.52em; color:#ffedc5;
   text-shadow:0 2px 6px #051726; white-space:nowrap;
 }
+.isla-edition, .cuba-edition { letter-spacing:.15em; gap:.9em; }
 .isla-edition { margin-top:1.35em; animation:edition-reveal .68s .78s both; }
 .isla-edition::before,.isla-edition::after,.cuba-edition::before,.cuba-edition::after {
   content:""; width:4.7em; height:2px; background:linear-gradient(90deg, transparent,#7ef5d6);
