@@ -612,6 +612,16 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
 #[test]
 #[ignore = "read-only check of the actual migrated cache with TEQUILA_TEST_R7"]
 fn r7_audit_migrated_cache_before_launch() {
+    audit_play_inventory(false);
+}
+
+#[test]
+#[ignore = "read-only check of the actual v1.2 play inventory and Windows cache"]
+fn v12_audit_play_cache() {
+    audit_play_inventory(true);
+}
+
+fn audit_play_inventory(check_all_supported: bool) {
     use crate::render::ahead::Drawn;
     use std::io::Read;
     let base = PathBuf::from(std::env::var_os("TEQUILA_TEST_R7").expect("R7 folder"));
@@ -621,8 +631,23 @@ fn r7_audit_migrated_cache_before_launch() {
     let mut head = [0; compiled::HEAD];
     std::fs::File::open(folder.join(compiled::LIST)).unwrap().read_exact(&mut head).unwrap();
     let identity = [&head[..], OFTEN, seconds().as_bytes(), theirs::named().as_bytes()].concat();
-    let ready = Ready::new(&folder, &native.join("tequila.exe"), &identity, &depends(&places));
-    assert!(ready.has_seed(&head), "no valid R6 inventory and Windows place");
+    let files = depends(&places);
+    let program = native.join("tequila-native.exe");
+    let legacy = Ready::new(&folder, &program, &identity, &files).has_seed(&head);
+    if check_all_supported {
+        // Match before_play's exact three eligible inventory identities. A
+        // focused play record still cannot seed a different installation.
+        let found = |id: u128| {
+            let key = [&identity[..], &id.to_le_bytes()[..]].concat();
+            Ready::new(&folder, &program, &key, &files).has_seed(&head)
+        };
+        let current = found(super::super::pack::r7_identity());
+        let previous = super::super::pack::r7::previous_seed().is_some_and(found);
+        println!("v1.2 matching full inventory: current={current} previous={previous} legacy={legacy}");
+        assert!(current || previous || legacy, "no matching inventory and Windows place for play");
+    } else {
+        assert!(legacy, "no valid R6 inventory and Windows place");
+    }
     // Open a scratch copy as a Drawn reader can compact the file.
     let scratch = test_folder("r7-inventory");
     std::fs::create_dir_all(&scratch).unwrap();
