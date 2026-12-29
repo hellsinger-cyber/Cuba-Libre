@@ -668,7 +668,7 @@ fn audit_play_inventory(check_all_supported: bool) {
         let mut local = drawn.clone();
         let ids = |a: &[crate::render::ahead::Wanted]| a.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
         let mut expected = ids(&local);
-        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_| true), (4, 0));
+        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_, _| true), (4, 0));
         let four = ids(&local[..4]);
         let old_positions: Vec<_> = four.iter().map(|n| expected.iter().position(|v| v == n).unwrap() + 1).collect();
         println!("R12 PSO history: {old_positions:?} to 1..4");
@@ -678,14 +678,14 @@ fn audit_play_inventory(check_all_supported: bool) {
         assert_eq!(preserved, expected);
         let mut unseen = local[4..].to_vec();
         let mut without = unseen.clone();
-        assert_eq!(protect(&mut without, 6144, &listed, WarmSet::R11, |_| false), (0, 0));
+        assert_eq!(protect(&mut without, 6144, &listed, WarmSet::R11, |_, _| false), (0, 0));
         assert_eq!(ids(&unseen), ids(&without));
-        assert_eq!(protect(&mut unseen, 6144, &listed, WarmSet::R11, |_| true), (4, 4));
+        assert_eq!(protect(&mut unseen, 6144, &listed, WarmSet::R11, |_, _| true), (4, 4));
         assert_eq!(ids(&unseen), ids(&local));
         local.rotate_left(4);
-        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_| true), (4, 0));
+        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_, _| true), (4, 0));
         assert_eq!(ids(&local), ids(&unseen));
-        assert_eq!(protect(&mut local, 0, &listed, WarmSet::R11, |_| true), (0, 0));
+        assert_eq!(protect(&mut local, 0, &listed, WarmSet::R11, |_, _| true), (0, 0));
         println!("R12 PSO history, absent, incompatible, quota and no duplicates verified");
     }
     let wanted = in_order(listed, [drawn, others].concat());

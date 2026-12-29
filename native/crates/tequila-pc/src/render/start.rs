@@ -287,15 +287,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 WarmSet::R21
             } else if std::env::var("CUBA_LIBRE_V16_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::Cuba11
-            } else {
+            } else if std::env::var("CUBA_LIBRE_V18_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::Cuba16
+            } else {
+                WarmSet::Cuba18
             };
-            let cached = |p: &super::desc::Pipeline| r.programs.pipelines.cached_for_start(p);
+            let cached = |p: &super::desc::Pipeline, quad| r.programs.pipelines.cached_for_start(p, quad);
             let (protected, recovered) = if protect {
                 let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
                 super::ahead::protect(&mut before, room, all, set, cached)
             } else { (0, 0) };
-            tracing::info!(first, protected, recovered, room, recent, ?set, "Cuba Libre 1.6: prioritized cached pipelines");
+            tracing::info!(first, protected, recovered, room, recent, ?set, "Cuba Libre 1.8: prioritized cached pipelines");
             let tail = if recent {
                 super::ahead::tail_size(before.len(), room, card::memory_used())
             } else { 0 };
@@ -313,7 +315,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 let now = r.programs.ahead(&others, there);
                 (now, now - there)
             } else {
-                let (batch, common) = super::ahead::frequent_tail(&before[there..room], &others, set, cached);
+                let (batch, common) = super::ahead::frequent_tail(&before[there..room], &others, set, |p| cached(p, false));
                 (r.programs.ahead(&batch, there), common)
             };
             let _ = scheduled.send(());

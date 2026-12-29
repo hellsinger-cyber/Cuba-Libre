@@ -671,8 +671,8 @@ impl Pipelines {
 
     // A description alone does not establish a disk hit. Check the real shader,
     // root signature, disk index and broken-program list without starting a compile.
-    pub(super) fn cached_for_start(&self, of: &Pipeline) -> bool {
-        self.missing(of, false).is_ok_and(|(state, id)| {
+    pub(super) fn cached_for_start(&self, of: &Pipeline, quad: bool) -> bool {
+        self.missing(of, quad).is_ok_and(|(state, id)| {
             state == Missing::Nothing && self.shared.compiled.as_ref().is_some_and(|c| c.has(id))
         })
     }
@@ -2996,6 +2996,12 @@ pub(crate) mod tests {
         check_disk_variants(WarmSet::Cuba16);
     }
 
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v18_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba18);
+    }
+
     fn check_disk_variants(set: WarmSet) {
         use crate::render::ahead::{self, OFTEN, Wanted, name_of};
         use std::collections::HashSet;
@@ -3020,13 +3026,13 @@ pub(crate) mod tests {
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::with(&device, pack, 0, Some(read_only)).unwrap();
         let mut catalog = crate::render::created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
-        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16) {
+        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18) {
             // The final state was first seen on this PC. Use the same supplementary
             // catalog as startup, including it when testing an aged out history.
             catalog.extend(crate::render::created::pipelines(&root.join("Profile/cache/pipelines/pc/created.bin")).unwrap());
         }
         let mut wanted = Vec::new();
-        let cached = |p: &Pipeline| pipelines.cached_for_start(p);
+        let cached = |p: &Pipeline, quad| pipelines.cached_for_start(p, quad);
         let room = 6144;
         let targets = set.targets();
         let n = targets.len();
@@ -3036,6 +3042,7 @@ pub(crate) mod tests {
             let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
             assert_eq!(ids(&wanted), targets.iter().map(|&(_, id)| id).collect::<Vec<_>>());
             let previous = match set {
+                WarmSet::Cuba18 => WarmSet::Cuba16,
                 WarmSet::Cuba16 => WarmSet::Cuba11,
                 WarmSet::Cuba11 => WarmSet::R21,
                 WarmSet::R21 => WarmSet::R19,
@@ -3046,9 +3053,14 @@ pub(crate) mod tests {
                 WarmSet::R13 => WarmSet::R12,
                 _ => WarmSet::R11,
             };
-            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16) {
+            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18) {
                 let kept = previous.targets().len();
-                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba16 { &[
+                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba18 { &[
+                    (false, Some(0x91c0f9c69f6371f8)),
+                    (false, Some(0x0c1250b76e0b6aae)),
+                    (false, Some(0xdc72996391f58307)),
+                    (false, Some(0xdc72996391f58307)),
+                ] } else if set == WarmSet::Cuba16 { &[
                     (false, Some(0x6a4f8d02a173232f)),
                     (false, None),
                     (false, Some(0xdf70f8309d12bc6f)),
@@ -3106,9 +3118,10 @@ pub(crate) mod tests {
                 for (i, (compute, pixel)) in stages.iter().copied().enumerate() {
                     let (p, quad) = &wanted[kept + i];
                     let (shader, draw) = targets[kept + i];
-                    assert!(!*quad && p.vertex.is_none());
+                    assert_eq!(*quad, set == WarmSet::Cuba18 && i == 3);
+                    assert!(p.vertex.is_none());
                     assert_eq!((p.mesh, p.compute, p.pixel), ((!compute).then_some(shader), compute.then_some(shader), pixel));
-                    let (state, disk) = pipelines.missing(p, false).unwrap();
+                    let (state, disk) = pipelines.missing(p, *quad).unwrap();
                     assert!(state == Missing::Nothing && disk_ids.insert(disk));
                     assert!(pipelines.shared.compiled.as_ref().unwrap().has(disk));
                     println!("{set:?} draw={draw:032x} disk={disk:032x} protected_slot={}", kept + i + 1);
@@ -3118,7 +3131,7 @@ pub(crate) mod tests {
                 assert_eq!(limited.len(), kept + 1);
                 let rejected = ids(&wanted);
                 let mut copy = wanted.clone();
-                assert_eq!(ahead::protect(&mut copy, room, &catalog, set, |_| false), (0, 0));
+                assert_eq!(ahead::protect(&mut copy, room, &catalog, set, |_, _| false), (0, 0));
                 assert_eq!(ids(&copy), rejected);
             }
             if set == WarmSet::R16 {
@@ -3211,22 +3224,58 @@ pub(crate) mod tests {
                 assert_eq!(ahead::protect(&mut partial, kept, &catalog, set, cached), (kept, 0));
                 assert_eq!(ids(&partial), original);
                 let mut rejected = old.clone();
-                let allow_old = |p: &Pipeline| name_of(p, false) != new[0].1 && cached(p);
+                let allow_old = |p: &Pipeline, q| name_of(p, q) != new[0].1 && cached(p, q);
                 assert_eq!(ahead::protect(&mut rejected, room, &catalog, set, allow_old), (n - 1, 0));
                 assert_eq!(ids(&rejected[..kept]), ids(&wanted[..kept]));
                 assert_eq!(ids(&rejected[kept..n - 1]), ids(&wanted[kept + 1..]));
             }
-            let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).unwrap() + 1).collect();
-            assert_eq!(ahead::protect(&mut local, room, &catalog, set, cached), (n, 0));
+            // v1.6 history predates these four draws. Zero means absent from
+            // the local history, not absent from the compiled disk cache.
+            let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).map_or(0, |i| i + 1)).collect();
+            let recovered = prior.iter().filter(|&&slot| slot == 0).count();
+            if set == WarmSet::Cuba18 {
+                let kept = previous.targets().len();
+                assert!(!prior[..kept].contains(&0));
+                let new = &targets[kept..];
+                let mut aged = old.clone();
+                aged.retain(|(p, q)| !new.iter().any(|&(_, id)| id == name_of(p, *q)));
+                assert_eq!(aged.len() + new.len(), count + recovered);
+                assert!(aged.len() >= room);
+                // In either history, recover the other form from the same
+                // catalog, once. Rejecting one form cannot admit its sibling
+                // under the wrong key or suppress the valid one.
+                for mask in [false, true] {
+                    let mut mixed = aged.clone();
+                    mixed.push(wanted[kept + 2 + usize::from(mask)].clone());
+                    assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 3));
+                    assert_eq!(ids(&mixed[..n]), ids(&wanted));
+                    assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 0));
+                    assert_eq!(ids(&mixed).into_iter().collect::<HashSet<_>>().len(), count + recovered);
+                    let mut reject = aged.clone();
+                    let valid = |p: &Pipeline, q| (p.mesh != Some(new[2].0) || q == mask) && cached(p, q);
+                    assert_eq!(ahead::protect(&mut reject, room, &catalog, set, valid), (n - 1, 3));
+                    let mut expected = ids(&wanted);
+                    expected.remove(kept + 2 + usize::from(!mask));
+                    assert_eq!(ids(&reject[..n - 1]), expected);
+                }
+                for limit in kept..=n {
+                    let mut short = aged.clone();
+                    assert_eq!(ahead::protect(&mut short, limit, &catalog, set, cached), (limit, limit - kept));
+                    assert_eq!(ids(&short[..limit]), ids(&wanted[..limit]));
+                }
+            } else {
+                assert_eq!(recovered, 0);
+            }
+            assert_eq!(ahead::protect(&mut local, room, &catalog, set, cached), (n, recovered));
             assert_eq!(ids(&local[..n]), ids(&wanted));
-            assert_eq!(local.len(), count);
+            assert_eq!(local.len(), count + recovered);
             let all = ids(&local).into_iter().collect::<HashSet<_>>();
-            assert_eq!(all.len(), count);
+            assert_eq!(all.len(), count + recovered);
             assert!(original.iter().all(|id| all.contains(id)));
             let others = ahead::often(OFTEN, &catalog, &local);
             let tail = ahead::tail_size(count, room, Some([0, 8 << 30]));
             let split = room - tail;
-            let (last, common) = ahead::frequent_tail(&local[split..room], &others, set, cached);
+            let (last, common) = ahead::frequent_tail(&local[split..room], &others, set, |p| cached(p, false));
             assert!(common > 0 && common <= 8);
             let mut final_ids = ids(&local[..split]);
             final_ids.extend(ids(&last));
@@ -3236,12 +3285,12 @@ pub(crate) mod tests {
             assert_eq!(unique.difference(&all).count(), common);
             for (p, q) in last {
                 if !all.contains(&name_of(&p, q)) {
-                    assert!(!q && cached(&p));
+                    assert!(!q && cached(&p, q));
                     wanted.push((p, q));
                 }
             }
             assert_eq!(wanted.len(), n + common);
-            println!("{set:?} PSO: old positions {prior:?}, protected={n} frequent={common}/{} local={count} total={room} duplicate=0", others.len());
+            println!("{set:?} PSO: old positions {prior:?}, protected={n} frequent={common}/{} local={count} total={room} duplicate=0 recovered={recovered}", others.len());
         }
         for (of, quad) in &wanted {
             let id = pipelines.missing(of, *quad).unwrap().1;
