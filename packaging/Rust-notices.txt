@@ -1,4 +1,4 @@
-Cuba Libre v1.0.0 — dependency notices
+Cuba Libre — dependency notices
 
 Rust packages available to the Windows build from the three locked workspaces, including build tools.
 Identifiers and repositories come from the crate manifests. Matching license texts are grouped by number.

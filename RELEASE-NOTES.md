@@ -1,49 +1,33 @@
-# Cuba Libre v1.5.0 Water & Reflection Fidelity
+# Cuba Libre v1.5.0 · Water & Reflection Fidelity
 
-Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This local test build focuses on fine reflection detail during camera and wave motion.
+**Windows x64 · Native D3D12 · Independent Tequila fork**
 
-## Planned package layout
+This update brings the changes from v1.1.0 through v1.5.0 together for players coming from v1.0.0. It focuses on how reflections behave when a camera pans across water, with additional controls for daylight shadows, rain and texture memory.
 
-- **Cuba-Libre-v1.5.0-windows-x64.zip** contains the playable runtime and the English installation guide.
-- **Cuba-Libre-v1.5.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
-- **SHA256SUMS.txt** contains the SHA-256 values for both archives.
+## What to look for
 
-Extract the complete Windows ZIP into its own writable folder, launch **Cuba Libre.exe** and choose your game folder. Agility D3D12, SDL3 and XeSS are included. No files need to be copied from your game's D3D12 directory. DLSS and other optional runtimes are selected separately.
+- **Water reflections.** Watch a narrow post or the edge of a building reflected in moving water. Fidelity gives nearby samples more weight. A neighbouring sample with no actual contribution can no longer keep an old reflection visible. Ray count and history buffer sizes stay the same.
+- **Daylight and shadows.** Daylight edges limits extra sharpening around small, stepped details. Sun shadow distance is an optional test for shadows at medium distances. The local RT light fix is also opt-in.
+- **Rain.** Rain Fidelity lifts selected rain effects and fades the adjustment as the weather clears. The game controls puddles and drying. Fine spray and edges near moving tyres can still show pixelation.
+- **Memory and pipelines.** Adaptive texture memory reuses space within the current graphics budget. Selected pipelines get priority during warmup. Memory safeguards stay enabled.
 
-## v1.5.0 Water & Reflection Fidelity
+Series S keeps Native / DLAA at supported output sizes, along with Smooth and High lighting. To compare the new water filter with v1.4.0, use **Fidelity** in both versions. **Original** selects the older R5 filter.
 
-- Reduce the influence of distant reflection samples along edges and across ripples. Keep the existing ray count, search area, material roughness, history textures and memory safeguards.
-- Use the actual contribution of previous water samples to decide how much of a reflection to keep. A matching neighbour with zero contribution can no longer preserve a stale reflection.
-- Use the same Fidelity program during warmup and at draw time. Fall back to the v1.4.0 program if the driver rejects the new one. Keep the Original switch, RT, Native / DLAA and frame generation options.
-- Add off-screen comparisons for fine reflections, partial shoreline tiles, moving surfaces and GPU time at two Ultra Quality input sizes.
+## 1440p observations
 
-## v1.4.0 Weather & Image Clarity
+Two daytime sessions on a desktop RTX 3050 8 GB and i5-10400F used DLSS Ultra Quality, Series S and hardware RT. The game rendered at 1968×1104 and reconstructed a 2560×1440 image.
 
-- Fade the additional rain intensity between 40% and 70% of a transition to a dry preset. The game controls the remaining rain, ground moisture and puddles.
-- Detect pale and dark clusters in the existing five-sample HDR filter. Keep strong highlights and straight markings outside the cluster correction.
-- Limit added contrast on small local peaks and valleys in Daylight edges. Keep hardware RT, Native / DLAA, frame generation and the original DLSS mask selection.
-- Record why a reactive or transparency guide was omitted from DLSS during a shower. Add direct comparisons with v1.3.0 on a D3D12 test image.
+| Mode | Rendered FPS | 1% low | Estimated FPS including generated frames |
+| --- | ---: | ---: | ---: |
+| XeSS 2× | 15.97 | 9.40 | ~32.7 |
+| DLSS 3× with external MFG Unlocker | 14.25 | 12.49 | ~43.5 |
 
-## v1.3.0 Rain Fidelity
+The tester preferred 1440p for clearer birds in flight, distant detail and cleaner lines. The scenes and durations differed. These observations cannot establish a performance gain. The 3× setup is experimental on this GPU and showed occasional ghosting. The driver reported a 1× limit. The unlocker is not bundled. The XeSS session included a brief VRAM overrun and a separate wait for a cached pipeline. See the README for test details and limitations.
 
-- Add a Native launch switch for controlled comparisons with v1.2.0. Use a smooth, bounded lift only on paired free-roam rain channels controlled by the active rain fix.
-- Reduce dark single-pixel and cluster outliers during showers inside the existing five-tap HDR Daylight pass. Retain the old program for dry runs, unsupported paths or shader creation failure.
-- Keep DLSS mask semantics, Native / DLAA, RT limits, texture quality, the shader catalogue and pipeline validation unchanged.
-- Add off-screen GPU tests and diagnostics for the rain blend, DLSS inputs and actual shader selection. Gameplay results depend on the scene and hardware.
+## Install alongside an older version
 
-## Daylight options from 1.2.0
+1. Download `Cuba-Libre-v1.5.0-windows-x64.zip` and `SHA256SUMS.txt`. Verify the archive and extract it to a new writable folder. Keep your previous installation and back up your saves.
+2. Open **Cuba Libre.exe** at the top level and select your own compatible game installation. Keep both included D3D12 folders in place. SDL3 and XeSS are included. Optional DLSS components are managed separately in **Runtimes**.
+3. Check **PC Setup**, then choose **Play**. First-launch preparation can take time. Follow **INSTALL.md** for save import and troubleshooting. Each installation has its own profile.
 
-Daylight edges reduces excess sharpening at stair-step corners at 1080p and 1440p DLSS Ultra Quality. Sun shadow distance is a separate, optional comparison for mid-distance shadows. [Compare them independently](INSTALL.md#comparing-the-daylight-controls). Neither setting requires a new full-screen buffer. Game performance and visible changes depend on the scene.
-
-## Included
-
-- Original, Smooth and High lighting options, plus Fidelity water reflections.
-- Native/DLAA selection on Series S at supported resolutions.
-- A fresh local profile and manual import for existing saves.
-- Independent intro, launcher and in-game overlays with upstream credits preserved.
-
-## Before playing
-
-Use a compatible NVIDIA RTX system and your own complete game installation. Initial shader and pipeline preparation can take a while. Existing installations are left in place. Back up your saves before using import. The ZIP contains no player profile, game installation, personal saves or driver cache.
-
-The Windows package is unsigned. The Native engine is experimental. This release makes no FPS or stability guarantees. See INSTALL.md and THIRD-PARTY-NOTICES.md for details.
+The Windows package is unsigned. It contains no game installation, player profile, saves or driver cache. The corresponding source is in `Cuba-Libre-v1.5.0-source.zip`. Upstream credits, component notices and licences are included.

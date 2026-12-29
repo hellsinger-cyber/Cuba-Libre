@@ -57,6 +57,8 @@ The Native engine stays enabled. On Series S, select a specific supported resolu
 
 With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 and 2560×1440. Choose a specific size instead of Auto.
 
+To reproduce the 1440p test profile, select **Series S**, **2560×1440**, hardware RT, DLSS **Ultra Quality**, **Smooth** lighting and **Fidelity** water. Enable **Daylight edges**, **Sun shadow distance (test)** and **RT light fix (experimental)**. Use XeSS 2× for the first frame generation comparison. DLSS Ultra Quality reconstructs 1440p from 1968×1104 here. [Read the test notes](README.md#1440p-field-notes) for the differences between rendered and generated frames.
+
 ![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
 
 *Example settings from the launcher. Availability varies with the hardware and installed runtimes.*

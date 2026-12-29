@@ -4,35 +4,27 @@
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
-Cuba Libre brings the graphics controls developed through Tequila Private R21 to a portable Windows launcher for *Grand Theft Auto VI*. The focus is getting a clear picture and consistent frame times on an 8 GB graphics card. You can compare lighting, reflections and resolution on the same PC while keeping an existing Tequila installation separate.
+Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
-**[Install on Windows](INSTALL.md)** · [Compare with Tequila](#what-changed-from-tequila) · [Reference PC](#reference-pc) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+**[Install on Windows](INSTALL.md)** · [1440p test results](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
 ## New in 1.5.0
 
-**Water reflections → Fidelity** updates the existing water filter. It favours nearby reflection samples and gives previous frames less influence when the wave direction changes. The same ray budget and memory limits apply. The test target is more visible detail in reflections of posts, trees and buildings while the water still moves naturally.
+**Water reflections → Fidelity** gives nearby reflections more weight as waves change direction. The filter now checks how much each sample from the previous frame actually contributed. This fixes a case where an old reflection could linger during motion. The renderer uses the same number of rays and the same history buffers.
 
-[Compare the same shoreline](INSTALL.md#water-reflections) with a v1.4.0 Fidelity installation. The **Original** switch retains the earlier R5 filter. A separate install gives you the exact v1.4.0 reference.
+To see the difference, [compare a slow pan along the same shoreline](INSTALL.md#water-reflections). Watch the reflection of a narrow post against the far bank. Use **Fidelity** in both versions for a v1.4.0 comparison. **Original** selects the older R5 filter. If the driver rejects the new program, the renderer can use the v1.4.0 version.
 
-## Weather and image clarity from 1.4.0
+## Coming from v1.0.0
 
-**Rain Fidelity** fades its extra particle intensity as a shower clears. It keeps the original rainfall, puddles and drying time under game control. The wet filter now handles pale clusters as well as dark ones. In dry and wet scenes, **Daylight edges** reduces excess sharpening on fine isolated details. Both adjustments reuse the five existing HDR samples at supported DLSS Ultra Quality settings.
+| Version | What changed | What to try |
+| --- | --- | --- |
+| 1.1.0 | Budget-aware texture reuse, a pipeline warmup priority change and an optional correction for local RT lights. | [Texture memory and RT light fix](INSTALL.md#memory-and-local-light-controls) |
+| 1.2.0 · Visual Fidelity | Control sharpening around small details and tune medium-distance sun shadows. | [Daylight edges and Sun shadow distance](INSTALL.md#comparing-the-daylight-controls) |
+| 1.3.0 · Rain Fidelity | Improve rain visibility and limit dark pixel clusters in showers. | [Rain Fidelity](INSTALL.md#rain-fidelity) |
+| 1.4.0 · Weather & Image Clarity | Fade the extra rain as skies clear and reduce bright and dark speckles while preserving road markings. | [Compare a wet road and a dry one](INSTALL.md#rain-fidelity) |
+| 1.5.0 · Water & Reflection Fidelity | Refine the detail and motion of reflections on rippling water. | [Water reflections](INSTALL.md#water-reflections) |
 
-The filter uses contrast and has no access to a road or tyre mask. Small corners in other textures can respond too. It cannot recover missing particles. [Compare the same intersection twice](INSTALL.md#rain-fidelity). Switching off Rain Fidelity keeps the dry detail setting. Compare against a separate v1.3.0 installation to test that version's exact response.
-
-## Daylight controls from 1.2.0
-
-**Daylight edges** reduces the extra contrast from sharpening at stair-step corners. Smooth and High can use it with DLSS Ultra Quality at 1080p and 1440p. It reuses the current HDR RCAS pass and its five pixel samples. You can compare the previous image by turning it off and restarting.
-
-**Sun shadow distance (test)** changes the soft shadow search in the two middle distance bands. It stays off by default because a smaller radius may expose harder edges. [Compare one control at a time](INSTALL.md#comparing-the-daylight-controls) with a parked car in direct sunlight.
-
-## Other graphics controls
-
-- **Texture memory** defaults to **Adaptive**. The renderer can bring one texture heap at a time into local memory in the background. It checks the current budget and falls back to the original path when headroom runs low.
-- **RT light fix** is an optional experiment for local shadows on compatible NVIDIA hardware. It defaults to **Off**. It leaves the existing ray tracing and lighting presets in place.
-- An additional draw state can move up the pipeline warm-up list within the existing limit. The performance overlay reports local and shared memory independently when only one reading is available.
-
-Compare the same route with one option changed per run. A shorter wait for an individual draw does not guarantee a higher average frame rate.
+The experimental sun shadow and local RT light controls default to off. The game controls wet surfaces and drying. Fine spray and edges near moving tyres may still show pixelation.
 
 ## First launch
 
@@ -77,11 +69,40 @@ These are the development machine and test settings. For installation requiremen
 | Memory and OS | 32 GB RAM · Windows 11 x64 |
 | Display | 2560×1440 · G-SYNC |
 
-The primary test setup uses **Series S, hardware RT, 1920×1080 output, DLSS Ultra Quality and XeSS Frame Generation 2×**. Additional comparisons cover 1080p Native / DLAA and 1440p Ultra Quality. DLSS 4× experiments used an optional third-party setup. The Windows archive does not include that add-on.
+### 1440p field notes
+
+The development target is **2560×1440 output with hardware RT**. Both sessions used the Series S profile, DLSS Ultra Quality (1968×1104 internally, model K), Smooth lighting, Daylight edges, Fidelity water, RT light fix and the experimental sun shadow distance setting. Native / DLAA remains a separate 1:1 option.
+
+| Frame generation | Sample time | Rendered FPS | 1% low | FPS incl. generated frames¹ |
+| --- | ---: | ---: | ---: | ---: |
+| XeSS 2× | 7 min 18 s | 15.97 | 9.40 | ~32.7 |
+| DLSS 3× via MFG Unlocker | 3 min 21 s | 14.25 | 12.49 | ~43.5 |
+
+In play, the tester preferred the 1440p image over 1080p. Birds in flight were easier to pick out, distant details looked clearer, and thin lines appeared cleaner. The sessions did not isolate the effect of resolution, lighting or a particular filter.
+
+The 3× session produced more output frames and occasional visible ghosting in motion. The XeSS run had the higher rendered frame rate. **These are two different daytime drives on one PC.** They cover different scenes and durations. A controlled comparison would require the same route, lighting and weather. Neither run measures input latency.
+
+¹ Output FPS averages the renderer’s five-second estimates. The monitor was not measured independently. The 3× run used a separate experimental MFG Unlocker. The driver reported a 1× limit on this RTX 3050. Streamline reported three output frames per eligible rendered frame during steady playback. The add-on is outside the distribution.
+
+<details>
+<summary>How the figures were calculated and where frames slowed down</summary>
+
+We kept five-second intervals with frame generation reported in both the current and preceding interval. This removes initial loading and most menu transitions. Short transitions and long frames within those intervals remain in the data. Rendered FPS uses the frame count divided by the summed frame times. The 1% low uses the reciprocal of the mean duration of the slowest 1% of rendered frames, rounded up to a whole number of frames.
+
+| Session | Rendered frames | Sample duration | P99 frame time | Longest frame |
+| --- | ---: | ---: | ---: | ---: |
+| XeSS 2× | 6,992 | 437.92 s | 84.79 ms | 760.84 ms |
+| DLSS 3× | 2,870 | 201.37 s | 78.29 ms | 100.61 ms |
+
+During the XeSS drive, seven consecutive samples exceeded the reported local VRAM budget. The water filter temporarily stepped aside and resumed when memory pressure eased. In a separate event, the renderer waited about 0.75 seconds for a cached graphics pipeline. The driver accepted all 6,316 requested cached pipelines in that session. A valid cache entry can still take time to activate.
+
+The next performance target is higher rendered FPS at 1440p with the current lighting and reflections. Priorities include GPU work per frame, VRAM peaks and the time it takes to bring cached pipelines into use.
+
+</details>
 
 ### Compare on your PC
 
-Start with frame generation off. Repeat the same route at the same time of day and in the same weather. Check **F9** for rendered FPS, 1% lows, frame time and VRAM. Then repeat with XeSS 2×. Generated frames can raise displayed FPS without making the game render more frames. Use **F10** for in-game settings. This release has no verified performance advantage over R21.
+Start with frame generation off. Repeat the same route at the same time of day and in the same weather. Check **F9** for rendered FPS, 1% lows, frame time and VRAM. Then repeat with XeSS 2×. Generated frames can raise displayed FPS without making the game render more frames. Use **F10** for in-game settings. Keep the same graphics settings throughout each run.
 
 ## Profiles and updates
 
