@@ -1,5 +1,12 @@
 # Cuba Libre changes
 
+## v1.6.0 1440p Performance
+
+- Share invariant calculations across all 35 Fidelity water taps. Preserve the v1.5.0 program as the first fallback and compare lighting and history bytes in off-screen D3D12 tests.
+- With Adaptive texture memory, check up to eight nearby heaps for a tighter fit under pressure. When headroom drops below 512 MiB, eligible uploads can reuse space before local compaction starts. Keep pending migrations and active copies protected.
+- Give four complete graphics pipeline keys from the v1.5.0 1440p drive priority after the previous 88. Retain the warmup limit, disk format and driver validation.
+- Preserve the existing RT, DLAA, Ultra Quality, lighting, rain and frame generation options. The reference gameplay results in the README belong to v1.5.0.
+
 ## v1.5.0 Water & Reflection Fidelity
 
 - Reduce the influence of distant reflection samples along edges and across ripples. Keep the existing ray count, search area, material roughness, history textures and memory safeguards.

@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v1.5.0 Water & Reflection Fidelity on Windows
+# Install Cuba Libre v1.6.0 1440p Performance on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,10 +13,10 @@
 
 ## 1. Download and extract
 
-For a packaged release, choose **Cuba-Libre-v1.5.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For a packaged release, choose **Cuba-Libre-v1.6.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.5.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.6.0-windows-x64.zip'
 ```
 
 If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
@@ -24,7 +24,7 @@ If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new wri
 The extracted folder contains the following items, among others.
 
 ```text
-Cuba-Libre-v1.5.0/
+Cuba-Libre-v1.6.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -57,7 +57,7 @@ The Native engine stays enabled. On Series S, select a specific supported resolu
 
 With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 and 2560×1440. Choose a specific size instead of Auto.
 
-To reproduce the 1440p test profile, select **Series S**, **2560×1440**, hardware RT, DLSS **Ultra Quality**, **Smooth** lighting and **Fidelity** water. Enable **Daylight edges**, **Sun shadow distance (test)** and **RT light fix (experimental)**. Use XeSS 2× for the first frame generation comparison. DLSS Ultra Quality reconstructs 1440p from 1968×1104 here. [Read the test notes](README.md#1440p-field-notes) for the differences between rendered and generated frames.
+To reproduce the v1.5.0 reference profile, select **Series S**, **2560×1440**, hardware RT, DLSS **Ultra Quality**, **Smooth** lighting and **Fidelity** water. Enable **Daylight edges**, **Sun shadow distance (test)** and **RT light fix (experimental)**. Use XeSS 2× for the first frame generation comparison. DLSS Ultra Quality reconstructs 1440p from 1968×1104 here. [Read the test notes](README.md#1440p-field-notes) for the differences between rendered and generated frames.
 
 ![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
 
@@ -65,7 +65,7 @@ To reproduce the 1440p test profile, select **Series S**, **2560×1440**, hardwa
 
 ### Water reflections
 
-Use **Water reflections → Fidelity** in Quick Settings. Close the game before changing this switch. **Original** selects the earlier R5 filter. For an exact comparison with v1.4.0, use Fidelity in both installations with the same resolution, lighting and frame generation settings.
+Use **Water reflections → Fidelity** in Quick Settings. Close the game before changing this switch. **Original** selects the earlier R5 filter. For a comparison with v1.5.0, use Fidelity in both installations with the same resolution, lighting and frame generation settings.
 
 Choose a canal with reflections of narrow poles, a retaining wall and trees. Pause the camera, pan slowly, then drive past the water. Compare the definition of edges, the visibility of ripples, and any trailing or flickering near the bank. Watch for bright grain when the sun is low. A rippled surface should still distort the reflection.
 
@@ -94,7 +94,7 @@ For this comparison turn Rain Fidelity off. Change one option in **Play → Quic
 
 ### Memory and local light controls
 
-- **Texture memory → Adaptive** permits one asynchronous allocation at a time with at least 512 MiB of headroom after the allocation. Up to 36 MiB of extra empty heaps may be available for uploads until the original five-second expiry. **Original** switches both changes off. Use it for comparison if you see texture pop-in, stutters or memory pressure.
+- **Texture memory → Adaptive** permits one asynchronous allocation at a time with at least 512 MiB of headroom after the allocation. Up to 36 MiB of extra empty heaps may be available for uploads until the original five-second expiry. Under pressure, Adaptive can also place uploads in smaller gaps and reuse space before an optional move begins. **Original** disables these Adaptive changes. Use it for comparison if you see texture pop-in, stutters or memory pressure.
 - **RT light fix (experimental)** defaults to **Off**. With NVIDIA hardware, DXR 1.1 and active RT, it lets eligible shadow passes use stable local light structures. It does not enable Max RT. Try **On** on the same night route. Check moving headlights, contact shadows, flicker and frame time. It may have no visible effect if the scene never uses this path.
 
 ## Saves and updates
