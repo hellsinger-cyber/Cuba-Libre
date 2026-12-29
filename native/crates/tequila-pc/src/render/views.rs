@@ -505,6 +505,38 @@ pub(crate) struct Views {
 
 const SHARDS: usize = 64;
 
+// Cuba Libre 2.1, adapted from Tequila #392. One bit per slot in this
+// frame's sweep. No allocator or shared scratch in the normal case.
+const SWEEP_SIZE: usize = TITLE.div_ceil(ROUND) as usize;
+const SWEEP_WORDS: usize = SWEEP_SIZE.div_ceil(SHARDS).div_ceil(64);
+type SweepBits = [u64; SWEEP_WORDS];
+
+fn occupied_by_shard(first: usize, slots: &[AtomicUsize]) -> [SweepBits; SHARDS] {
+    debug_assert!(slots.len() <= SWEEP_SIZE);
+    let mut groups = [[0; SWEEP_WORDS]; SHARDS];
+    for (offset, place) in slots.iter().enumerate() {
+        if place.load(Acquire) != 0 {
+            let row = offset / SHARDS;
+            groups[(first + offset) % SHARDS][row / 64] |= 1u64 << (row % 64);
+        }
+    }
+    groups
+}
+
+// A sweep can start in the middle of a shard cycle. Each row represents
+// SHARDS slots counted from first, so a shard occurs at most once per row.
+fn occupied_slots(first: usize, shard: usize, bits: SweepBits) -> impl Iterator<Item = u32> {
+    let base = first + (shard + SHARDS - first % SHARDS) % SHARDS;
+    bits.into_iter().enumerate().flat_map(move |(word, mut mask)| {
+        std::iter::from_fn(move || {
+            if mask == 0 { return None }
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some((base + (word * 64 + bit) * SHARDS) as u32)
+        })
+    })
+}
+
 impl Views {
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
     pub(crate) fn new(
@@ -1132,14 +1164,13 @@ impl Views {
         }
     }
 
-    /// Whether the slot shows a texture that it does not keep alive.
-    fn is_stale(&self, slot: u32) -> bool {
-        let stands = || self.stands_in[slot as usize].load(Acquire);
-        if stands() == 0 {
-            return false;
-        }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
+    // The RT light slot is not a texture owner. Rays retires its TLAS,
+    // and publishing the view leaves stands_in at zero.
+    #[inline]
+    fn stale_in(&self, slot: u32, shard: &HashMap<u32, Keep>) -> bool {
+        let stood = self.stands_in[slot as usize].load(Acquire);
+        if stood == 0 { return false }
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == stood;
         !match shard.get(&slot) {
             Some(Keep::Ours(t, _)) => is(&t.resource) || (0..2).filter_map(|plane| t.twin(plane)).any(is),
             Some(Keep::File(t)) => is(t.resource()),
@@ -1147,24 +1178,61 @@ impl Views {
         }
     }
 
-    /// Looks through some of the slots in each frame, through all in [`ROUND`]: one that shows a texture it does not keep would have the card read
-    /// memory that is gone, and lose the device. It shows nothing instead, and the log hears of it.
+    fn is_stale(&self, slot: u32) -> bool {
+        if self.stands_in[slot as usize].load(Acquire) == 0 { return false }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        self.stale_in(slot, &shard)
+    }
+
+    fn evict_if_stale(&self, slot: u32) {
+        // Writers take the place first. Recheck under that same guard
+        // in case a descriptor was replaced since the sweep observed it.
+        let _making = self.places.making(slot);
+        if self.is_stale(slot) {
+            if self.counts.stale.fetch_add(1, Relaxed) < 32 {
+                tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+            }
+            self.turn(slot, None);
+            self.null(slot, 4);
+        }
+    }
+
+    /// Check every persistent slot once per ROUND frames. Showing a texture
+    /// after its lifetime ends can cause device removal.
     fn look_through(&self, now: u64) {
-        let each = TITLE.div_ceil(ROUND);
-        let first = (now % u64::from(ROUND)) as u32 * each;
-        for slot in first..(first + each).min(TITLE) {
-            if !self.is_stale(slot) {
-                continue;
-            }
-            // (Whoever writes it has this, and may have been between the two.)
-            let _making = self.places.making(slot);
-            if self.is_stale(slot) {
-                if self.counts.stale.fetch_add(1, Relaxed) < 32 {
-                    tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+        static BATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let grouped = *BATCHED.get_or_init(|| super::dlss_inputs::says("CUBA_LIBRE_V21_VIEWS_SWEEP"));
+        self.look_through_with(now, grouped);
+    }
+
+    fn look_through_with(&self, now: u64, grouped: bool) {
+        let first = (now % u64::from(ROUND)) as usize * SWEEP_SIZE;
+        let end = (first + SWEEP_SIZE).min(TITLE as usize);
+        if first >= end { return }
+        if !grouped {
+            for slot in first as u32..end as u32 {
+                if self.is_stale(slot) {
+                    self.evict_if_stale(slot);
                 }
-                self.turn(slot, None);
-                self.null(slot, 4);
             }
+            return;
+        }
+        let groups = occupied_by_shard(first, &self.stands_in[first..end]);
+        let mut stale = Vec::new();
+        for (index, &bits) in groups.iter().enumerate() {
+            if bits == [0; SWEEP_WORDS] { continue }
+            let shard = self.keeps[index].lock().unwrap_or_else(|e| e.into_inner());
+            for slot in occupied_slots(first, index, bits) {
+                if self.stale_in(slot, &shard) {
+                    stale.push(slot);
+                }
+            }
+        }
+        // Never hold a shard while acquiring the place. Keep eviction and
+        // warning order the same as the per-slot path.
+        stale.sort_unstable();
+        for slot in stale {
+            self.evict_if_stale(slot);
         }
     }
 
@@ -2150,6 +2218,73 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn v21_sweep_covers_every_slot_once_including_partial_last_round() {
+        let slots: Vec<_> = (0..TITLE).map(|_| AtomicUsize::new(1)).collect();
+        let mut seen = vec![false; TITLE as usize];
+        for first in (0..slots.len()).step_by(SWEEP_SIZE) {
+            let end = (first + SWEEP_SIZE).min(slots.len());
+            let groups = occupied_by_shard(first, &slots[first..end]);
+            for (shard, &bits) in groups.iter().enumerate() {
+                for slot in occupied_slots(first, shard, bits) {
+                    let i = slot as usize;
+                    assert!((first..end).contains(&i));
+                    assert_eq!(i % SHARDS, shard);
+                    assert!(!std::mem::replace(&mut seen[i], true));
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|x| x));
+        let sparse = [AtomicUsize::new(0), AtomicUsize::new(1), AtomicUsize::new(0)];
+        let masks = occupied_by_shard(SHARDS - 1, &sparse);
+        assert!(occupied_slots(SHARDS - 1, 0, masks[0]).eq([SHARDS as u32]));
+        assert!(masks[1..].iter().all(|&m| m == [0; SWEEP_WORDS]));
+    }
+
+    #[test]
+    fn v21_sweep_matches_fallback_for_twins_lamps_and_replaced_slots() {
+        let Some(gpu) = Gpu::get() else { return };
+        let run = |grouped| {
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+            let color = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+            let depth = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 20, 1, 0, 0, 6, 0];
+            let _live = v.textures.of(0x9100, &color).expect("color");
+            let tex = v.textures.of(0x9101, &depth).expect("depth");
+            v.textures.twinned(0x9101, &tex);
+            v.own(17, 0x9101, &depth, None, true);
+            assert_eq!(v.stands_in[17].load(Acquire), tex.twin(0).expect("depth twin").as_raw() as usize);
+            v.lamp(19, super::super::field::ALIGN as u32, 0);
+            let lamp_turn = v.turns[19].load(Relaxed);
+            let last = TITLE - 1;
+            for slot in [18, 18 + SHARDS as u32, 20, last] {
+                v.own(slot, 0x9100, &color, None, false);
+                v.turn(slot, None);
+                assert!(v.is_stale(slot));
+            }
+            // Replace one candidate before the guarded recheck.
+            v.own(20, 0x9100, &color, None, false);
+            v.evict_if_stale(20);
+            v.own(42, 0x9100, &color, None, false);
+            v.stands_in[42].store(1, Release);
+            v.look_through_with(0, grouped);
+            assert_eq!(v.counts.stale.load(Relaxed), 3);
+            assert!(v.is_stale(last));
+            assert!(matches!(v.keeps[19].lock().unwrap().get(&19), Some(Keep::Lamp)));
+            assert_eq!(v.turns[19].load(Relaxed), lamp_turn);
+            v.look_through_with(u64::from(ROUND - 1), grouped);
+            let present = [17, 18, 18 + SHARDS, 20, 42, last as usize].map(|i| v.stands_in[i].load(Acquire) != 0);
+            (v.counts.stale.load(Relaxed), present)
+        };
+        let reference = run(false);
+        assert_eq!(reference, (4, [true, false, false, true, false, false]));
+        assert_eq!(run(true), reference);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
 
