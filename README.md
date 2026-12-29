@@ -1,6 +1,6 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v1.0.0
+# Cuba Libre v1.1.0
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
@@ -8,9 +8,17 @@ Cuba Libre brings the graphics controls developed through Tequila Private R21 to
 
 **[Install on Windows](INSTALL.md)** · [Compare with Tequila](#what-changed-from-tequila) · [Reference PC](#reference-pc) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
+## New in 1.1.0
+
+- **Texture memory** defaults to **Adaptive**. The renderer can bring one texture heap at a time into local memory in the background. It checks the current budget and falls back to the original path when headroom runs low.
+- **RT light fix** is an optional experiment for local shadows on compatible NVIDIA hardware. It defaults to **Off**. It leaves the existing ray tracing and lighting presets in place.
+- An additional draw state can move up the pipeline warm-up list within the existing limit. The performance overlay reports local and shared memory independently when only one reading is available.
+
+Compare the same route with one option changed per run. A shorter wait for an individual draw does not guarantee a higher average frame rate.
+
 ## First launch
 
-1. Download **Cuba-Libre-v1.0.0-windows-x64.zip** from the v1.0.0 release assets. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+1. For a packaged release, use **Cuba-Libre-v1.1.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
 2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
 3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
@@ -26,7 +34,7 @@ Cuba Libre brings the graphics controls developed through Tequila Private R21 to
 
 The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began. Later upstream versions may differ. Native D3D12, hardware ray tracing, upscaling and frame generation come from upstream.
 
-| Area | Tequila at the branch point | Cuba Libre v1.0.0 |
+| Area | Tequila at the branch point | Cuba Libre v1.1.0 |
 | --- | --- | --- |
 | Series S and DLAA | The renderer supported specific sizes. The launcher hid Native / DLAA and switched saved selections to Quality. | Exposes the existing 1:1 path on RTX with DLSS and one of [seven supported resolutions](INSTALL.md#3-choose-graphics-settings). |
 | Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Smooth limits sharpening on dark edges and bright highlights in the 1080p Ultra Quality path. High also raises eligible automatic lighting and shadow settings. |
@@ -66,4 +74,4 @@ The package contains replacement shaders and pipeline descriptions. Your PC stil
 
 Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
 
-The matching developer archive is `Cuba-Libre-v1.0.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
+The corresponding source package uses the name `Cuba-Libre-v1.1.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).

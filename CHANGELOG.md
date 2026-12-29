@@ -1,5 +1,13 @@
 # Cuba Libre changes
 
+## v1.1.0
+
+- Added bounded, budget-aware texture residency and reuse, with an Original switch for comparisons.
+- Added an opt-in local-light ray tracing correction for eligible NVIDIA DXR 1.1 devices. The previous path remains the default.
+- Preserved the first 87 pipeline priorities and added one exact draw state within the existing warm-up quota.
+- Kept the VRAM and shared-memory readings independent. Memory accounting reports sustained differences and distinguishes missing measurements from zero.
+- Isolated launcher webview storage for this version. No change to shader content, cache admission rules, Native / DLAA or lighting presets.
+
 ## v1.0.0
 
 - First public package layout with a top-level Cuba Libre.exe and a portable per-installation profile.

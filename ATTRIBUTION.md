@@ -1,9 +1,15 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v1.0.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v1.1.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
+
+## References for the 1.1.0 changes
+
+- TrustNo1’s Darner [texture residency](https://git.gtahub.st/TrustNo1/Darner/commit/529881de4a94c01b522971e79053730cd2843e4e) and [heap reuse](https://git.gtahub.st/TrustNo1/Darner/commit/738fa445bb6b646a024bc0aa9401339d7f14f081) work informed the bounded texture path.
+- DKSuspect’s [Suspect v3.1.1](https://github.com/DKSus17/Suspect/releases/tag/v3.1.1), Native patches f4a069e3 and 356524d6, informed the opt-in local light descriptor handling.
+- [Tequila PR #271](https://github.com/recompdev/tequila/pull/271) informed the independent memory diagnostics. Cuba Libre retains its existing budget policy.
 
 ## Upstream Projects
 - **VODKA** (`skuza-oss/vodka`, up to v0.8.1, GPL-3.0-or-later): base runtime, D3D12 translation layer, shader translator, launcher foundation and its translation system, v0.8.0/v0.8.1 memory, CPU and audio work, 8–10 GB VRAM pool and copy-slab fixes, non-blocking logging, and frame-limit defaults.
