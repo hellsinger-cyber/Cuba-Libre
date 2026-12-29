@@ -390,6 +390,7 @@ fn architecture(adapter: &str) -> &'static str {
 struct Config {
     console: Console,
     output: (u32, u32),
+    internal: Option<(u32, u32)>,
     rr: bool,
     neural: bool,
     fg: u32,
@@ -398,12 +399,19 @@ struct Config {
 }
 
 impl Config {
+    // Output and dispatch are sampled independently during resolution changes.
+    fn internal_size(output: (u32, u32), sizes: Option<[u32; 4]>) -> Option<(u32, u32)> {
+        let [w, h, ow, oh] = sizes?;
+        ((ow, oh) == output && w > 0 && h > 0 && w <= ow && h <= oh).then_some((w, h))
+    }
+
     fn current() -> Option<Self> {
         let output = crate::dlss::output_size()?;
         let preset = crate::dlss::active_preset();
         Some(Self {
             console: crate::console::current(),
             output,
+            internal: Self::internal_size(output, crate::dlss::dispatch_sizes()),
             // Switching to SR would be a change only if RR last succeeded.
             rr: preset.is_some() && crate::rr::ready() && crate::rr::switching(false),
             neural: crate::dlss::nr::epoch() != 0,
@@ -429,7 +437,14 @@ impl Config {
             _ => 75,
         };
         let extras = 90 * i32::from(self.rr) + 80 * i32::from(self.neural) + 25 * i32::from(self.warp);
-        f64::from(base + resolution + fg + extras) / 100.0
+        // Keep the existing output anchors. Use the launcher's 260 MiB/Mpixel
+        // slope only for internal pixels above the Quality (2/3 per axis)
+        // baseline. This estimate never reserves memory or changes residency.
+        let extra_mib = self.internal.map_or(0.0, |(w, h)| {
+            let extra_pixels = f64::from(w) * f64::from(h) - pixels as f64 * 4.0 / 9.0;
+            (extra_pixels * 260.0 / 1e6).round().clamp(0.0, 3000.0)
+        });
+        f64::from(base + resolution + fg + extras) / 100.0 + extra_mib / 1024.0
     }
 
     fn fit(&self, budget: u64, arch: &str) -> &'static str {
@@ -454,6 +469,9 @@ impl Config {
         let console = if self.console == Console::SeriesX { "series_x" } else { "series_s" };
         let (w, h) = self.output;
         let mut features = vec![console.to_owned(), format!("{w}x{h}")];
+        if let Some((rw, rh)) = self.internal {
+            features.push(format!("internal={rw}x{rh}"));
+        }
         if self.rr {
             features.push("ray_reconstruction".into());
         }
@@ -1202,6 +1220,33 @@ mod tests {
         assert!(!ready_to_stamp(None));
         assert!(!ready_to_stamp(Some(Duration::from_millis(4999))));
         assert!(ready_to_stamp(Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn config_internal_size_ignores_stale_or_invalid_dispatches() {
+        let output = (1920, 1080);
+        assert_eq!(Config::internal_size(output, None), None);
+        for sizes in [[1280, 720, 2560, 1440], [0, 832, 1920, 1080], [1472, 0, 1920, 1080], [1920, 1200, 1920, 1080]] {
+            assert_eq!(Config::internal_size(output, Some(sizes)), None);
+        }
+    }
+
+    #[test]
+    fn config_internal_estimate_distinguishes_ultra_quality_and_native() {
+        for (ow, oh, w, h, base, uq, native) in [
+            (1920, 1080, 1472, 832, 6.0, 79.0, 300.0),
+            (2560, 1440, 1968, 1104, 6.5, 139.0, 532.0),
+        ] {
+            let output = (ow, oh);
+            let mut cfg = Config { console: Console::SeriesS, output, fg: 3, ..Default::default() };
+            assert_eq!(cfg.estimate_gb(), base);
+            cfg.internal = Config::internal_size(output, Some([ow / 2, oh / 2, ow, oh]));
+            assert_eq!(cfg.estimate_gb(), base);
+            cfg.internal = Config::internal_size(output, Some([w, h, ow, oh]));
+            assert_eq!(cfg.estimate_gb(), base + uq / 1024.0);
+            cfg.internal = Config::internal_size(output, Some([ow, oh, ow, oh]));
+            assert_eq!(cfg.estimate_gb(), base + native / 1024.0);
+        }
     }
 
     #[test]
