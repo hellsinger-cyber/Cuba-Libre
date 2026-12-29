@@ -1,5 +1,12 @@
 # Cuba Libre changes
 
+## v1.4.0 Weather & Image Clarity
+
+- Fade the additional rain intensity between 40% and 70% of a transition to a dry preset. The game controls the remaining rain, ground moisture and puddles.
+- Detect pale and dark clusters in the existing five-sample HDR filter. Keep strong highlights and straight markings outside the cluster correction.
+- Limit added contrast on small local peaks and valleys in Daylight edges. Keep hardware RT, Native / DLAA, frame generation and the original DLSS mask selection.
+- Record why a reactive or transparency guide was omitted from DLSS during a shower. Add direct comparisons with v1.3.0 on a D3D12 test image.
+
 ## v1.3.0 Rain Fidelity
 
 - Add a Native launch switch for controlled comparisons with v1.2.0. Use a smooth, bounded lift only on paired free-roam rain channels controlled by the active rain fix.

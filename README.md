@@ -1,6 +1,6 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v1.3.0 Rain Fidelity
+# Cuba Libre v1.4.0 Weather & Image Clarity
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
@@ -8,11 +8,11 @@ Cuba Libre brings the graphics controls developed through Tequila Private R21 to
 
 **[Install on Windows](INSTALL.md)** · [Compare with Tequila](#what-changed-from-tequila) · [Reference PC](#reference-pc) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
-## New in 1.3.0
+## New in 1.4.0
 
-**Rain Fidelity** is a reversible experiment in **Play → Quick Settings**. It gently increases the falling rain effect during supported free-roam showers. It leaves weather timing, puddles, road wetness and scripted rain with the game. With **Daylight edges** active, the existing HDR sharpening pass also softens isolated dark speckles and small clusters that can stand out around moving tyres and on wet asphalt.
+**Rain Fidelity** fades its extra particle intensity as a shower clears. It keeps the original rainfall, puddles and drying time under game control. The wet filter now handles pale clusters as well as dark ones. In dry and wet scenes, **Daylight edges** reduces excess sharpening on fine isolated details. Both adjustments reuse the five existing HDR samples at supported DLSS Ultra Quality settings.
 
-This is a local contrast test. It cannot identify every splash, replace the reflection model or restore particles the game did not draw. Other small dark details can be affected during rain. [Compare the same intersection twice](INSTALL.md#rain-fidelity) and leave the switch off for the v1.2.0 response.
+The filter uses contrast and has no access to a road or tyre mask. Small corners in other textures can respond too. It cannot recover missing particles. [Compare the same intersection twice](INSTALL.md#rain-fidelity). Switching off Rain Fidelity keeps the dry detail setting. Compare against a separate v1.3.0 installation to test that version's exact response.
 
 ## Daylight controls from 1.2.0
 
@@ -30,7 +30,7 @@ Compare the same route with one option changed per run. A shorter wait for an in
 
 ## First launch
 
-1. For a packaged release, use **Cuba-Libre-v1.3.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+1. For a packaged release, use **Cuba-Libre-v1.4.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
 2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
 3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
@@ -46,11 +46,11 @@ Compare the same route with one option changed per run. A shorter wait for an in
 
 The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began. Later upstream versions may differ. Native D3D12, hardware ray tracing, upscaling and frame generation come from upstream.
 
-| Area | Tequila at the branch point | Cuba Libre v1.3.0 |
+| Area | Tequila at the branch point | Cuba Libre v1.4.0 |
 | --- | --- | --- |
 | Series S and DLAA | The renderer supported specific sizes. The launcher hid Native / DLAA and switched saved selections to Quality. | Exposes the existing 1:1 path on RTX with DLSS and one of [seven supported resolutions](INSTALL.md#3-choose-graphics-settings). |
 | Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Daylight edges protects midtone corners at both supported Ultra Quality sizes. High also raises eligible automatic lighting and shadow settings. |
-| Rain Fidelity | Weather and particle rendering | Adjusts controlled rain and limits dark speckles during supported showers. |
+| Rain Fidelity | Weather and particle rendering | Fades extra rain on clearing and limits pale and dark speckles during supported showers. |
 | Water reflections | Upstream reflection processing. | **Original** keeps the R5 water filter. **Fidelity** also rejects samples that fell outside the previous camera view. |
 | Texture streaming and pipelines | Existing memory budgets and pipeline preparation. | R21 spaces out optional texture moves, combines compatible uploads and prioritizes selected draw states within the existing warm-up limit. |
 | Diagnostics | Main launcher log and performance overlay. | Regular Native runs get separate session folders with frame data and settings snapshots. The F9 overlay distinguishes rendered FPS from displayed FPS. |
@@ -87,4 +87,4 @@ The package contains replacement shaders and pipeline descriptions. Your PC stil
 
 Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
 
-The corresponding source package uses the name `Cuba-Libre-v1.3.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
+The corresponding source package uses the name `Cuba-Libre-v1.4.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).

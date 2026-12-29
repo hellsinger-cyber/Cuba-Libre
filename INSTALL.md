@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v1.3.0 Rain Fidelity on Windows
+# Install Cuba Libre v1.4.0 Weather & Image Clarity on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,10 +13,10 @@
 
 ## 1. Download and extract
 
-For a packaged release, choose **Cuba-Libre-v1.3.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For a packaged release, choose **Cuba-Libre-v1.4.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.3.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.4.0-windows-x64.zip'
 ```
 
 If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
@@ -24,7 +24,7 @@ If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new wri
 The extracted folder contains the following items, among others.
 
 ```text
-Cuba-Libre-v1.3.0/
+Cuba-Libre-v1.4.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -65,11 +65,11 @@ With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720
 
 Leave **Rain Fidelity** on for your first run. For both parts of the experiment, use the Native renderer, Rain Fix, Smooth or High, Daylight edges on, DLSS Ultra Quality at 1920×1080 or 2560×1440, and a nonzero RCAS strength. Only the falling rain adjustment can apply with Native / DLAA. RT, frame generation and the separate water filter keep their own settings.
 
-1. In a free-roam shower, watch a bright vehicle pull away from a stop on dark asphalt. Compare the spray behind the tyres with a parked car. Look at thin rain streaks against a dark background, road markings and small reflections.
-2. Close the game, change **Rain Fidelity** to **Off** in Quick Settings and repeat with the same save, camera, time and weather. Keep DLSS and frame generation unchanged. Check small dark details elsewhere in the image.
+1. In a free-roam shower, watch a bright vehicle pull away from a stop on dark asphalt. Compare the spray behind the tyres with a parked car. Look at thin rain streaks against a dark background, road markings and small reflections. Stay for at least a minute as the sky clears. Residual spray can persist while the road is wet.
+2. Close the game, change **Rain Fidelity** to **Off** in Quick Settings and repeat with the same save, camera, time and weather. Keep DLSS and frame generation unchanged. Look at fine details away from the road too. The new dry filter remains enabled while Daylight edges is on.
 3. For a separate frame generation check, repeat with frame generation off and the same upscaler. Compare real FPS and frame times over the same route after warm-up.
 
-In the Native log, `original_intensity` and `intensity` describe the paired precipitation input and output at a logged transition. `wet_strength` is an image filter weight. `Rain Fidelity active with Daylight edges` confirms use of the wet shader. `wet DLSS inputs` reports available guides, without identifying individual spray pixels. None of these messages measure visible rain density.
+In the Native log, `original_intensity` and `intensity` describe the paired precipitation input and output at a logged transition. During a blend to a dry preset, `extra_rain` reaches zero at 70% progress even if rain continues. `wet_strength` is an image filter weight. `Rain Fidelity active with Daylight edges` confirms use of the wet shader. `wet DLSS inputs` reports the state of each DLSS guide and whether a mask was bound. Empty and unresolved guides are logged separately. None of these messages measure visible rain density.
 
 The filter returns to the dry path after a shower even if puddles remain. When a mission, cutscene or an external override controls the weather, the enhancement steps aside. The game can still render rain in these scenes.
 

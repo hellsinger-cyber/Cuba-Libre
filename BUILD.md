@@ -1,6 +1,6 @@
-# Build Cuba Libre v1.3.0 Rain Fidelity on Windows
+# Build Cuba Libre v1.4.0 Weather & Image Clarity on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.3.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.4.0 source.
 
 ## Tools
 
@@ -11,13 +11,13 @@ Use 64-bit Windows, Visual Studio C++ Build Tools with the MSVC x64 toolchain, W
 Open a Developer PowerShell for Visual Studio. Choose a **new output directory outside this repository**. The build downloads Rust and npm dependencies as needed. The runtime helper requests Microsoft Direct3D 12 Agility, Intel XeSS and SDL3 from their respective publishers. It checks the hashes in the scripts and the release manifest. No game installation, account, profile, access token or previous Cuba Libre installation is required.
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-120
+powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-140
 ```
 
 With a full local npm and Cargo dependency cache and the matching runtime files, the offline equivalent is
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-120-offline -RuntimeSource C:\Runtimes\CubaLibre -Offline
+powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-140-offline -RuntimeSource C:\Runtimes\CubaLibre -Offline
 ```
 
 `-RuntimeSource` must contain the relative filenames and SHA-256 values in `packaging/runtimes.json`. A clean release's `Play` directory is a valid source. The build reads only the listed files. Use `-Jobs 2` to limit parallel compilation. If your SDK is installed elsewhere, set `DXC` to the full path of its x64 compiler.
@@ -27,7 +27,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 1. Compiles the TypeScript frontend and uses its local assets.
 2. Builds the Native library and bootstrap, then the x86-64-v3 host with `native-pack`. The host embeds the matching Native files, the Agility core and a pipeline descriptor list. The compressed input in `packaging` contains program identifiers and state descriptions. It is independent of the player's hardware and contains no compiled driver cache.
 3. Runs targeted launcher tests in temporary directories, then builds the Tauri launcher. Each invocation generates a shared build ID for its binaries. Do not mix builds.
-4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.3.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
+4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.4.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
@@ -44,13 +44,15 @@ The script does not launch a game, create a release on GitHub, sign an applicati
 The Native build embeds the checked-in DXBC. If you change `native/crates/tequila-pc/shaders/sharpen.hlsl`, rebuild the relevant variants from its directory using the Windows SDK compiler.
 
 ```powershell
-fxc.exe /WX /T cs_5_1 /E main /D SHARPEN_HDR=1 /D SHARPEN_CAS=0 /D SHARPEN_RCAS_TILE=1 /D TEQUILA_R5_PEAKS=1 /D TEQUILA_R16_LIGHT=1 /D TEQUILA_R17_WIDE=1 /D CUBA_DAYLIGHT_EDGES=1 /Fo rcas_hdr_day12.dxbc sharpen.hlsl
-fxc.exe /WX /T cs_5_1 /E main /D SHARPEN_HDR=1 /D SHARPEN_CAS=0 /D SHARPEN_RCAS_TILE=1 /D TEQUILA_R5_PEAKS=1 /D TEQUILA_R16_LIGHT=1 /D TEQUILA_R17_WIDE=1 /D CUBA_DAYLIGHT_EDGES=1 /D CUBA_RAIN_FIDELITY=1 /Fo rcas_hdr_rain13.dxbc sharpen.hlsl
+fxc.exe /WX /T cs_5_1 /E main /D SHARPEN_HDR=1 /D SHARPEN_CAS=0 /D SHARPEN_RCAS_TILE=1 /D TEQUILA_R5_PEAKS=1 /D TEQUILA_R16_LIGHT=1 /D TEQUILA_R17_WIDE=1 /D CUBA_DAYLIGHT_EDGES=1 /D CUBA_CLARITY=1 /Fo rcas_hdr_day14.dxbc sharpen.hlsl
+fxc.exe /WX /T cs_5_1 /E main /D SHARPEN_HDR=1 /D SHARPEN_CAS=0 /D SHARPEN_RCAS_TILE=1 /D TEQUILA_R5_PEAKS=1 /D TEQUILA_R16_LIGHT=1 /D TEQUILA_R17_WIDE=1 /D CUBA_DAYLIGHT_EDGES=1 /D CUBA_CLARITY=1 /D CUBA_RAIN_FIDELITY=1 /Fo rcas_hdr_rain14.dxbc sharpen.hlsl
 ```
+
+Keep the earlier day12 and rain13 binaries as test references. Only day14 and rain14 are selected for these two paths in production.
 
 Run targeted tests in the Native workspace with the same toolchain as the build. The timing test uses an idle D3D12 device and synthetic HDR images. Its timestamps cover the sharpening pass only.
 
 ```powershell
-cargo test --release --locked -p tequila-pc --lib -- v13_ v12_ engine::rain::tests --test-threads=1
-cargo test --release --locked -p tequila-pc --lib -- v13_gpu_cost --ignored --nocapture --test-threads=1
+cargo test --release --locked -p tequila-pc --lib -- v14_ v13_ v12_ engine::rain::tests --test-threads=1
+cargo test --release --locked -p tequila-pc --lib -- v14_gpu_cost --ignored --nocapture --test-threads=1
 ```

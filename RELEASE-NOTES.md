@@ -1,14 +1,21 @@
-# Cuba Libre v1.3.0 Rain Fidelity
+# Cuba Libre v1.4.0 Weather & Image Clarity
 
-Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This release brings the R21 graphics options, a new opening sequence and matching F9 and F10 panels to a clean installation.
+Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This local test build focuses on the transition from showers to sunshine, light spray and fine image detail.
 
 ## Planned package layout
 
-- **Cuba-Libre-v1.3.0-windows-x64.zip** contains the playable runtime and the English installation guide.
-- **Cuba-Libre-v1.3.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
+- **Cuba-Libre-v1.4.0-windows-x64.zip** contains the playable runtime and the English installation guide.
+- **Cuba-Libre-v1.4.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
 - **SHA256SUMS.txt** contains the SHA-256 values for both archives.
 
 Extract the complete Windows ZIP into its own writable folder, launch **Cuba Libre.exe** and choose your game folder. Agility D3D12, SDL3 and XeSS are included. No files need to be copied from your game's D3D12 directory. DLSS and other optional runtimes are selected separately.
+
+## v1.4.0 Weather & Image Clarity
+
+- Fade the additional rain intensity between 40% and 70% of a transition to a dry preset. The game controls the remaining rain, ground moisture and puddles.
+- Detect pale and dark clusters in the existing five-sample HDR filter. Keep strong highlights and straight markings outside the cluster correction.
+- Limit added contrast on small local peaks and valleys in Daylight edges. Keep hardware RT, Native / DLAA, frame generation and the original DLSS mask selection.
+- Record why a reactive or transparency guide was omitted from DLSS during a shower. Add direct comparisons with v1.3.0 on a D3D12 test image.
 
 ## v1.3.0 Rain Fidelity
 
