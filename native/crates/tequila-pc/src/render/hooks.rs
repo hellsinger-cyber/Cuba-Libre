@@ -26,7 +26,7 @@ use super::on256;
 use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
-use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
+use super::recorder::{Inbox, Recorder, Renderer, Said, Work, append_waiting, spare_barriers};
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
@@ -295,17 +295,50 @@ unsafe fn through_queries(walk: usize, each: ForQuery, r: &mut Recorder, ctx: us
 /// publishes: every texture is at home at both ends of every list of ours.
 extern "system" fn nothing() {}
 
+// Take ownership for the duration of a flush. Reentrant calls get a separate
+// vector, even on this same thread. During TLS teardown use a temporary instead.
+fn with_barrier_scratch(f: impl FnOnce(&mut Vec<Said>)) {
+    thread_local! {
+        static SPARE: Cell<Vec<Said>> = const { Cell::new(Vec::new()) };
+    }
+    let mut batch = SPARE.try_with(Cell::take).unwrap_or_default();
+    f(&mut batch);
+    let _ = SPARE.try_with(|slot| slot.set(spare_barriers(batch)));
+}
+
+#[test]
+fn v21_barrier_hook_reentry_keeps_the_outer_batch() {
+    let mut outer_storage = std::ptr::null();
+    with_barrier_scratch(|outer| {
+        assert!(outer.is_empty());
+        outer.push(Said::Everything);
+        outer_storage = outer.as_ptr();
+        with_barrier_scratch(|inner| {
+            assert!(inner.is_empty());
+            inner.push(Said::Memory { sync: [1, 2], access: [3, 4] });
+            assert_ne!(outer_storage, inner.as_ptr());
+        });
+        assert_eq!(outer.as_slice(), &[Said::Everything]);
+    });
+    with_barrier_scratch(|next| {
+        assert!(next.is_empty());
+        assert_eq!(next.as_ptr(), outer_storage);
+    });
+}
+
 /// The barriers that wait go to the recorder, whatever it is doing.
 fn barriers(b: usize, back: usize) {
     // SAFETY: a call of the engine's with a block of a context this thread has.
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
-    // SAFETY: as above.
-    let said: Vec<Said> = unsafe { waiting(b) };
-    if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
-        c.inbox.put(said);
-    }
+    with_barrier_scratch(|said| {
+        // SAFETY: as above. Consume even if the context has gone away.
+        unsafe { append_waiting(b, said) };
+        if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+            c.inbox.put(said.drain(..));
+        }
+    });
 }
 
 extern "system" fn flush(b: usize) {

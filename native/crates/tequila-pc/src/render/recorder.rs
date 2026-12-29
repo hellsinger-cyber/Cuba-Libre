@@ -125,6 +125,15 @@ pub(crate) enum Said {
     Everything,
 }
 
+// Keep at most 16 KiB per idle buffer. Never limit the length of a live batch.
+const KEEP_SAID: usize = (16 << 10) / std::mem::size_of::<Said>();
+
+pub(super) fn spare_barriers(mut batch: Vec<Said>) -> Vec<Said> {
+    if batch.capacity() > KEEP_SAID { return Vec::new(); }
+    batch.clear();
+    batch
+}
+
 /// What the engine says outside a draw or dispatch of ours, from inside functions of its own that a recorder calls or that call one: it is
 /// written down here, and the recorder reads it before the next thing it records.
 #[derive(Default)]
@@ -135,22 +144,31 @@ impl Inbox {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
         self.1.store(true, Release);
     }
-    fn take(&self) -> Vec<Said> {
-        if self.1.swap(false, Acquire) { std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() }
+
+    /// Take earlier messages first, leaving the empty allocation for the next producer.
+    /// # Safety
+    /// As for `append_waiting`. The caller supplies its empty scratch vector.
+    unsafe fn collect(&self, b: usize, said: &mut Vec<Said>) {
+        debug_assert!(said.is_empty());
+        if self.1.swap(false, Acquire) {
+            std::mem::swap(said, &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // Never hold the inbox lock while reading the engine or processing messages.
+        // SAFETY: the caller's.
+        unsafe { append_waiting(b, said) };
     }
 }
 
-/// The barriers that wait in the engine's block at `b`; they are taken out of it.
+/// Append the barriers in the engine's block at `b`, then reset that block once.
 ///
 /// # Safety
 /// `b` is a block of a context of the engine's, on the thread that records into it.
-pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
+pub(super) unsafe fn append_waiting(b: usize, said: &mut Vec<Said>) {
     // SAFETY: the caller's; groups and records as the engine wrote them ([`block`]).
     unsafe {
         let groups = get::<u32>(b + block::GROUP_COUNT);
-        let mut said = Vec::new();
         if groups == 0 {
-            return said;
+            return;
         }
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
@@ -174,7 +192,6 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
         }
         ((b + block::GROUP_COUNT) as *mut [u64; 2]).write([0; 2]);
         ((b + block::GROUP_ROOM) as *mut u64).write(0);
-        said
     }
 }
 
@@ -878,6 +895,7 @@ pub(crate) struct Recorder {
     number: u64,
     calls: u32,
     inbox: Arc<Inbox>,
+    barrier_scratch: Vec<Said>,
     /// Something was recorded that is worth running.
     worked: bool,
     pub(crate) tracker: Tracker,
@@ -981,6 +999,7 @@ impl Recorder {
             number: 0,
             calls: 0,
             inbox,
+            barrier_scratch: Vec::new(),
             worked: false,
             tracker: Tracker::default(),
             tally: Tally::default(),
@@ -1498,10 +1517,11 @@ impl Recorder {
     /// See [`Self::begin`].
     pub(crate) unsafe fn barriers(&mut self) {
         // (What was written down came before any barrier that waits now.)
-        let mut said = self.inbox.take();
         // SAFETY: the caller's.
-        said.extend(unsafe { waiting(self.block) });
-        for s in said {
+        unsafe { self.inbox.collect(self.block, &mut self.barrier_scratch) };
+        if self.barrier_scratch.is_empty() { return; }
+        let mut said = std::mem::take(&mut self.barrier_scratch);
+        for s in said.drain(..) {
             self.note(|| format!("SAID {s:x?}"));
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
@@ -1520,6 +1540,7 @@ impl Recorder {
                 Said::Everything => self.tracker.memory(),
             }
         }
+        self.barrier_scratch = spare_barriers(said);
     }
 
     /// What comes waits for what was before it.
@@ -3172,6 +3193,54 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
     }
+}
+
+#[test]
+fn v21_barrier_inbox_precedes_block_and_resets_once() {
+    let inbox = Inbox::default();
+    let first = Said::First { object: 7, range: [0xffff; 3], written: true };
+    inbox.put([first]);
+    // Two groups in an aligned engine block. The second is unknown and must
+    // keep the conservative full wait, even when a previous group was valid.
+    let memory = [1u64 | (2u64 << 32), 3 | (4u64 << 32), 0, 0, 0];
+    let mut block_words = vec![0u64; block::GROUP_ROOM / 8 + 1];
+    let groups = block::GROUPS / 8;
+    let count = block::GROUP_COUNT / 8;
+    let room = block::GROUP_ROOM / 8;
+    block_words[groups] = 2 | (1u64 << 32);
+    block_words[groups + 1] = memory.as_ptr() as u64;
+    block_words[groups + 2] = 7 | (1u64 << 32);
+    block_words[count..=room].copy_from_slice(&[2, 1, 1]);
+    let b = block_words.as_mut_ptr() as usize;
+    let mut said = Vec::with_capacity(8);
+    let spare = said.as_ptr();
+    // SAFETY: this test owns the block and its complete memory record.
+    unsafe { inbox.collect(b, &mut said) };
+    assert_eq!(said, [first, Said::Memory { sync: [1, 2], access: [3, 4] }, Said::Everything]);
+    assert_eq!(&block_words[count..=room], &[0, 0, 0]);
+    said.clear();
+    block_words[room] = 17;
+    // SAFETY: same block, now empty. Do not consume the old groups a second time.
+    unsafe { inbox.collect(b, &mut said) };
+    assert!(said.is_empty());
+    assert_eq!(block_words[room], 17);
+    inbox.put([first]);
+    // SAFETY: same block. Only the newly queued inbox entry may be delivered.
+    unsafe { inbox.collect(b, &mut said) };
+    assert_eq!(said, [first]);
+    assert_eq!(said.as_ptr(), spare);
+}
+
+#[test]
+fn v21_barrier_capacity_limit_only_applies_after_delivery() {
+    let inbox = Inbox::default();
+    inbox.put(std::iter::repeat_n(Said::Everything, KEEP_SAID + 1));
+    let mut block_words = vec![0u64; block::GROUP_ROOM / 8 + 1];
+    let mut said = Vec::new();
+    // SAFETY: test-owned, aligned block with zero groups.
+    unsafe { inbox.collect(block_words.as_mut_ptr() as usize, &mut said) };
+    assert_eq!(said.len(), KEEP_SAID + 1);
+    assert_eq!(spare_barriers(said).capacity(), 0);
 }
 
 #[cfg(test)]
