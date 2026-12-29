@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v1.9.0 Automotive Fidelity on Windows
+# Install Cuba Libre v2.0.0 Character & Motion Fidelity on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,10 +13,10 @@
 
 ## 1. Download and extract
 
-For a packaged release, choose **Cuba-Libre-v1.9.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For a packaged release, choose **Cuba-Libre-v2.0.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.9.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v2.0.0-windows-x64.zip'
 ```
 
 If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
@@ -24,7 +24,7 @@ If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new wri
 The extracted folder contains the following items, among others.
 
 ```text
-Cuba-Libre-v1.9.0/
+Cuba-Libre-v2.0.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/

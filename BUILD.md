@@ -1,6 +1,6 @@
-# Build Cuba Libre v1.9.0 Automotive Fidelity on Windows
+# Build Cuba Libre v2.0.0 Character & Motion Fidelity on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.9.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.0.0 source.
 
 ## Tools
 
@@ -27,7 +27,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 1. Compiles the TypeScript frontend and uses its local assets.
 2. Builds the Native library and bootstrap, then the x86-64-v3 host with `native-pack`. The host embeds the matching Native files, the Agility core and a pipeline descriptor list. The compressed input in `packaging` contains program identifiers and state descriptions. It is independent of the player's hardware and contains no compiled driver cache.
 3. Runs targeted launcher tests in temporary directories, then builds the Tauri launcher. Each invocation generates a shared build ID for its binaries. Do not mix builds.
-4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.9.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
+4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v2.0.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
@@ -79,3 +79,9 @@ Run from the Native workspace with the same toolchain. The GPU test alternates b
 cargo test --release --locked -p tequila-pc --lib -- v16_ v15_water_ water_gathers_its_rays --test-threads=1 --nocapture
 cargo test --release --locked -p tequila-pc --lib -- v16_water_timestamps --ignored --test-threads=1 --nocapture
 ```
+
+## Character & Motion Fidelity
+
+Keep the checked-in shader programs for a normal build. To reproduce the two RCAS programs run `node scripts/build-detail.cjs` with the Windows SDK x64 FXC on PATH. Use `node scripts/build-skin.cjs --check` with DXC 10.0.26100.0 on PATH for the [skin profile](native/crates/tequila-pc/shaders/skin/README.md). The variant selector checks the input bytecode and binding layout. Rebuilding the replacement pack is unnecessary.
+
+The Native tequila-pc unit tests matching `v20_` cover the new routes. On a suitable D3D12 device, the ignored test `v20_detail_gpu_cost` compares the two RCAS revisions with timestamps on dry and rainy synthetic frames. The optional `v20_real_cached_variants` test requires a local play inventory and the matching driver.

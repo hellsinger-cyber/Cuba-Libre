@@ -419,6 +419,15 @@ fn v14_gpu_cost() {
     }
 }
 
+#[test]
+fn v20_programs_are_distinct_from_the_fallback() {
+    for program in [DAY, RAIN] {
+        assert_ne!(detail_code(program), PROGRAMS[program]);
+        assert_eq!(&detail_code(program)[..4], b"DXBC");
+    }
+    assert_ne!(detail_code(DAY), detail_code(RAIN));
+}
+
 fn road20(x: u32, y: u32) -> Pixel {
     let v = match (x % 48, y % 24) {
         (15..=16, 7..=8) | (4..=5, 3..=4) => 0x3666, // contact corner on and off a tile seam
