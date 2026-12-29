@@ -84,7 +84,30 @@ fn paint_program(on: bool, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8
         .then_some(PAINT.code)
 }
 
-fn variant_set(light: bool, with_paint: bool) -> u128 {
+// v2.0.0. The profile-specific SSS gather. The stock form 82, the
+// title's own programs and shader swaps are not candidates.
+const SKIN: Variant = Variant {
+    hash: 0x940c_2635_dc13_12f4,
+    binds: "75a5d4d05edec7b7",
+    original: [0xd1, 0x92, 0x1c, 0xde, 0xf6, 0xa7, 0x0c, 0x68, 0x47, 0xbc, 0xc1, 0xbd, 0x41, 0x31, 0x8b, 0x0b],
+    code: include_bytes!("../../shaders/skin/940c2635dc1312f4.compute.dxil"),
+};
+
+fn skin() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::super::dlss_inputs::says("CUBA_V20_SKIN"))
+}
+
+fn skin_program(on: bool, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    if !on || usual.len() != 20252 || bindings.len() != 1171 || !compatible(&SKIN, usual, bindings) {
+        return None;
+    }
+    (blake3::hash(usual).to_hex().as_str() == "e95aa366ae65f6c3cd3360f74ab95ea7c49a779ffca171b8e8ec1af57c8bad40"
+        && blake3::hash(bindings).to_hex().as_str() == "75a5d4d05edec7b725fbe42d4b287f5ca93a3f4d08be7246b04ce15570b7abfd")
+        .then_some(SKIN.code)
+}
+
+fn variant_set(light: bool, with_paint: bool, with_skin: bool) -> u128 {
     let mut h = blake3::Hasher::new();
     for v in VARIANTS {
         h.update(&v.hash.to_le_bytes()).update(v.binds.as_bytes()).update(&v.original).update(selected(v, light));
@@ -92,36 +115,54 @@ fn variant_set(light: bool, with_paint: bool) -> u128 {
     if with_paint {
         h.update(&PAINT.hash.to_le_bytes()).update(PAINT.binds.as_bytes()).update(&PAINT.original).update(PAINT.code);
     }
+    if with_skin {
+        h.update(&SKIN.hash.to_le_bytes()).update(SKIN.binds.as_bytes()).update(&SKIN.original).update(SKIN.code);
+    }
     u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
 }
 
 pub(super) fn identity() -> u128 {
     static DIGEST: OnceLock<u128> = OnceLock::new();
     if !enabled() { return 0; }
-    *DIGEST.get_or_init(|| variant_set(lighting(), paint()))
+    *DIGEST.get_or_init(|| variant_set(lighting(), paint(), skin()))
 }
 
 // The previous digest is only eligible to locate an inventory, never to skip validation.
 pub(in crate::render) fn previous_seeds() -> impl Iterator<Item = u128> {
-    // v1.8 and the earlier pre-lighting set can still locate a complete
+    // v1.9, v1.8 and the earlier pre-lighting set can still locate a complete
     // inventory. Individual PSOs remain keyed by their actual bytecode.
     let light = lighting();
     let on = enabled();
-    [(on && paint()).then(|| variant_set(light, false)),
-     (on && light).then(|| variant_set(false, false))].into_iter().flatten()
+    [(on && skin()).then(|| variant_set(light, paint(), false)),
+     (on && paint()).then(|| variant_set(light, false, false)),
+     (on && light).then(|| variant_set(false, false, false))].into_iter().flatten()
+}
+
+#[test]
+fn v20_skin_is_independent_of_lighting_and_paint() {
+    let mut keys = std::collections::BTreeSet::new();
+    for light in [false, true] {
+        for paint in [false, true] {
+            for skin in [false, true] {
+                assert!(keys.insert(variant_set(light, paint, skin)));
+            }
+        }
+    }
+    assert!(VARIANTS.iter().all(|v| v.hash != SKIN.hash));
+    assert_ne!(SKIN.hash, PAINT.hash);
 }
 
 #[test]
 fn v19_paint_has_an_independent_identity_with_and_without_probe_lighting() {
     for light in [false, true] {
-        assert_ne!(variant_set(light, true), variant_set(light, false));
+        assert_ne!(variant_set(light, true, false), variant_set(light, false, false));
         assert!(!VARIANTS.iter().any(|v| v.hash == PAINT.hash));
     }
 }
 
 #[test]
 fn r20_only_one_probe_program_changes_with_the_same_interface() {
-    assert_ne!(variant_set(true, false), variant_set(false, false));
+    assert_ne!(variant_set(true, false, false), variant_set(false, false, false));
     let mut changed = 0;
     for v in VARIANTS {
         let (old, new) = (selected(v, false), selected(v, true));
@@ -142,6 +183,15 @@ fn compatible(v: &Variant, usual: &[u8], bindings: &[u8]) -> bool {
 }
 
 pub(super) fn select(hash: u64, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    if hash == SKIN.hash {
+        let on = enabled() && skin();
+        let program = skin_program(on, usual, bindings);
+        static REPORTED: OnceLock<()> = OnceLock::new();
+        REPORTED.get_or_init(|| tracing::info!(
+            "Cuba Libre 2.0: skin SSS profile requested={on}, selected={} (CUBA_V20_SKIN)", program.is_some()
+        ));
+        return program;
+    }
     if hash == PAINT.hash {
         let on = enabled() && paint();
         let program = paint_program(on, usual, bindings);
@@ -166,7 +216,7 @@ pub(super) fn select(hash: u64, usual: &[u8], bindings: &[u8]) -> Option<&'stati
 pub(in crate::render) fn checked(pack: &super::Pack) -> Vec<(u64, &'static [u8])> {
     use super::{Stage, USUAL};
     assert!(VARIANTS.windows(2).all(|p| p[0].hash < p[1].hash));
-    VARIANTS.iter().chain(std::iter::once(&PAINT)).map(|v| {
+    VARIANTS.iter().chain([&PAINT, &SKIN]).map(|v| {
         let e = pack.entry((v.hash, Stage::Compute, USUAL)).expect("original in R6 pack");
         let usual = pack.code(e);
         let bindings = &pack.map.bytes()[e.at..e.at + e.bindings];
@@ -180,6 +230,17 @@ pub(in crate::render) fn checked(pack: &super::Pack) -> Vec<(u64, &'static [u8])
         assert_eq!(&*alt, &*usual);
         // Exercise the selected bytecode with the real pack and recipe, including in the
         // standalone D3D12 test where the process-global adapter may not be installed.
+        if v.hash == SKIN.hash {
+            assert_eq!(skin_program(true, &usual, bindings), Some(v.code));
+            assert!(skin_program(false, &usual, bindings).is_none());
+            let mut other = usual.to_vec();
+            *other.last_mut().unwrap() ^= 1;
+            assert!(skin_program(true, &other, bindings).is_none());
+            let mut wrong = bindings.to_vec();
+            wrong[0] ^= 1;
+            assert!(skin_program(true, &usual, &wrong).is_none());
+            assert!(skin_program(true, &usual[..12], bindings).is_none());
+        }
         if v.hash == PAINT.hash {
             assert_eq!(paint_program(true, &usual, bindings), Some(v.code));
             assert!(paint_program(false, &usual, bindings).is_none());
@@ -200,4 +261,9 @@ pub(in crate::render) fn checked(pack: &super::Pack) -> Vec<(u64, &'static [u8])
 #[cfg(test)]
 pub(in crate::render) fn paint_original(pack: &super::Pack) -> super::Code {
     pack.code(pack.entry((PAINT.hash, super::Stage::Compute, super::USUAL)).unwrap())
+}
+
+#[cfg(test)]
+pub(in crate::render) fn skin_original(pack: &super::Pack) -> super::Code {
+    pack.code(pack.entry((SKIN.hash, super::Stage::Compute, super::USUAL)).unwrap())
 }
