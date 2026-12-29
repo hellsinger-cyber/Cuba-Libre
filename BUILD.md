@@ -1,6 +1,6 @@
-# Build Cuba Libre v1.6.0 1440p Performance on Windows
+# Build Cuba Libre v1.8.0 1440p Stability on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.6.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v1.8.0 source.
 
 ## Tools
 
@@ -27,7 +27,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 1. Compiles the TypeScript frontend and uses its local assets.
 2. Builds the Native library and bootstrap, then the x86-64-v3 host with `native-pack`. The host embeds the matching Native files, the Agility core and a pipeline descriptor list. The compressed input in `packaging` contains program identifiers and state descriptions. It is independent of the player's hardware and contains no compiled driver cache.
 3. Runs targeted launcher tests in temporary directories, then builds the Tauri launcher. Each invocation generates a shared build ID for its binaries. Do not mix builds.
-4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.6.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
+4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v1.8.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
@@ -53,7 +53,7 @@ Keep the earlier day12 and rain13 binaries as test references. Only day14 and ra
 Run targeted tests in the Native workspace with the same toolchain as the build. The timing test uses an idle D3D12 device and synthetic HDR images. Its timestamps cover the sharpening pass only.
 
 ```powershell
-cargo test --release --locked -p tequila-pc --lib -- v14_ v13_ v12_ engine::rain::tests --test-threads=1
+cargo test --release --locked -p tequila-pc --lib -- v18_ v16_ v14_ v13_ v12_ engine::rain::tests --test-threads=1
 cargo test --release --locked -p tequila-pc --lib -- v14_gpu_cost --ignored --nocapture --test-threads=1
 ```
 

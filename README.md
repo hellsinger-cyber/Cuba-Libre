@@ -1,24 +1,26 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v1.6.0 1440p Performance
+# Cuba Libre v1.8.0 1440p Stability
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
 Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
-**[Install on Windows](INSTALL.md)** · [v1.5.0 reference results](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+**[Install on Windows](INSTALL.md)** · [Reference drives](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
-## New in 1.6.0
+## What changed in 1.8.0
 
-This local build targets three costs seen in the [v1.5.0 drives](#1440p-field-notes). It keeps the same render sizes, RT settings and frame generation choices.
+Built from v1.6.0. The v1.7.0 cache probe is excluded. No driver cache migration or manual cache cleaning is required.
 
-- **Water reflections.** Fidelity reuses calculations across its 35 samples. It keeps the same sample positions, ray count and history buffers. If the driver rejects the new program, the renderer tries the v1.5.0 program and then the v1.4.0 program.
-- **Texture memory.** Adaptive can fill smaller gaps first when local memory runs low. During urgent pressure it can reuse space reserved for an optional move that has yet to start. Existing copy and budget safeguards stay active.
-- **Pipeline startup.** Four cached draw states with measured waits now have priority within the same 6,144 slots. The driver still validates each state. Recent local history may already cover some of them.
+- The DXR geometry pass can reuse a second matching result within a batch. It verifies all source addresses, constants, counts and work dimensions before reuse. No geometry is omitted.
+- Keep the 1.6.0 Daylight and Rain Fidelity shaders. A larger shared tile produced identical test pixels but cost more GPU time on the RTX 3050.
+- Adaptive texture placement reuses the existing small-card pressure signal at 85% of the current budget. The allocator checks up to sixteen additional gaps across eight nearby heaps. Existing eviction thresholds, mip selection and copy fences remain in force.
+- Four cached graphics states observed in the v1.7.0 drive receive priority after the existing 92. The renderer checks both the masked and unmasked versions of a draw against the cache. The warmup limit stays at 6,144.
+- Keep hardware RT, DLSS Ultra Quality, Native / DLAA, rain, water, shadows and frame generation settings. In-game performance awaits a comparable drive.
 
-For the comparison, set **Water reflections → Fidelity** in both versions. **Original** selects the older R5 filter. See [the shoreline test](INSTALL.md#water-reflections) and [texture memory controls](INSTALL.md#memory-and-local-light-controls).
+For a repeatable comparison, set **Water reflections → Fidelity** in both versions. **Original** selects the older R5 filter. See [the shoreline test](INSTALL.md#water-reflections) and [texture memory controls](INSTALL.md#memory-and-local-light-controls).
 
-## Coming from v1.0.0
+## Earlier versions
 
 | Version | What changed | What to try |
 | --- | --- | --- |
@@ -26,7 +28,7 @@ For the comparison, set **Water reflections → Fidelity** in both versions. **O
 | 1.2.0 · Visual Fidelity | Control sharpening around small details and tune medium-distance sun shadows. | [Daylight edges and Sun shadow distance](INSTALL.md#comparing-the-daylight-controls) |
 | 1.3.0 · Rain Fidelity | Improve rain visibility and limit dark pixel clusters in showers. | [Rain Fidelity](INSTALL.md#rain-fidelity) |
 | 1.4.0 · Weather & Image Clarity | Fade the extra rain as skies clear and reduce bright and dark speckles while preserving road markings. | [Compare a wet road and a dry one](INSTALL.md#rain-fidelity) |
-| 1.6.0 · 1440p Performance | Refine the detail and motion of reflections on rippling water. | [Water reflections](INSTALL.md#water-reflections) |
+| 1.5.0 and 1.6.0 | Improve reflection detail and reuse work across the 35 water samples. | [Water reflections](INSTALL.md#water-reflections) |
 
 The experimental sun shadow and local RT light controls default to off. The game controls wet surfaces and drying. Fine spray and edges near moving tyres may still show pixelation.
 
@@ -34,7 +36,7 @@ The experimental sun shadow and local RT light controls default to off. The game
 
 The local test installation has its own profile. The steps below describe a clean package built from source.
 
-1. For a packaged release, use **Cuba-Libre-v1.6.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+1. For a packaged release, use **Cuba-Libre-v1.8.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
 2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
 3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
@@ -50,7 +52,7 @@ The local test installation has its own profile. The steps below describe a clea
 
 The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began. Later upstream versions may differ. Native D3D12, hardware ray tracing, upscaling and frame generation come from upstream.
 
-| Area | Tequila at the branch point | Cuba Libre v1.6.0 |
+| Area | Tequila at the branch point | Cuba Libre v1.8.0 |
 | --- | --- | --- |
 | Series S and DLAA | The renderer supported specific sizes. The launcher hid Native / DLAA and switched saved selections to Quality. | Exposes the existing 1:1 path on RTX with DLSS and one of [seven supported resolutions](INSTALL.md#3-choose-graphics-settings). |
 | Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Daylight edges protects midtone corners at both supported Ultra Quality sizes. High also raises eligible automatic lighting and shadow settings. |
@@ -60,7 +62,7 @@ The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recomp
 | Diagnostics | Main launcher log and performance overlay. | Regular Native runs get separate session folders with frame data and settings snapshots. The F9 overlay distinguishes rendered FPS from displayed FPS. |
 | Installation | Tequila launcher, profiles and upstream updates. | A separate `Profile` per installation, manual import, Cuba Libre intro and F9/F10 panels. Updates are manual. |
 
-![Quick Settings with Series S, 1080p, DLSS Ultra Quality, XeSS 2×, Fidelity water and Smooth lighting](docs/cuba-libre/quick-settings.png)
+![Quick Settings with Series S, 1440p, DLSS Ultra Quality, XeSS 2×, Fidelity water and Smooth lighting](docs/cuba-libre/quick-settings.png)
 
 **Native PC** selects the engine. **Native / DLAA** renders at the selected resolution. **Ultra Quality** renders fewer pixels and reconstructs the output. Daylight edges targets 1472×832 → 1920×1080 and 1968×1104 → 2560×1440. Native / DLAA keeps its previous image processing. High may use more GPU time and memory.
 
@@ -77,36 +79,14 @@ These are the development machine and test settings. For installation requiremen
 
 ### 1440p field notes
 
-**These results are from v1.5.0.** Gameplay results for v1.6.0 are pending.
+These two completed sessions used Series S, 2560×1440 output, DLSS Ultra Quality at 1968×1104, hardware RT, Smooth lighting and XeSS 2×. They differ in length and scene. They are reference points for v1.8.0. Its gameplay has not yet been measured.
 
-The development target is **2560×1440 output with hardware RT**. Both sessions used the Series S profile, DLSS Ultra Quality (1968×1104 internally, model K), Smooth lighting, Daylight edges, Fidelity water, RT light fix and the experimental sun shadow distance setting. Native / DLAA remains a separate 1:1 option.
+| Build | Sample | Rendered FPS | 1% low | Estimated output FPS | P99 | Longest frame |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.6.0 | 422.49 s | 16.65 | 9.42 | 34.1 | 97.8 ms | 176.1 ms |
+| 1.7.0 | 151.26 s | 13.64 | 5.23 | 27.1 | 137.4 ms | 808.6 ms |
 
-| Frame generation | Sample time | Rendered FPS | 1% low | FPS incl. generated frames¹ |
-| --- | ---: | ---: | ---: | ---: |
-| XeSS 2× | 7 min 18 s | 15.97 | 9.40 | ~32.7 |
-| DLSS 3× via MFG Unlocker | 3 min 21 s | 14.25 | 12.49 | ~43.5 |
-
-In play, the tester preferred the 1440p image over 1080p. Birds in flight were easier to pick out, distant details looked clearer, and thin lines appeared cleaner. The sessions did not isolate the effect of resolution, lighting or a particular filter.
-
-The 3× session produced more output frames and occasional visible ghosting in motion. The XeSS run had the higher rendered frame rate. **These are two different daytime drives on one PC.** They cover different scenes and durations. A controlled comparison would require the same route, lighting and weather. Neither run measures input latency.
-
-¹ Output FPS averages the renderer’s five-second estimates. The monitor was not measured independently. The 3× run used a separate experimental MFG Unlocker. The driver reported a 1× limit on this RTX 3050. Streamline reported three output frames per eligible rendered frame during steady playback. The add-on is outside the distribution.
-
-<details>
-<summary>How the figures were calculated and where frames slowed down</summary>
-
-We kept five-second intervals with frame generation reported in both the current and preceding interval. This removes initial loading and most menu transitions. Short transitions and long frames within those intervals remain in the data. Rendered FPS uses the frame count divided by the summed frame times. The 1% low uses the reciprocal of the mean duration of the slowest 1% of rendered frames, rounded up to a whole number of frames.
-
-| Session | Rendered frames | Sample duration | P99 frame time | Longest frame |
-| --- | ---: | ---: | ---: | ---: |
-| XeSS 2× | 6,992 | 437.92 s | 84.79 ms | 760.84 ms |
-| DLSS 3× | 2,870 | 201.37 s | 78.29 ms | 100.61 ms |
-
-During the XeSS drive, seven consecutive samples exceeded the reported local VRAM budget. The water filter temporarily stepped aside and resumed when memory pressure eased. In a separate event, the renderer waited about 0.75 seconds for a cached graphics pipeline. The driver accepted all 6,316 requested cached pipelines in that session. A valid cache entry can still take time to activate.
-
-Repeat these measurements on the same route after warmup. Compare the rendered frame rate, the longest frames and the time spent over the local memory budget.
-
-</details>
+We kept intervals reporting frame generation in two consecutive samples. The result includes every long frame in the selected intervals. Rendered FPS divides the frame count by total frame time. The 1% low uses the reciprocal of the mean duration of the slowest 1% of frames. The output column averages the renderer's estimates.
 
 ### Compare on your PC
 
@@ -122,4 +102,4 @@ The package contains replacement shaders and pipeline descriptions. Your PC stil
 
 Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
 
-The corresponding source package uses the name `Cuba-Libre-v1.6.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
+The corresponding source package uses the name `Cuba-Libre-v1.8.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
