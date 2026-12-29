@@ -1680,6 +1680,32 @@ function renderQuickGraphicsInner(): string {
           <button type="button" class="btn sm" data-jump-settings="advanced">Configure</button>
         </div>
       </div>
+      <div class="quick-item">
+        <div class="quick-copy">
+          <label class="quick-label" for="quick-texture-heaps">Texture memory</label>
+          <small class="quick-hint">Reuse memory for incoming textures when there is room. Applies at launch.</small>
+        </div>
+        <div class="quick-pair">
+          <label class="switch">
+            <input id="quick-texture-heaps" type="checkbox" data-option="adaptiveHeaps"${config.launch.adaptiveHeaps !== false ? ' checked' : ''}>
+            <span class="switch-track"></span>
+          </label>
+          <small class="quick-hint engine-state" data-no-i18n>${config.launch.adaptiveHeaps !== false ? 'Adaptive' : 'Original'}</small>
+        </div>
+      </div>
+      <div class="quick-item">
+        <div class="quick-copy">
+          <label class="quick-label" for="quick-rt-lights">RT light fix (experimental)</label>
+          <small class="quick-hint">Correct shadow lookups for local lights when available. Keeps your RT settings. Applies at launch.</small>
+        </div>
+        <div class="quick-pair">
+          <label class="switch">
+            <input id="quick-rt-lights" type="checkbox" data-option="rtLightFix"${config.launch.rtLightFix ? ' checked' : ''}>
+            <span class="switch-track"></span>
+          </label>
+          <small class="quick-hint engine-state" data-no-i18n>${config.launch.rtLightFix ? 'On' : 'Off'}</small>
+        </div>
+      </div>
     </div>
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
@@ -3933,7 +3959,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
+  const label = key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
   const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))

@@ -838,6 +838,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         _ => "r15",
     };
     child.env("TEQUILA_R16_LIGHT", light);
+    // Explicit consent for the experimental path. Never write these to the game's INI.
+    child.env("CUBA_LIBRE_V11_RT_LIGHTS", if launch.rt_light_fix { "1" } else { "0" });
+    if !launch.adaptive_heaps {
+        child.env("CUBA_LIBRE_V11_ASYNC_HEAPS", "0").env("CUBA_LIBRE_V11_REUSE_HEAPS", "0");
+    }
     // Private R4: pass only the per-launch shadow comparison value.
     if let Some(width) = std::env::var("TEQUILA_R4_SHADOW").ok()
         .and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 100) {
@@ -2406,6 +2411,29 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         fs::write(&cfg.paths.bindings, b"fixture").unwrap();
         assert!(cfg.launch.fidelity_water);
+        assert!(cfg.launch.adaptive_heaps);
+        assert!(!cfg.launch.rt_light_fix);
+        let mut legacy = serde_json::to_value(&cfg.launch).unwrap();
+        legacy.as_object_mut().unwrap().remove("rtLightFix");
+        legacy.as_object_mut().unwrap().remove("adaptiveHeaps");
+        let migrated: crate::config::LaunchOptions = serde_json::from_value(legacy).unwrap();
+        assert!(migrated.adaptive_heaps && !migrated.rt_light_fix);
+        for on in [true, false] {
+            cfg.launch.rt_light_fix = on;
+            cfg.launch.adaptive_heaps = !on;
+            let stored = serde_json::to_value(&cfg.launch).unwrap();
+            assert_eq!(stored["rtLightFix"], on);
+            assert_eq!(stored["adaptiveHeaps"], !on);
+            cfg.launch = serde_json::from_value(stored).unwrap();
+            let cmd = prepare_command(&cfg, &temp.path().join("Play"), Kind::Play).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name))
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(env("CUBA_LIBRE_V11_RT_LIGHTS").as_deref(), Some(if on { "1" } else { "0" }));
+            assert_eq!(env("LARP_RT").as_deref(), Some("hardware"));
+            for key in ["CUBA_LIBRE_V11_ASYNC_HEAPS", "CUBA_LIBRE_V11_REUSE_HEAPS"] {
+                assert_eq!(env(key).as_deref(), on.then_some("0"));
+            }
+        }
         assert_eq!(cfg.launch.private_light, "smooth");
         for (requested, expected) in [("r15", "r15"), ("high", "high"), ("invalid", "r15"), ("smooth", "smooth")] {
             cfg.launch.private_light = requested.into();

@@ -119,6 +119,10 @@ pub struct LaunchOptions {
     pub fidelity_water: bool,
     /// Per-run Native light and shadow comparison. No settings.ini writes.
     pub private_light: String,
+    /// Revert both v1.1 texture heap changes together for a same-scene comparison.
+    pub adaptive_heaps: bool,
+    /// Experimental dynamic local light descriptors. Does not change RT quality.
+    pub rt_light_fix: bool,
     /// Set once the weather fix was checked against the 0.4.4 default.
     /// Missing in older files: those are checked once by [`review_weather_fix`].
     #[serde(default)]
@@ -250,6 +254,8 @@ impl Default for LaunchOptions {
             weather_fix: true,
             fidelity_water: true,
             private_light: "smooth".into(),
+            adaptive_heaps: true,
+            rt_light_fix: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
             ds_triggers: true,
