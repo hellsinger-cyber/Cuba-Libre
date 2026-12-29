@@ -387,7 +387,7 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
-  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.4.0 uses the Native PC renderer.' }
+  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.5.0 uses the Native PC renderer.' }
   // (First: with the native engine nothing else brings such a row to life.)
   if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
 
@@ -1672,7 +1672,7 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-item">
         <div class="quick-copy">
           <label class="quick-label" for="quick-water-ab">Water reflections</label>
-          <small class="quick-hint">Reject points outside the previous view. Applies at launch.</small>
+          <small class="quick-hint">Keeps fine ripples and reduces smearing when a reflection moves. Applies at launch.</small>
         </div>
         <div class="quick-pair">
           <label class="switch">
@@ -5952,7 +5952,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v1.4.0 · Weather &amp; Image Clarity</span>
+                    <span class="cuba-edition" data-no-i18n>v1.5.0 · Water &amp; Reflection Fidelity</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
