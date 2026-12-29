@@ -515,6 +515,7 @@ impl Renderer {
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
+        self.views.light_frame(&self.rays);
     }
 
     pub(crate) fn line(&self) -> String {

@@ -265,6 +265,8 @@ struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// First frame + 1 of the current run of TLAS builds. Zero for BLAS and unbuilt storage.
+    top_epoch: u64,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
@@ -692,6 +694,16 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// A ray query can only start at a live TLAS, never a BLAS or a compacted geometry copy.
+    pub(super) fn light_scene(&self, address: u64) -> Option<u64> {
+        if !self.on || !self.holds(address) || address % ALIGN != 0 {
+            return None;
+        }
+        let taken = self.taken();
+        let t = taken.get(&(address - self.structures.va))?;
+        (t.top_epoch != 0 && t.built.is_some_and(|b| !b.small)).then_some(t.top_epoch)
+    }
+
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
     /// instances.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
@@ -709,6 +721,13 @@ impl Rays {
         if t.beside.is_none() && beside != 0 {
             let bytes = if varies { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
+        }
+        // "varies" is true only for TOP jobs (see Recorder::prepare). Normal instance updates
+        // keep the generation. Reallocations and changes of structure kind must age again.
+        if !varies {
+            t.top_epoch = 0;
+        } else if t.top_epoch == 0 {
+            t.top_epoch = now.saturating_add(1);
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
@@ -734,6 +753,7 @@ impl Rays {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
+            t.top_epoch = 0;
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
@@ -833,7 +853,7 @@ impl Rays {
 }
 
 /// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
-fn of_nvidia(device: &ID3D12Device) -> bool {
+pub(super) fn of_nvidia(device: &ID3D12Device) -> bool {
     // SAFETY: plain queries.
     unsafe {
         let of = |f: IDXGIFactory4| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?.GetDesc1();

@@ -34,6 +34,7 @@ use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, Seen, Shows};
 use super::places::Places;
+use super::rays::Rays;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
 use super::samplers::{self, Samplers};
@@ -296,6 +297,39 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 enum Keep {
     Ours(Arc<Tex>, Own),
     File(FileTexture),
+    /// An SRV of a structure. Its memory is retired by Rays, independently of this slot.
+    Lamp,
+}
+
+// Cuba Libre v1.1.0, adapted from DKSuspect's Suspect 3.1.1 Native patches
+// f4a069e3 and 356524d6. See shows_structure in trace_shadow_rays.hlsli.
+// Only the GPU shift table gets this tag. It must never enter a CPU buffer offset.
+const LIGHT_TLAS: u32 = 0x80;
+
+struct LampSlot {
+    slot: u32,
+    turn: u32,
+    address: u64,
+    epoch: Option<u64>,
+    since: u64,
+    prepared: bool,
+    visible: bool,
+}
+
+impl LampSlot {
+    fn accepts(slot: u32, address: u64) -> bool {
+        slot < TITLE && address != 0 && address % super::field::ALIGN == 0
+    }
+
+    /// The descriptor must be valid for every list that can see the tag, even after
+    /// address reuse. Count from first observation, not the age of the underlying TLAS.
+    fn ready(&mut self, epoch: Option<u64>, now: u64) -> bool {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.since = now;
+        }
+        epoch.is_some() && now.saturating_sub(self.since) >= FRAMES
+    }
 }
 
 /// What a view of a texture of ours was asked for with ([`Views::own`]): it is asked for once more when that texture goes to rest.
@@ -395,6 +429,9 @@ pub(crate) struct Counts {
     copied: AtomicU64,
     copied_bytes: AtomicU64,
     changed: AtomicU64,
+    lamps_seen: AtomicU64,
+    lamps_visible: AtomicU64,
+    lamps_published: AtomicU64,
 }
 
 /// See the module.
@@ -406,6 +443,8 @@ pub(crate) struct Views {
     /// Formats the card reads buffers in, and those shaders write them in: a bit for each. (A view in another takes the card down.)
     texels: [u128; 2],
     shifts: Mapped,
+    pub(super) rt_lights: bool,
+    lamps: Mutex<Vec<LampSlot>>,
     strides: Mapped,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
@@ -475,6 +514,13 @@ impl Views {
         tables: Arc<Mapped>,
         files: Arc<Files>,
     ) -> Result<Arc<Views>, String> {
+        let requested = std::env::var("CUBA_LIBRE_V11_RT_LIGHTS").is_ok_and(|v| v.trim() == "1");
+        let rt_lights = requested && super::rays::of_nvidia(device) && super::card::rays_of(device) >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
+        if requested && !rt_lights {
+            tracing::warn!("Cuba Libre v1.1: local RT light views unavailable (require NVIDIA, DXR 1.1 and active RT), using standard views");
+        } else {
+            tracing::info!("Cuba Libre v1.1: local RT light views enabled={rt_lights}, original quality limits retained");
+        }
         let copies = space.near(COPIES)?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
@@ -484,6 +530,8 @@ impl Views {
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
+            rt_lights,
+            lamps: Mutex::default(),
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
@@ -996,7 +1044,11 @@ impl Views {
         };
         drop(shard);
         if let Some(k) = before {
-            self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+            if matches!(k, Keep::Lamp) {
+                self.shifts.put(slot, 0);
+            } else {
+                self.past(k);
+            }
         }
         turn
     }
@@ -1091,7 +1143,7 @@ impl Views {
         !match shard.get(&slot) {
             Some(Keep::Ours(t, _)) => is(&t.resource) || (0..2).filter_map(|plane| t.twin(plane)).any(is),
             Some(Keep::File(t)) => is(t.resource()),
-            None => false,
+            Some(Keep::Lamp) | None => false,
         }
     }
 
@@ -1240,6 +1292,72 @@ impl Views {
         self.tell_borrowers(place);
     }
 
+    fn lamp(&self, slot: u32, low: u32, high: u32) {
+        let address = u64::from(low) | u64::from(high) << 32;
+        let accept = LampSlot::accepts(slot, address);
+        let turn = self.turn(slot, accept.then_some(Keep::Lamp));
+        self.null(slot, 4);
+        if accept {
+            self.counts.lamps_seen.fetch_add(1, Relaxed);
+            self.lamps.lock().unwrap_or_else(|e| e.into_inner()).push(LampSlot {
+                slot, turn, address, epoch: None, since: 0, prepared: false, visible: false,
+            });
+        }
+    }
+
+    /// Publish only after a full retirement interval. If the TLAS disappears, untag
+    /// immediately but leave the descriptor intact for lists that already read its tag.
+    pub(super) fn light_frame(&self, rays: &Rays) {
+        if !self.rt_lights {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        // Writers lock the place before the list, so take the list out before locking places.
+        let mut lamps = std::mem::take(&mut *self.lamps.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut visible = 0;
+        lamps.retain_mut(|lamp| {
+            let slot = lamp.slot;
+            let _making = self.places.making(slot);
+            if self.turns[slot as usize].load(Relaxed) != lamp.turn {
+                return false;
+            }
+            if self.of(slot) != slot {
+                self.shifts.put(slot, 0);
+                return false;
+            }
+            let epoch = rays.light_scene(lamp.address);
+            if epoch.is_some() && !lamp.prepared {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: lamp.address },
+                    },
+                };
+                for heap in [&self.plain, &self.seen] {
+                    // SAFETY: a live top-level structure in our DXR memory and a slot we still own.
+                    unsafe { self.device.CreateShaderResourceView(None, Some(&desc), heap.at(slot)) };
+                }
+                lamp.prepared = true;
+            }
+            let ready = lamp.ready(epoch, now);
+            if ready != lamp.visible {
+                self.shifts.put(slot, if ready { LIGHT_TLAS } else { 0 });
+                lamp.visible = ready;
+                if ready {
+                    self.counts.lamps_published.fetch_add(1, Relaxed);
+                }
+            }
+            visible += u64::from(ready);
+            true
+        });
+        self.counts.lamps_visible.store(visible, Relaxed);
+        let mut queued = self.lamps.lock().unwrap_or_else(|e| e.into_inner());
+        lamps.append(&mut queued);
+        *queued = lamps;
+    }
+
     /// Writes what `r` describes into the slot (a file texture later).
     pub(crate) fn describe(&self, slot: u32, r: &Says) {
         self.describe_with(slot, r, false);
@@ -1247,6 +1365,8 @@ impl Views {
 
     fn describe_with(&self, slot: u32, r: &Says, last: bool) {
         match r {
+            Says::Shader { desc: Some(d), .. } if self.rt_lights && d[1] == records::STRUCTURE => self.lamp(slot, d[4], d[5]),
+            Says::Placed { unordered: false, desc: d, .. } if self.rt_lights && d[1] == records::STRUCTURE => self.lamp(slot, d[4], d[5]),
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
                 self.turn(slot, None);
@@ -1462,6 +1582,7 @@ impl Views {
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t, _) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
+            Keep::Lamp => "RT light view".to_owned(),
         })
     }
 
@@ -1474,6 +1595,7 @@ impl Views {
         match shard.get(&slot)? {
             Keep::Ours(t, _) => Some((t.resource.clone(), t.view(None, false)?.0, Some(t.clone()))),
             Keep::File(t) => Some((t.resource().clone(), t.words, None)),
+            Keep::Lamp => None,
         }
     }
 
@@ -1811,7 +1933,7 @@ impl Views {
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; v11 RT light views: seen={} published={} visible={}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -1845,6 +1967,9 @@ impl Views {
             self.blocks.most.load(Relaxed),
             self.blocks.count,
             self.blocks.over.load(Relaxed),
+            c.lamps_seen.load(Relaxed),
+            c.lamps_published.load(Relaxed),
+            c.lamps_visible.load(Relaxed),
         )
     }
 }
@@ -2027,6 +2152,30 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn v11_lamp_slots_exclude_draw_ring_null_and_unaligned_addresses() {
+        let address = super::super::field::ALIGN;
+        assert!(LampSlot::accepts(TITLE - 1, address));
+        assert!(!LampSlot::accepts(TITLE, address));
+        assert!(!LampSlot::accepts(1, 0));
+        assert!(!LampSlot::accepts(1, address + 1));
+    }
+
+    #[test]
+    fn v11_lamp_views_wait_after_first_build_loss_and_address_reuse() {
+        let mut lamp = LampSlot { slot: 1, turn: 1, address: 256, epoch: None, since: 0, prepared: true, visible: false };
+        assert!(!lamp.ready(None, 100));
+        for frame in 101..101 + FRAMES {
+            assert!(!lamp.ready(Some(7), frame));
+        }
+        assert!(lamp.ready(Some(7), 101 + FRAMES));
+        assert!(!lamp.ready(Some(8), 102 + FRAMES));
+        assert!(lamp.ready(Some(8), 102 + 2 * FRAMES));
+        assert!(!lamp.ready(None, 103 + 2 * FRAMES));
+        assert!(!lamp.ready(Some(8), 104 + 2 * FRAMES));
+        assert!(lamp.ready(Some(8), 104 + 3 * FRAMES));
+    }
 
     #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {

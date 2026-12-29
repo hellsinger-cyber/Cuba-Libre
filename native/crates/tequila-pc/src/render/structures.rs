@@ -486,7 +486,13 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        // With dynamic lamp views a failed TLAS must never turn into a geometry BLAS.
+                        // prepare() still validates the required room for the empty structure.
+                        let mut of = Inputs::of_nothing();
+                        if r.views.rt_lights && job.of.kind == TOP {
+                            of.kind = TOP;
+                        }
+                        let _ = self.prepare(&mut batch, &Job { of, to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }

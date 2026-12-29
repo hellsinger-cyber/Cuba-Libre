@@ -37,7 +37,7 @@ const RAW: u32 = 1 << 8;
 
 /// View dimensions, the same number for shader and unordered views where both have it.
 const BUFFER: u32 = 1;
-const STRUCTURE: u32 = 11;
+pub(super) const STRUCTURE: u32 = 11;
 
 pub(crate) type Words = [u32; 8];
 
