@@ -1,0 +1,14 @@
+# Keep the compiled R21 shader recipes stable in Windows checkouts.
+/crates/larp-pack/** text=auto eol=lf
+/crates/larp-shader/** text=auto eol=lf
+/crates/larp-gpu/src/retired_shaders.rs text eol=lf
+/shaders/** text=auto eol=lf
+
+/packaging/*.gz binary
+/packaging/*.json text eol=lf
+*.png binary
+*.woff2 binary
+*.ico binary
+*.zlib binary
+*.webp binary
+*.pipelines binary

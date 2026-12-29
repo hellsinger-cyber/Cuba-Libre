@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs>
+ <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#113944"/><stop offset="1" stop-color="#061827"/></linearGradient>
+ <linearGradient id="sun" x2=".12" y2="1"><stop stop-color="#fff5ad"/><stop offset=".48" stop-color="#ffaa55"/><stop offset="1" stop-color="#ff594d"/></linearGradient>
+ <linearGradient id="sea" x2="0" y2="1"><stop stop-color="#9bffe3"/><stop offset="1" stop-color="#16abb5"/></linearGradient>
+</defs>
+<rect x="4" y="4" width="248" height="248" rx="60" fill="url(#sky)"/>
+<path fill="url(#sun)" d="M37 145A92 92 0 1 1 218 145L37 145Z"/>
+<path fill="url(#sea)" d="M39 154H217L211 167H110L95 175H206Q196 189 185 196H126L111 204H174Q123 236 77 204L58 187H134L148 180H54Z"/>
+<path fill="#061827" d="M79 188Q114 151 105 93L112 91Q134 151 108 191Z"/>
+<path fill="#061827" d="M107 92Q77 72 41 110L53 105L49 113L64 105L62 109L83 101L73 111Q93 100 109 98Q79 110 79 146L88 134L89 139L99 118L100 125L112 99Q132 110 146 136L144 123L153 131Q145 106 120 96Q153 94 174 103Q148 74 116 89Q131 71 163 66Q127 56 110 83Q103 51 71 51Q92 63 98 82Q74 66 44 79Q78 79 107 92Z"/>
+<path fill="#fffbed" d="M191 18Q192 45 217 50Q194 54 191 80Q186 55 163 50Q186 45 191 18Z"/>
+</svg>

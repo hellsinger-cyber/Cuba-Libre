@@ -1,0 +1,15 @@
+{
+  "D3D12MA-LICENSE.txt": "crates/larp-gpu/d3d12ma/LICENSE.txt",
+  "D3D12MA-NOTICES.txt": "crates/larp-gpu/d3d12ma/NOTICES.txt",
+  "VI-Ultrawide-CREDITS.txt": "crates/larp-ultrawide/CREDITS.txt",
+  "libdeflate-LICENSE.txt": "third-party/libdeflate-1.27/COPYING",
+  "opus-LICENSE.txt": "third-party/opus-1.5.2/COPYING",
+  "NVIDIA-NIS.txt": "crates/larp-gpu/src/nis/LICENSE.txt",
+  "NVIDIA-NIS-Native.txt": "native/crates/tequila-pc/shaders/nis/LICENSE.txt",
+  "Archivo-OFL.txt": "launcher/src/fonts/OFL.txt",
+  "Unbounded-OFL.txt": "launcher/src/fonts/OFL-Unbounded.txt",
+  "Yellowtail-Apache.txt": "launcher/src/fonts/LICENSE-Yellowtail.txt",
+  "Tauri-API.txt": "packaging/Tauri-API.txt",
+  "Tauri-dialog.spdx": "packaging/Tauri-dialog.spdx",
+  "Rust-notices.txt": "packaging/Rust-notices.txt"
+}

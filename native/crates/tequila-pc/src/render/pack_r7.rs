@@ -1,0 +1,138 @@
+//! Private R7, selected NVIDIA compute programs from recompdev/tequila v0.8.1
+//! (7a1051a, GPL-3.0-or-later). Exact R6 DXIL and interface matches only.
+//! Their original sources are beside the embedded binaries in shaders/r7.
+//! Form 0 only. No replacement of alternate dispatches or of a shader swap.
+use std::sync::OnceLock;
+
+struct Variant {
+    hash: u64,
+    binds: &'static str,
+    original: [u8; 16],
+    code: &'static [u8],
+}
+
+macro_rules! shader {
+    ($hash:expr, $file:literal, $binds:literal, $original:expr) => {
+        Variant { hash: $hash, binds: $binds, original: $original,
+            code: include_bytes!(concat!("../../shaders/r7/", $file, ".compute.dxil")) }
+    };
+}
+
+const VARIANTS: &[Variant] = &[
+    shader!(0x0c02_8454_b585_43f0, "0c028454b58543f0", "92a48d1eeb3d5a39", [0xeb, 0x4d, 0xbd, 0xbd, 0xe9, 0xa2, 0x12, 0xee, 0x39, 0xea, 0xfc, 0xf8, 0x25, 0x36, 0xa3, 0xc2]),
+    shader!(0x2f03_a2df_1050_3cef, "2f03a2df10503cef", "262d988e35347c52", [0x70, 0x44, 0x3b, 0xb0, 0x16, 0x14, 0xea, 0x60, 0x65, 0x52, 0xc1, 0x4c, 0xcd, 0x20, 0x26, 0x6e]),
+    shader!(0x39f0_e9ae_b156_a61c, "39f0e9aeb156a61c", "358419ff40c52b2e", [0x4f, 0x60, 0x4b, 0x17, 0xfd, 0xf5, 0xac, 0x1b, 0x38, 0x3f, 0x89, 0x1a, 0xe6, 0x34, 0xd2, 0x2c]),
+    shader!(0x3b47_1c12_2be7_9b3e, "3b471c122be79b3e", "2b5799969c905409", [0xf6, 0x13, 0xf4, 0x9c, 0x32, 0x65, 0x6f, 0xca, 0xe0, 0x8c, 0x9e, 0x0f, 0x9c, 0x8b, 0x11, 0xc2]),
+    shader!(0x3e28_ebd6_128b_d351, "3e28ebd6128bd351", "d4d08c5482fc8bc2", [0x1e, 0x72, 0xe7, 0xe4, 0xb8, 0x3e, 0x19, 0x73, 0x72, 0xda, 0xf3, 0xd8, 0x0e, 0xf4, 0xb8, 0x79]),
+    shader!(0x422b_8982_321f_5205, "422b8982321f5205", "1de968086fdc61b2", [0x68, 0x78, 0xaf, 0x17, 0xc2, 0x64, 0x9d, 0x70, 0xb9, 0xe4, 0xcd, 0xf3, 0x74, 0x1a, 0x59, 0x73]),
+    shader!(0x4e65_e428_0be4_7b4b, "4e65e4280be47b4b", "20c79870cda5e15e", [0x4e, 0x63, 0x49, 0xb4, 0x7d, 0x50, 0x04, 0x93, 0x5b, 0x92, 0xca, 0x18, 0x55, 0x5f, 0xdf, 0x27]),
+    shader!(0x565c_c0b3_8920_b229, "565cc0b38920b229", "f32b219eb8071872", [0xb3, 0x7a, 0xae, 0xf8, 0x98, 0x9d, 0xa9, 0x12, 0x41, 0x2a, 0x01, 0xf7, 0xc3, 0x32, 0x88, 0x3b]),
+    shader!(0x5b6e_ed17_c131_f881, "5b6eed17c131f881", "99f67003c4a64cfc", [0xde, 0x33, 0x27, 0xd1, 0x5a, 0xf1, 0xe1, 0xcd, 0x9d, 0xd4, 0x98, 0x6e, 0x64, 0x5c, 0x83, 0x92]),
+    shader!(0x5c62_24a6_bc3a_4066, "5c6224a6bc3a4066", "26d9d6d93414a1d9", [0x6b, 0x70, 0xab, 0x61, 0x58, 0x79, 0x48, 0x58, 0x60, 0xe3, 0xe4, 0x44, 0x2e, 0x23, 0xc6, 0x77]),
+    shader!(0x6802_9c67_dca0_1425, "68029c67dca01425", "b5db60922ed8f5ae", [0xb9, 0xa6, 0x2a, 0xc4, 0x03, 0x56, 0x5e, 0xb3, 0x19, 0x4c, 0xa5, 0x19, 0xe7, 0xd0, 0xdd, 0x5a]),
+    shader!(0x6bb4_93a3_9685_ddcc, "6bb493a39685ddcc", "f531441bff707250", [0x59, 0x94, 0xed, 0x23, 0x1e, 0x15, 0x3b, 0xf4, 0xc2, 0x53, 0x87, 0xdd, 0xfc, 0x44, 0xd6, 0x1a]),
+    shader!(0x84ca_b312_955c_0693, "84cab312955c0693", "abc0ab29a968e087", [0xd0, 0x03, 0x2a, 0xf3, 0x81, 0x52, 0x03, 0x19, 0x1a, 0xd0, 0x5a, 0xe1, 0x8c, 0x69, 0x2d, 0x5f]),
+    shader!(0x8f9e_b68d_0c6d_d5cf, "8f9eb68d0c6dd5cf", "777c2c08cbe46f6c", [0xf3, 0x2f, 0x28, 0xa8, 0x70, 0x4b, 0x2a, 0x64, 0x88, 0x49, 0xa1, 0xc7, 0x66, 0x52, 0x60, 0x5c]),
+    shader!(0x93cb_d0fb_e56c_13e3, "93cbd0fbe56c13e3", "9abbfed6490d9af0", [0xe7, 0xf3, 0xda, 0x90, 0x25, 0x04, 0x13, 0x04, 0x58, 0x55, 0xc6, 0x77, 0xa6, 0x5c, 0x52, 0x2d]),
+    shader!(0xa53a_7977_fe76_2268, "a53a7977fe762268", "450b4f6d387f2093", [0xb2, 0xab, 0x2c, 0x37, 0x36, 0x74, 0x9b, 0x79, 0x38, 0xed, 0x5f, 0x8d, 0x25, 0xa5, 0x2d, 0x44]),
+    shader!(0xe6d8_226a_6870_f577, "e6d8226a6870f577", "7a24bd7ee69b7b4a", [0x58, 0x38, 0xdb, 0x64, 0xb1, 0xc2, 0xe1, 0x5f, 0xb2, 0x3e, 0xe4, 0x71, 0xcd, 0x24, 0x76, 0xa9]),
+];
+
+fn enabled() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    super::super::is_nvidia() && *ALLOWED.get_or_init(|| {
+        !std::env::var("LARP_PC_NATIVE_SHADERS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+// Private R21: a single probe-lighting variant adapted from Ememas07/tequila
+// 9c9b4f6d (GPL-3.0-or-later). R7 binding and source guards still apply.
+const PROBE: u64 = 0x6bb4_93a3_9685_ddcc;
+const R20_LIGHT: &[u8] = include_bytes!("../../shaders/r20/6bb493a39685ddcc.compute.dxil");
+
+fn lighting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::super::dlss_inputs::says("TEQUILA_R20_LIGHT"))
+}
+
+fn selected(v: &Variant, light: bool) -> &'static [u8] {
+    if light && v.hash == PROBE { R20_LIGHT } else { v.code }
+}
+
+fn program_set(light: bool) -> u128 {
+    let mut h = blake3::Hasher::new();
+    for v in VARIANTS {
+        h.update(&v.hash.to_le_bytes()).update(v.binds.as_bytes()).update(&v.original).update(selected(v, light));
+    }
+    u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
+}
+
+pub(super) fn identity() -> u128 {
+    static DIGEST: OnceLock<u128> = OnceLock::new();
+    if !enabled() { return 0; }
+    *DIGEST.get_or_init(|| program_set(lighting()))
+}
+
+// The previous digest is only eligible to locate an inventory, never to skip validation.
+pub(in crate::render) fn previous_seed() -> Option<u128> {
+    (enabled() && lighting()).then(|| program_set(false))
+}
+
+#[test]
+fn r20_only_one_probe_program_changes_with_the_same_interface() {
+    assert_ne!(program_set(true), program_set(false));
+    let mut changed = 0;
+    for v in VARIANTS {
+        let (old, new) = (selected(v, false), selected(v, true));
+        assert_eq!(old, v.code);
+        if old != new {
+            changed += 1;
+            assert_eq!(v.hash, PROBE);
+            assert_ne!(new[4..20], old[4..20]);
+            assert!(crate::render::renewed::r7_same_interface(old, new));
+        }
+    }
+    assert_eq!(changed, 1);
+}
+
+fn compatible(v: &Variant, usual: &[u8], bindings: &[u8]) -> bool {
+    usual.get(..4) == Some(b"DXBC") && usual.get(4..20) == Some(&v.original[..])
+        && &blake3::hash(bindings).to_hex()[..16] == v.binds
+}
+
+pub(super) fn select(hash: u64, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    let v = &VARIANTS[VARIANTS.binary_search_by_key(&hash, |v| v.hash).ok()?];
+    if !enabled() || !compatible(v, usual, bindings) { return None; }
+    static FIRST: OnceLock<()> = OnceLock::new();
+    FIRST.get_or_init(|| tracing::info!("Private R21: matching NVIDIA compute replacement selected, first={hash:016x}"));
+    if v.hash == PROBE {
+        static PROBE_SELECTED: OnceLock<()> = OnceLock::new();
+        PROBE_SELECTED.get_or_init(|| tracing::info!("Private R21: probe lighting override = {} (TEQUILA_R20_LIGHT)", lighting()));
+    }
+    Some(selected(v, lighting()))
+}
+
+#[cfg(test)]
+pub(in crate::render) fn checked(pack: &super::Pack) -> Vec<(u64, &'static [u8])> {
+    use super::{Stage, USUAL};
+    assert!(VARIANTS.windows(2).all(|p| p[0].hash < p[1].hash));
+    VARIANTS.iter().map(|v| {
+        let e = pack.entry((v.hash, Stage::Compute, USUAL)).expect("original in R6 pack");
+        let usual = pack.code(e);
+        let bindings = &pack.map.bytes()[e.at..e.at + e.bindings];
+        assert!(compatible(v, &usual, bindings), "source or bindings {:016x}", v.hash);
+        assert!(!compatible(v, v.code, bindings));
+        assert!(!compatible(v, &usual, b"wrong"));
+        assert_ne!(&usual[4..20], &v.code[4..20]);
+        assert!(!crate::render::parts::may_pair(Some(v.hash)));
+        assert!(crate::render::renewed::r7_same_interface(&usual, v.code));
+        let alt = pack.alternate(v.hash, Stage::Compute, &super::Code(super::Source::Renewed(v.code))).unwrap();
+        assert_eq!(&*alt, &*usual);
+        // Exercise the selected bytecode with the real pack and recipe, including in the
+        // standalone D3D12 test where the process-global adapter may not be installed.
+        let code = selected(v, lighting());
+        assert!(crate::render::renewed::r7_same_interface(&usual, code));
+        (v.hash, code)
+    }).collect()
+}

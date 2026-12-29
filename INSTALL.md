@@ -1,0 +1,66 @@
+# Install Cuba Libre v1.0.0 on Windows
+
+## Before you start
+
+- Use 64-bit Windows 11, an x86-64-v3 capable CPU with AVX2, an NVIDIA RTX GPU with hardware ray tracing and a current graphics driver. This build targets NVIDIA. Other GPUs are unverified.
+- Use an SSD with room for the archive, generated Native files and a growing cache. Check the memory and storage report in **PC Setup**. PC Setup warns below 20 GB free on the cache drive. Keep the game on local storage.
+- The launcher uses [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If the launcher reports missing Visual C++ libraries, install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- You need the complete, compatible game installation you are entitled to use. The project does not provide the game, keys, saves or a prepared executable.
+
+## 1. Download and extract
+
+Choose **Cuba-Libre-v1.0.0-windows-x64.zip** under the v1.0.0 release assets. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.0.0-windows-x64.zip'
+```
+
+If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
+
+The extracted folder contains the following items, among others.
+
+```text
+Cuba-Libre-v1.0.0/
+  Cuba Libre.exe            Open this application
+  INSTALL.md
+  Play/
+    tequila.exe             Internal compatibility engine
+    D3D12/                  Microsoft Agility runtime
+    native/                 Native runtime and its D3D12 copy
+    shader-replace/         Replacement programs supplied with this build
+    xess/                   Intel XeSS runtime
+    SDL3.dll
+```
+
+**Do I need to copy D3D12 from the game?** No. The ZIP already includes the matching Microsoft Direct3D 12 Agility SDK 1.620.2 runtime. Keep both D3D12 folders as supplied. Never replace Windows system DLLs. You may create a shortcut to **Cuba Libre.exe** while leaving it in place.
+
+## 2. Choose the game
+
+1. Open **Cuba Libre.exe**. The first launch creates a local `Profile` with default controls. It does not import another install.
+2. Click **Choose Folder**. Select the folder that directly contains `game_scarlett_master.exe` and its accompanying game files. Select the folder, not the executable. The second check identifies the included runtime.
+3. Run **PC Setup** and resolve any missing files. In **Runtimes**, the three bundled components are Microsoft Agility, SDL3 and Intel XeSS. Use **Recheck** if needed.
+4. Click **Play**. The first start builds local files and prepares pipelines for this PC. This can take half an hour or more. Leave the progress window open. The separate **Prepare Shaders** button requests a fuller preparation and is optional.
+
+## 3. Choose graphics settings
+
+For a baseline, start with the detected console profile and frame generation off. Change one option at a time. Use F9 to compare real FPS and frame time on the same route. Choose XeSS 2× if desired. F10 opens the quick menu.
+
+**DLSS** is an optional download. Open **Runtimes** and install the relevant NVIDIA component for the feature you select. Ray Reconstruction and frame generation may require additional components and compatible hardware. An uninstalled optional package is normal. Third-party add-ons, including MFG-Unlocker, are outside the base installation.
+
+The Native engine stays enabled. On Series S, select a specific supported resolution such as 1920×1080, choose DLSS and then **Native / DLAA (Experimental)** when available. DLSS Ultra Quality uses a lower internal resolution. Change **Light & shadows** or **Water reflections** with the game closed, then restart it.
+
+## Saves and updates
+
+Close the game and launcher before backing up `Profile`. Saves live under `Profile\data\7952987A\saves`. Selecting the same game folder does not transfer saves. To bring over progress from Tequila, use **PC Setup → Import from Previous TEQUILA → Pick TEQUILA folder**. Check the source, select only **Game Saves** and choose **Import Selected from TEQUILA**. Back up both profiles first. The separate LarpCity **Import saves** action starts immediately. To update, extract the newer version separately and keep the previous version until your progress is verified.
+
+## Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| Missing Play directory or engine | Extract the whole archive again into a new folder. Start the top-level executable. |
+| Play or Prepare Shaders is unavailable | Check that the selected folder contains all game data and that the installation location is writable. |
+| D3D12 error or missing DLL | Open **Runtimes**, recheck Agility and use **Install** or **Repair** if offered. If the launcher cannot open, re-extract and check the Microsoft prerequisites. |
+| Long first launch | Watch the preparation progress and free disk space. Switching drivers or directories can trigger new preparation. |
+| Game fails after a settings change | Return to your last working option. Check **Console** for the first error. |
+
+For a bug report, include the release version, GPU, driver, resolution, upscaler, frame generation and a short reproduction. Redact personal paths and account names. Never attach your game files, profile, saves, keys or full cache.
