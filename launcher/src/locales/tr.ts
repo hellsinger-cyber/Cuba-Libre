@@ -1,4 +1,6 @@
 export default {
+  "Car paint reflections": "Araç boyası yansımaları",
+  "Spreads reflection samples over eight frames on dry car paint. Native NVIDIA hardware RT. Applies at launch.": "Kuru araç boyasındaki yansıma örneklerini sekiz kareye yayar. Native modda NVIDIA donanımsal ışın izlemeyi kullanır. Oyun açıldığında uygulanır.",
   "Keeps fine ripples and reduces smearing when a reflection moves. Applies at launch.": "Suyun ince dalgalarını korur ve hareketli yansımalardaki bulanıklığı azaltır. Oyun açıldığında uygulanır.",
   "Rain Fidelity": "Yağmur kalitesi",
   "Boosts rain during showers and fades the boost as skies clear. Daylight edges also softens spray speckles. Applies at launch.": "Sağanakta yağmuru belirginleştirir, hava açıldıkça etkiyi azaltır. Daylight edges ile su sıçramalarındaki pütürleri de yumuşatır. Oyun açıldığında uygulanır.",

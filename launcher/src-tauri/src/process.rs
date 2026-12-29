@@ -834,6 +834,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // A separate comparison from weather scheduling, water reflections and R16 lighting.
     if native::chosen(config) {
         child.env("CUBA_LIBRE_V13_RAIN_FIDELITY", if launch.rain_fidelity { "1" } else { "0" });
+        child.env("CUBA_V19_PAINT", if launch.paint_reflections { "1" } else { "0" });
     }
     // Only the two known R16 modes may enable the daylight and sun changes.
     let light = match launch.private_light.as_str() {
@@ -2439,6 +2440,40 @@ mod tests {
                 assert_eq!(env("LARP_WEATHER_FIX"), Some("1"));
                 assert_eq!(env("TEQUILA_R6_WATER"), Some("1"));
             }
+        }
+    }
+
+    #[test]
+    fn private_v19_paint_toggle_does_not_change_other_graphics_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Profile");
+        let game = temp.path().join("game");
+        let play = temp.path().join("Play");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        private_r6_play_files(&play);
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::default();
+        cfg.private_paths(&base);
+        fs::write(&cfg.paths.bindings, b"fixture").unwrap();
+        cfg.paths.game_dir = game;
+        cfg.launch.engine = crate::config::ENGINE_NATIVE.into();
+        cfg.launch.resolution = "2560x1440".into();
+        let mut previous = serde_json::to_value(&cfg.launch).unwrap();
+        previous.as_object_mut().unwrap().remove("paintReflections");
+        cfg.launch = serde_json::from_value(previous.clone()).unwrap();
+        assert!(cfg.launch.paint_reflections);
+        for on in [false, true] {
+            cfg.launch.paint_reflections = on;
+            let mut saved = serde_json::to_value(&cfg.launch).unwrap();
+            cfg.launch = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(saved.as_object_mut().unwrap().remove("paintReflections").unwrap(), on);
+            assert_eq!(saved, previous);
+            let cmd = prepare_command(&cfg, &play, Kind::Play).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| value.and_then(|v| v.to_str()));
+            assert_eq!(env("CUBA_V19_PAINT"), Some(if on { "1" } else { "0" }));
+            assert_eq!(env("LARP_RT"), Some("hardware"));
         }
     }
 

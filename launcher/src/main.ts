@@ -1593,7 +1593,7 @@ function renderQuickGraphicsInner(): string {
   const lighting = native && (config.launch.privateLight ?? 'smooth') !== 'r15'
   const dayEligible = lighting && up === 'dlss' && settingValue('upscaler_mode') === 'ultra quality' &&
     ['1920x1080', '2560x1440'].includes(config.launch.resolution)
-  const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows', label: string, hint: string, ready: boolean) => {
+  const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections', label: string, hint: string, ready: boolean) => {
     const on = config.launch[key] ?? (key !== 'distanceShadows')
     return `
       <div class="quick-item">
@@ -1703,6 +1703,8 @@ function renderQuickGraphicsInner(): string {
           <button type="button" class="btn sm" data-jump-settings="advanced">Configure</button>
         </div>
       </div>
+      ${visualSwitch('paintReflections', 'Car paint reflections',
+        'Spreads reflection samples over eight frames on dry car paint. Native NVIDIA hardware RT. Applies at launch.', native)}
       ${visualSwitch('daylightEdges', 'Daylight edges',
         'Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Ultra Quality and HDR RCAS at 1080p or 1440p.', dayEligible)}
       ${visualSwitch('distanceShadows', 'Sun shadow distance (test)',
@@ -3986,7 +3988,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
+  const label = key === 'paintReflections' ? 'Car paint reflections' : key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
   const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))

@@ -127,6 +127,8 @@ pub struct LaunchOptions {
     pub rain_fidelity: bool,
     /// Guard stair corners in the existing HDR RCAS pass at Ultra Quality.
     pub daylight_edges: bool,
+    /// Per-launch dry vehicle reflection sampling. No INI edits.
+    pub paint_reflections: bool,
     /// Optional narrower sun search in the two middle cascades.
     pub distance_shadows: bool,
     /// Set once the weather fix was checked against the 0.4.4 default.
@@ -264,6 +266,7 @@ impl Default for LaunchOptions {
             rt_light_fix: false,
             rain_fidelity: true,
             daylight_edges: true,
+            paint_reflections: true,
             distance_shadows: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
