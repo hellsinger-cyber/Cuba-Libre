@@ -218,6 +218,26 @@ pub(in super::super) fn view_at(x: f32) -> View {
 }
 
 #[test]
+fn v20_cuts_only_when_the_new_frustum_is_entirely_behind_the_last_camera() {
+    let v = |at, yaw| View::of(&camera_at(at, yaw), [900.0, 0.2], 60f32.to_radians(), true).unwrap();
+    let eye = EyePlane::of(&v([0.0; 3], 0.0));
+    // Straight-line driving, large jumps and very sharp turns must never trigger on distance alone.
+    for z in [-500.0, -30.0, 0.0, 30.0, 500.0] {
+        for yaw in [0.0, 0.01, 1.0, 1.6, 2.0, -2.0] {
+            assert!(!eye.behind(&v([75.0, 0.0, z], yaw)));
+        }
+    }
+    let reverse = std::f32::consts::PI;
+    assert!(eye.behind(&v([0.0; 3], reverse)));
+    assert!(eye.behind(&v([7.0, 3.0, 1.0], reverse)));
+    // A reverse shot looking back at the same subject may overlap.
+    assert!(!eye.behind(&v([0.0, 0.0, -5.0], reverse)));
+    let rotated = EyePlane::of(&v([2.0, 5.0, -1.0], 1.0));
+    assert!(rotated.behind(&v([2.0, 5.0, -1.0], 1.0 + reverse)));
+    assert!(!rotated.behind(&v([2.0, 5.0, -1.0], 1.01)));
+}
+
+#[test]
 fn a_point_is_where_the_other_camera_sees_it() {
     let fov = 60f32.to_radians();
     let view = |at, yaw| View::of(&camera_at(at, yaw), [900.0, 0.2], fov, true).unwrap();
