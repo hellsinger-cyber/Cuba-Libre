@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Cuba Libre",
-  "version": "1.5.0",
-  "identifier": "app.cubalibre.launcher.v150",
+  "version": "1.6.0",
+  "identifier": "app.cubalibre.launcher.v160",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Cuba Libre v1.5.0 Water & Reflection Fidelity",
+      "title": "Cuba Libre v1.6.0 1440p Performance",
       "decorations": false,
       "center": true,
       "width": 1280,
