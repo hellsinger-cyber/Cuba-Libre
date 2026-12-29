@@ -123,6 +123,8 @@ pub struct LaunchOptions {
     pub adaptive_heaps: bool,
     /// Experimental dynamic local light descriptors. Does not change RT quality.
     pub rt_light_fix: bool,
+    /// Use the Native rain experiment for supported showers. Off keeps the v1.2 path.
+    pub rain_fidelity: bool,
     /// Guard stair corners in the existing HDR RCAS pass at Ultra Quality.
     pub daylight_edges: bool,
     /// Optional narrower sun search in the two middle cascades.
@@ -260,6 +262,7 @@ impl Default for LaunchOptions {
             private_light: "smooth".into(),
             adaptive_heaps: true,
             rt_light_fix: false,
+            rain_fidelity: true,
             daylight_edges: true,
             distance_shadows: false,
             weather_fix_reviewed: true,

@@ -1,4 +1,6 @@
 export default {
+  "Rain Fidelity": "Yağmur kalitesi",
+  "Test falling rain and wet edges during supported showers. Switch off for v1.2 behavior. Applies at launch.": "Desteklenen sağanaklarda yağmur çizgilerini ve ıslak yüzey kenarlarını deneyin. v1.2 davranışı için kapatın. Oyun açıldığında uygulanır.",
   "Launcher and core builds differ. Shader preparation may fail.": "Başlatıcı ve çekirdek farklı derlemelerden. Shader hazırlığı başarısız olabilir.",
   "No matching bundled vodka.exe found.": "Pakette eşleşen bir vodka.exe bulunamadı.",
   "Use bundled vodka.exe": "Paketteki vodka.exe dosyasını kullan",

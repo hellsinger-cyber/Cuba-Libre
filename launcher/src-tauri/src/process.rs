@@ -831,7 +831,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     // so turning it off in the launcher must reach the engine as `0`.
     child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
     child.env("TEQUILA_R6_WATER", if launch.fidelity_water { "1" } else { "0" });
-    // Only the two known R16 modes may enable visual changes.
+    // A separate comparison from weather scheduling, water reflections and R16 lighting.
+    if native::chosen(config) {
+        child.env("CUBA_LIBRE_V13_RAIN_FIDELITY", if launch.rain_fidelity { "1" } else { "0" });
+    }
+    // Only the two known R16 modes may enable the daylight and sun changes.
     let light = match launch.private_light.as_str() {
         "smooth" => "smooth",
         "high" => "high",
@@ -2398,6 +2402,44 @@ mod tests {
         assert_eq!(weather(&config).as_deref(), Some("1"));
         config.launch.weather_fix = false;
         assert_eq!(weather(&config).as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn private_v13_rain_fidelity_round_trips_independently_of_lighting() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Profile");
+        let game = temp.path().join("game");
+        let play = temp.path().join("Play");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        private_r6_play_files(&play);
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = Config::default();
+        cfg.private_paths(&base);
+        fs::write(&cfg.paths.bindings, b"fixture").unwrap();
+        cfg.paths.game_dir = game;
+        cfg.launch.engine = crate::config::ENGINE_NATIVE.into();
+        let mut old = serde_json::to_value(&cfg.launch).unwrap();
+        old.as_object_mut().unwrap().remove("rainFidelity");
+        cfg.launch = serde_json::from_value(old).unwrap();
+        assert!(cfg.launch.rain_fidelity);
+        for light in ["r15", "smooth", "high"] {
+            cfg.launch.private_light = light.into();
+            for on in [false, true] {
+                cfg.launch.rain_fidelity = on;
+                let saved = serde_json::to_value(&cfg.launch).unwrap();
+                assert_eq!(saved["rainFidelity"], on);
+                cfg.launch = serde_json::from_value(saved).unwrap();
+                let cmd = prepare_command(&cfg, &play, Kind::Play).unwrap();
+                let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name))
+                    .and_then(|(_, value)| value.and_then(|v| v.to_str()));
+                assert_eq!(env("CUBA_LIBRE_V13_RAIN_FIDELITY"), Some(if on { "1" } else { "0" }));
+                assert_eq!(env("TEQUILA_R16_LIGHT"), Some(light));
+                assert_eq!(env("LARP_RT"), Some("hardware"));
+                assert_eq!(env("LARP_WEATHER_FIX"), Some("1"));
+                assert_eq!(env("TEQUILA_R6_WATER"), Some("1"));
+            }
+        }
     }
 
     #[test]

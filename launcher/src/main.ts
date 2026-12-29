@@ -387,7 +387,7 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
-  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.2.0 uses the Native PC renderer.' }
+  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.3.0 uses the Native PC renderer.' }
   // (First: with the native engine nothing else brings such a row to life.)
   if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
 
@@ -1593,8 +1593,8 @@ function renderQuickGraphicsInner(): string {
   const lighting = native && (config.launch.privateLight ?? 'smooth') !== 'r15'
   const dayEligible = lighting && up === 'dlss' && settingValue('upscaler_mode') === 'ultra quality' &&
     ['1920x1080', '2560x1440'].includes(config.launch.resolution)
-  const visualSwitch = (key: 'daylightEdges' | 'distanceShadows', label: string, hint: string, ready: boolean) => {
-    const on = config.launch[key] ?? (key === 'daylightEdges')
+  const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows', label: string, hint: string, ready: boolean) => {
+    const on = config.launch[key] ?? (key !== 'distanceShadows')
     return `
       <div class="quick-item">
         <div class="quick-copy">
@@ -1682,6 +1682,8 @@ function renderQuickGraphicsInner(): string {
           <small class="quick-hint engine-state" data-no-i18n>${config.launch.fidelityWater ? 'Fidelity' : 'Original'}</small>
         </div>
       </div>
+      ${visualSwitch('rainFidelity', 'Rain Fidelity',
+        'Test falling rain and wet edges during supported showers. Switch off for v1.2 behavior. Applies at launch.', native)}
       ${row(
         'Light & shadows',
         'Smooth protects dark edges and highlights. High also raises eligible lighting and shadow defaults. Applies at launch.',
@@ -3984,7 +3986,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
+  const label = key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const on = field?.words ? value === field.words[1] : value
   const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
@@ -5950,7 +5952,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v1.2.0 · Visual Fidelity</span>
+                    <span class="cuba-edition" data-no-i18n>v1.3.0 · Rain Fidelity</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
