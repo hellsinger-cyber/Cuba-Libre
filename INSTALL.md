@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v1.4.0 Weather & Image Clarity on Windows
+# Install Cuba Libre v1.5.0 Water & Reflection Fidelity on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,10 +13,10 @@
 
 ## 1. Download and extract
 
-For a packaged release, choose **Cuba-Libre-v1.4.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For a packaged release, choose **Cuba-Libre-v1.5.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.4.0-windows-x64.zip'
+Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v1.5.0-windows-x64.zip'
 ```
 
 If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
@@ -24,7 +24,7 @@ If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new wri
 The extracted folder contains the following items, among others.
 
 ```text
-Cuba-Libre-v1.4.0/
+Cuba-Libre-v1.5.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -60,6 +60,14 @@ With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720
 ![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
 
 *Example settings from the launcher. Availability varies with the hardware and installed runtimes.*
+
+### Water reflections
+
+Use **Water reflections → Fidelity** in Quick Settings. Close the game before changing this switch. **Original** selects the earlier R5 filter. For an exact comparison with v1.4.0, use Fidelity in both installations with the same resolution, lighting and frame generation settings.
+
+Choose a canal with reflections of narrow poles, a retaining wall and trees. Pause the camera, pan slowly, then drive past the water. Compare the definition of edges, the visibility of ripples, and any trailing or flickering near the bank. Watch for bright grain when the sun is low. A rippled surface should still distort the reflection.
+
+The new filter runs only on compatible water passes. The log records the selected mode and water dimensions. Look for `water reflections filtered` and check for a fallback warning. The engine can bypass filtering under VRAM pressure or when Ray Reconstruction is active. The new water filter never forces RT, disables frame generation or changes the upscaler.
 
 ### Rain Fidelity
 

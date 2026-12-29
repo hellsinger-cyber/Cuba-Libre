@@ -1,6 +1,6 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v1.4.0 Weather & Image Clarity
+# Cuba Libre v1.5.0 Water & Reflection Fidelity
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
@@ -8,7 +8,13 @@ Cuba Libre brings the graphics controls developed through Tequila Private R21 to
 
 **[Install on Windows](INSTALL.md)** · [Compare with Tequila](#what-changed-from-tequila) · [Reference PC](#reference-pc) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
 
-## New in 1.4.0
+## New in 1.5.0
+
+**Water reflections → Fidelity** updates the existing water filter. It favours nearby reflection samples and gives previous frames less influence when the wave direction changes. The same ray budget and memory limits apply. The test target is more visible detail in reflections of posts, trees and buildings while the water still moves naturally.
+
+[Compare the same shoreline](INSTALL.md#water-reflections) with a v1.4.0 Fidelity installation. The **Original** switch retains the earlier R5 filter. A separate install gives you the exact v1.4.0 reference.
+
+## Weather and image clarity from 1.4.0
 
 **Rain Fidelity** fades its extra particle intensity as a shower clears. It keeps the original rainfall, puddles and drying time under game control. The wet filter now handles pale clusters as well as dark ones. In dry and wet scenes, **Daylight edges** reduces excess sharpening on fine isolated details. Both adjustments reuse the five existing HDR samples at supported DLSS Ultra Quality settings.
 
@@ -30,7 +36,7 @@ Compare the same route with one option changed per run. A shorter wait for an in
 
 ## First launch
 
-1. For a packaged release, use **Cuba-Libre-v1.4.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+1. For a packaged release, use **Cuba-Libre-v1.5.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
 2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
 3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
@@ -46,12 +52,12 @@ Compare the same route with one option changed per run. A shorter wait for an in
 
 The comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began. Later upstream versions may differ. Native D3D12, hardware ray tracing, upscaling and frame generation come from upstream.
 
-| Area | Tequila at the branch point | Cuba Libre v1.4.0 |
+| Area | Tequila at the branch point | Cuba Libre v1.5.0 |
 | --- | --- | --- |
 | Series S and DLAA | The renderer supported specific sizes. The launcher hid Native / DLAA and switched saved selections to Quality. | Exposes the existing 1:1 path on RTX with DLSS and one of [seven supported resolutions](INSTALL.md#3-choose-graphics-settings). |
 | Light & shadows | Individual lighting and sharpening controls. | Adds **Original**, **Smooth** and **High** to Quick Settings. Daylight edges protects midtone corners at both supported Ultra Quality sizes. High also raises eligible automatic lighting and shadow settings. |
 | Rain Fidelity | Weather and particle rendering | Fades extra rain on clearing and limits pale and dark speckles during supported showers. |
-| Water reflections | Upstream reflection processing. | **Original** keeps the R5 water filter. **Fidelity** also rejects samples that fell outside the previous camera view. |
+| Water reflections | Upstream reflection processing. | **Original** keeps the R5 water filter. **Fidelity** rejects off-screen samples, preserves fine ripples and weights history by the actual contribution of each sample. |
 | Texture streaming and pipelines | Existing memory budgets and pipeline preparation. | R21 spaces out optional texture moves, combines compatible uploads and prioritizes selected draw states within the existing warm-up limit. |
 | Diagnostics | Main launcher log and performance overlay. | Regular Native runs get separate session folders with frame data and settings snapshots. The F9 overlay distinguishes rendered FPS from displayed FPS. |
 | Installation | Tequila launcher, profiles and upstream updates. | A separate `Profile` per installation, manual import, Cuba Libre intro and F9/F10 panels. Updates are manual. |
@@ -87,4 +93,4 @@ The package contains replacement shaders and pipeline descriptions. Your PC stil
 
 Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
 
-The corresponding source package uses the name `Cuba-Libre-v1.4.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
+The corresponding source package uses the name `Cuba-Libre-v1.5.0-source.zip`. See the [build guide](BUILD.md), [changelog](CHANGELOG.md), [GPL-3.0-or-later license](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).

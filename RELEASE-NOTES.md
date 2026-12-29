@@ -1,14 +1,21 @@
-# Cuba Libre v1.4.0 Weather & Image Clarity
+# Cuba Libre v1.5.0 Water & Reflection Fidelity
 
-Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This local test build focuses on the transition from showers to sunshine, light spray and fine image detail.
+Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This local test build focuses on fine reflection detail during camera and wave motion.
 
 ## Planned package layout
 
-- **Cuba-Libre-v1.4.0-windows-x64.zip** contains the playable runtime and the English installation guide.
-- **Cuba-Libre-v1.4.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
+- **Cuba-Libre-v1.5.0-windows-x64.zip** contains the playable runtime and the English installation guide.
+- **Cuba-Libre-v1.5.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
 - **SHA256SUMS.txt** contains the SHA-256 values for both archives.
 
 Extract the complete Windows ZIP into its own writable folder, launch **Cuba Libre.exe** and choose your game folder. Agility D3D12, SDL3 and XeSS are included. No files need to be copied from your game's D3D12 directory. DLSS and other optional runtimes are selected separately.
+
+## v1.5.0 Water & Reflection Fidelity
+
+- Reduce the influence of distant reflection samples along edges and across ripples. Keep the existing ray count, search area, material roughness, history textures and memory safeguards.
+- Use the actual contribution of previous water samples to decide how much of a reflection to keep. A matching neighbour with zero contribution can no longer preserve a stale reflection.
+- Use the same Fidelity program during warmup and at draw time. Fall back to the v1.4.0 program if the driver rejects the new one. Keep the Original switch, RT, Native / DLAA and frame generation options.
+- Add off-screen comparisons for fine reflections, partial shoreline tiles, moving surfaces and GPU time at two Ultra Quality input sizes.
 
 ## v1.4.0 Weather & Image Clarity
 
