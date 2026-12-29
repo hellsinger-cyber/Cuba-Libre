@@ -49,8 +49,18 @@ fn compare(gpu: &Gpu, size: [u32; 2], old: usize, timed: bool, pixel: impl Fn(u3
 
 /// Share input, RCAS strength and layout transitions. Only RAIN uses the fourth constant.
 fn compare_pair(
-    gpu: &Gpu, size @ [width, height]: [u32; 2], programs: [usize; 2], rain: f32, timed: bool, pixel: impl Fn(u32, u32) -> Pixel,
+    gpu: &Gpu, size: [u32; 2], programs: [usize; 2], rain: f32, timed: bool, pixel: impl Fn(u32, u32) -> Pixel,
 ) -> [Vec<Pixel>; 2] {
+    compare_programs(gpu, size, programs, rain, timed, false, pixel)
+}
+
+/// When `baseline` is set, the left-hand pass uses v1.3.0 bytecode.
+/// Use the same dimensions, group count, constants and transitions for both.
+fn compare_programs(
+    gpu: &Gpu, [width, height]: [u32; 2], programs: [usize; 2], rain: f32, timed: bool,
+    baseline: bool, pixel: impl Fn(u32, u32) -> Pixel,
+) -> [Vec<Pixel>; 2] {
+    let size = [width, height];
     let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let pitch = (width * 8).next_multiple_of(256);
     let len = (pitch * height) as usize;
@@ -73,7 +83,15 @@ fn compare_pair(
         if n == RAIN { c[3] = rain.to_bits(); }
         c
     });
-    let mut passes = programs.map(|n| Pass::new(&gpu.device, PROGRAMS[n], 4, 1, 1).unwrap());
+    let mut code = programs.map(|n| PROGRAMS[n]);
+    if baseline {
+        code[0] = match programs[0] {
+            DAY => include_bytes!("../../shaders/rcas_hdr_day12.dxbc"),
+            RAIN => include_bytes!("../../shaders/rcas_hdr_rain13.dxbc"),
+            _ => panic!("missing baseline"),
+        };
+    }
+    let mut passes = code.map(|bytes| Pass::new(&gpu.device, bytes, 4, 1, 1).unwrap());
     let mut dispatch = |list: &ID3D12GraphicsCommandList7, i: usize| {
         turn(list, &from, Is::Home, Is::Read);
         turn(list, &to[i], Is::Home, Is::Written);
@@ -82,7 +100,12 @@ fn compare_pair(
         turn(list, &from, Is::Read, Is::Home);
     };
     if timed {
-        let labels = if programs[1] == RAIN { ["v1.2", "v1.3"] } else { ["v1.1", "v1.2"] };
+        let labels = match (baseline, programs[1]) {
+            (true, RAIN) => ["rain13", "rain14"],
+            (true, DAY) => ["dry13", "dry14"],
+            (_, RAIN) => ["day14", "rain14"],
+            _ => ["wide", "day14"],
+        };
         measure(gpu, size, labels, dispatch);
     } else {
         gpu.run(|list| {
@@ -288,4 +311,95 @@ fn v13_wet_road_small_clusters_keep_markings_and_glints() {
     }
     assert_eq!(count, 8);
     println!("HDR wet cluster across tile edge input=0x3666 DAY={:#x} RAIN={:#x}", base[7*35+15][0], wet[7*35+15][0]);
+}
+
+fn v14_pattern(x: u32, y: u32) -> Pixel {
+    let v = match (x % 48, y % 24) {
+        (15..=16, 7..=8) | (4..=5, 3..=4) => 0x3900, // pale spray, seam and interior
+        (20..=21, 7..=8) => 0x3666,                  // dark spray
+        (2, 12) => 0x3900,                           // isolated peak
+        (7, 12) => 0x3666,                           // isolated valley
+        (12, 12) => 0x4800,                          // glint
+        (15..=16, 17..=18) => 0x4800,                // headlight
+        (27, _) => 0x3900,                           // thin road marking
+        (31, _) => 0x3666,                           // cable
+        (x, y) if x >= 34 && x - 34 == y => 0x3900, // diagonal rain streak
+        (36..=47, 17..=22) => 0x3600 + 64 * (x % 48 - 36) as u16,
+        _ => HALF,
+    };
+    [v, v, v, 0x3000 + (y % 24 * 48 + x % 48) as u16]
+}
+
+#[test]
+fn v14_bright_plumes_fade_gradually_without_blurring_lines() {
+    let gpu = Gpu::get().expect("D3D12 for bright spray");
+    let pair = |wet| compare_pair(&gpu, [48, 24], [DAY, RAIN], wet, false, v14_pattern);
+    let [base, dry] = pair(0.0);
+    let [_, damp] = pair(0.5);
+    let [_, wet] = pair(1.0);
+    let [prior, _] = compare_programs(&gpu, [48, 24], [RAIN; 2], 1.0, false, true, v14_pattern);
+    let mut treated = 0;
+    for y in 0usize..24 {
+        for x in 0usize..48 {
+            let at = y * 48 + x;
+            let (a, b, c) = (base[at][0], damp[at][0], wet[at][0]);
+            assert!(a.abs_diff(dry[at][0]) <= 1);
+            match (x, y) {
+                (15..=16, 7..=8) | (4..=5, 3..=4) => {
+                    assert!(a > b && b > c && c < 0x3900 && c > HALF, "plume {x},{y} {a:#x}/{b:#x}/{c:#x}");
+                    treated += 1;
+                }
+                (20..=21, 7..=8) | (7, 12) => assert!(a < b && b < c && c < HALF),
+                // The two flanks of a thin diagonal are dark corners in the
+                // five-tap cross. They already respond to the v1.3 rain gate.
+                (33..=47, 0..=14) if x.abs_diff(y + 34) == 1 => {
+                    assert!(prior[at][0].abs_diff(c) <= 1, "streak flank {x},{y}");
+                }
+                (36..=47, 17 | 22) if x == 36 || x == 47 => {
+                    assert!(a.abs_diff(c) < 70, "ramp end at {x},{y}");
+                }
+                _ => assert!(a.abs_diff(c) <= 1, "detail at {x},{y} {a:#x}/{c:#x}"),
+            }
+        }
+    }
+    assert_eq!(treated, 8);
+    let i = 7 * 48 + 15;
+    println!("Plume 0x3900 dry={:#x} half={:#x} wet={:#x}", base[i][0], damp[i][0], wet[i][0]);
+}
+
+#[test]
+fn v14_clarity_softens_only_the_boost_on_isolated_samples() {
+    let gpu = Gpu::get().expect("D3D12 for image clarity");
+    for program in [DAY, RAIN] {
+        let [old, new] = compare_programs(&gpu, [48, 24], [program; 2], 1.0, false, true, v14_pattern);
+        for (x, y) in [(12, 12), (15, 17), (27, 8), (31, 8), (40, 20), (41, 20)] {
+            let i = y * 48 + x;
+            assert!(old[i][0].abs_diff(new[i][0]) <= 1, "detail {x},{y}");
+        }
+        let p = 12 * 48 + 2;
+        let v = 12 * 48 + 7;
+        let b = 7 * 48 + 15;
+        println!("program={program} peak={:#x}->{:#x} valley={:#x}->{:#x} plume={:#x}->{:#x}",
+            old[p][0], new[p][0], old[v][0], new[v][0], old[b][0], new[b][0]);
+        assert!(old[p][0] > new[p][0] && new[p][0] >= 0x3900);
+        if program == DAY {
+            assert!(old[v][0] < new[v][0] && new[v][0] <= 0x3666);
+            assert!(old[b][0].abs_diff(new[b][0]) <= 1);
+        } else {
+            assert!(new[b][0] < old[b][0] && new[b][0] > HALF);
+        }
+    }
+}
+
+#[test]
+#[ignore = "dedicated D3D12 timing, no game"]
+fn v14_gpu_cost() {
+    let gpu = Gpu::get().expect("D3D12 timestamps");
+    for size in [[1920, 1080], [2560, 1440]] {
+        for program in [DAY, RAIN] {
+            let [old, new] = compare_programs(&gpu, size, [program; 2], 1.0, true, true, v14_pattern);
+            let i = if program == RAIN { 7 * size[0] + 15 } else { 12 * size[0] + 2 } as usize;
+            assert!(old[i][0] > new[i][0]);
+        }
+    }
 }

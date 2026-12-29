@@ -123,14 +123,24 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     // A continuous edge has at least one neighbour as bright as the centre.
     float highest = max(max(bL, dL), max(fL, hL));
     float lowest = min(min(bL, dL), min(fL, hL));
-    float isolated = saturate((eL - highest - 0.008) * rcp(0.030 + (highest - lowest)));
+#if defined(CUBA_CLARITY) && defined(CUBA_DAYLIGHT_EDGES)
+    // Under UQ, faint subpixel peaks can change contrast between frames.
+    // Reuse both existing RCAS gates. Continuous lines have a matching tap
+    // and ramps straddle the centre, so neither loses its sharpening here.
+    const float noiseFloor = 0.0025;
+    const float noiseSpan = 0.022;
+#else
+    const float noiseFloor = 0.008;
+    const float noiseSpan = 0.030;
+#endif
+    float isolated = saturate((eL - highest - noiseFloor) * rcp(noiseSpan + (highest - lowest)));
     nz *= 1.0 - 0.875 * isolated;
 #if defined(TEQUILA_R16_LIGHT)
     // Only attenuate *added* contrast, never blur the underlying DLSS image.
     // The extrema are in log-compressed HDR space. Limit opposite halos
     // around intense lights and dark outliers inside a shadow. Ordinary
     // midtone edges and constant surfaces keep the R15 sharpening.
-    float valley = saturate((lowest - eL - 0.008) * rcp(0.030 + highest - lowest));
+    float valley = saturate((lowest - eL - noiseFloor) * rcp(noiseSpan + highest - lowest));
     float jump = saturate((maxL - minL - 0.075) * 8.0);
     float dark = saturate((0.145 - eL) * 10.0);
     float light = saturate((eL - 0.31) * 8.0);
@@ -160,11 +170,15 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     // RCAS limit: 0.25 - 1/16 = 0.1875.
     float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
 #if defined(CUBA_RAIN_FIDELITY) && defined(CUBA_DAYLIGHT_EDGES)
-    // The title gives us no road-material ID here. Look for an isolated
-    // dark sample or a dark corner with a step on BOTH axes (e.g. 2x2
-    // spray). A slope or a brighter centre loses confidence. Reject broad
-    // contrast, pure black and strong light, including glints and streaks.
+    // No material ID. Retain the single dark speckle rule, but never
+    // turn an isolated bright glint or a one-pixel rain streak into blur.
+#if defined(CUBA_CLARITY)
+    // Symmetric corners: the larger excursion can be either a pale plume
+    // or a dark block. Two perpendicular steps must beat the local ramp.
+    float cluster = min(crossStep - 2.0 * ramp, (maxL - minL) - 3.0 * ramp);
+#else
     float cluster = min(crossStep, maxL - eL) - 2.0 * (eL - minL);
+#endif
     float drop = saturate((max(lowest - eL, cluster) - 0.003) * 64.0);
     float tones = saturate(min(min(eL - 0.025, 0.30 - eL), 0.115 - (maxL - minL)) * 24.0);
     float wet = saturate(asfloat(g_pad)) * drop * tones;

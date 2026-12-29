@@ -63,10 +63,10 @@ const PROGRAMS: [&[u8]; 13] = [
     include_bytes!("../../shaders/rcas_hdr_light16.dxbc"),
     // Same as LIGHT with /D TEQUILA_R17_WIDE=1 /Fo rcas_hdr_light17.dxbc
     include_bytes!("../../shaders/rcas_hdr_light17.dxbc"),
-    // Same command as WIDE with /D CUBA_DAYLIGHT_EDGES=1 /Fo rcas_hdr_day12.dxbc
-    include_bytes!("../../shaders/rcas_hdr_day12.dxbc"),
-    // Same command as DAY with /D CUBA_RAIN_FIDELITY=1 /Fo rcas_hdr_rain13.dxbc
-    include_bytes!("../../shaders/rcas_hdr_rain13.dxbc"),
+    // As WIDE with /D CUBA_DAYLIGHT_EDGES=1 /D CUBA_CLARITY=1 /Fo rcas_hdr_day14.dxbc
+    include_bytes!("../../shaders/rcas_hdr_day14.dxbc"),
+    // Same command as DAY with /D CUBA_RAIN_FIDELITY=1 /Fo rcas_hdr_rain14.dxbc
+    include_bytes!("../../shaders/rcas_hdr_rain14.dxbc"),
 ];
 
 /// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).
@@ -84,7 +84,7 @@ const DAY: usize = 11;
 const RAIN: usize = 12;
 
 /// Only the known Daylight path uses the 16x8 rain shader. The actual
-/// output is always v1.2 for dry weather, DLAA, RR, or an unavailable PSO.
+/// dry Daylight pass stays active without rain. DLAA and RR keep their own routes.
 fn wet_program(program: usize, amount: f32, ready: bool) -> (usize, f32) {
     if program == DAY && ready && amount.is_finite() && amount > 0.0 {
         (RAIN, amount.min(1.0))
@@ -297,7 +297,7 @@ impl All {
                         Ok(pass) => self.passes[RAIN] = Some(pass),
                         Err(why) => {
                             self.rain_failed = true;
-                            tracing::warn!("Cuba Libre 1.3: wet PSO unavailable, keeping Daylight edges: {why}");
+                            tracing::warn!("Cuba Libre 1.4: wet PSO unavailable, keeping Daylight edges: {why}");
                         }
                     }
                 }
@@ -397,10 +397,10 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], groups_for(kind, which, size));
         if all.said.replace((which, size)) != Some((which, size)) {
             if which == RAIN {
-                tracing::info!("Cuba Libre 1.3: Rain Fidelity active with Daylight edges, {}x{}, wet_strength={wet:.3}", size[0], size[1]);
+                tracing::info!("Cuba Libre 1.4: Rain Fidelity active with Daylight edges, {}x{}, wet_strength={wet:.3}", size[0], size[1]);
             }
             if which == DAY {
-                tracing::info!("Cuba Libre 1.2: Daylight edges active, DLSS Ultra Quality {}x{}, HDR RCAS 16x8", size[0], size[1]);
+                tracing::info!("Cuba Libre 1.4: Daylight edges active with Image Clarity, DLSS Ultra Quality {}x{}, HDR RCAS 16x8", size[0], size[1]);
             }
             if which == PEAKS { tracing::info!("Private R21: RCAS isolated highlight guard active"); }
             if which == WIDE { tracing::info!("Private R21: 1080p Ultra Quality HDR shadow and light guard active (16x8)"); }
