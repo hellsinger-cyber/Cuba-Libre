@@ -387,7 +387,7 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
-  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.3.0 uses the Native PC renderer.' }
+  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v1.4.0 uses the Native PC renderer.' }
   // (First: with the native engine nothing else brings such a row to life.)
   if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
 
@@ -1683,7 +1683,7 @@ function renderQuickGraphicsInner(): string {
         </div>
       </div>
       ${visualSwitch('rainFidelity', 'Rain Fidelity',
-        'Test falling rain and wet edges during supported showers. Switch off for v1.2 behavior. Applies at launch.', native)}
+        'Boosts rain during showers and fades the boost as skies clear. Daylight edges also softens spray speckles. Applies at launch.', native)}
       ${row(
         'Light & shadows',
         'Smooth protects dark edges and highlights. High also raises eligible lighting and shadow defaults. Applies at launch.',
@@ -1704,7 +1704,7 @@ function renderQuickGraphicsInner(): string {
         </div>
       </div>
       ${visualSwitch('daylightEdges', 'Daylight edges',
-        'Reduces sharpening on stair-step edges. Smooth or High with DLSS Ultra Quality and HDR RCAS at 1080p or 1440p.', dayEligible)}
+        'Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Ultra Quality and HDR RCAS at 1080p or 1440p.', dayEligible)}
       ${visualSwitch('distanceShadows', 'Sun shadow distance (test)',
         'Tightens mid-distance filtering with Smooth or High. May harden shadow edges. Applies at launch.', lighting)}
       <div class="quick-item">
@@ -5952,7 +5952,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v1.3.0 · Rain Fidelity</span>
+                    <span class="cuba-edition" data-no-i18n>v1.4.0 · Weather &amp; Image Clarity</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>

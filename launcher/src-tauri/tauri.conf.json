@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Cuba Libre",
-  "version": "1.3.0",
-  "identifier": "app.cubalibre.launcher.v130",
+  "version": "1.4.0",
+  "identifier": "app.cubalibre.launcher.v140",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [{
       "label": "main",
       "create": false,
-      "title": "Cuba Libre v1.3.0 Rain Fidelity",
+      "title": "Cuba Libre v1.4.0 Weather & Image Clarity",
       "decorations": false,
       "center": true,
       "width": 1280,
