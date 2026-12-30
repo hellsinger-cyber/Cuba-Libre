@@ -1744,6 +1744,38 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
 }
 
 #[test]
+fn v23_wide_graphics_material_uploads_match_across_draws_and_dispatches() {
+    // Same sequence for both caches. Every returned address must refer to
+    // the same frame and full material, including the last word.
+    fn replay(slots: usize) -> usize {
+        let mut hints = [0; 16];
+        let mut cache = vec![WideUpload::default(); slots];
+        let mut uploaded = Vec::new();
+        for frame in 1..=4 {
+            for _ in 0..6 {
+                for n in 0..160u32 {
+                    let mut words = [42; 48];
+                    words[47] = n;
+                    match UploadHints::find(&mut hints, &cache, frame, &words) {
+                        Ok(offset) => assert_eq!(uploaded[offset as usize], (frame, words)),
+                        Err(index) => {
+                            cache[index].remember(frame, uploaded.len() as u64, &words);
+                            uploaded.push((frame, words));
+                        }
+                    }
+                }
+            }
+        }
+        uploaded.len()
+    }
+    assert_eq!(wide_capacity(true), WIDE_BUCKETS);
+    let old = replay(WIDE_BUCKETS);
+    let new = replay(GRAPHICS_WIDE_BUCKETS);
+    println!("v23 synthetic 3840 material tables: old_writes={old} new_writes={new}");
+    assert!(new >= 4 * 160 && new < old);
+}
+
+#[test]
 fn short_and_wide_hints_remain_independent_for_aliasing_lengths() {
     let mut hints = UploadHints::default();
     let mut short = vec![Upload::default(); UPLOAD_BUCKETS];
@@ -1782,6 +1814,7 @@ fn upload_hints_match_full_lookup_under_eviction_and_length_aliases() {
     }
     replay::<SHORT_TABLE>(UPLOAD_BUCKETS);
     replay::<WIDE_TABLE>(WIDE_BUCKETS);
+    replay::<WIDE_TABLE>(GRAPHICS_WIDE_BUCKETS);
     replay::<64>(2);
 }
 

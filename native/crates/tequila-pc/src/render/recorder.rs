@@ -320,6 +320,9 @@ counts! {
     /// Those whose words were in the tables' buffer already, and how many that spared.
     tables_reused,
     words_reused,
+    gfx_wide_hit,
+    gfx_wide_written,
+    gfx_wide_saved_bytes,
     /// The same for a program's words behind a constant view.
     spills_reused,
     /// Tables the engine has made itself, bound anew.
@@ -579,7 +582,7 @@ impl Renderer {
         ) + &format!(
             "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy) R14 descending_merges={}\
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
-             ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}",
+             ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -591,7 +594,8 @@ impl Renderer {
             n(&c.dxr_tail_reused),
             n(&c.dxr_tail_kept),
             n(&c.band_merges),
-            n(&c.avoided_scans)
+            n(&c.avoided_scans),
+            wide_capacity(false), n(&c.gfx_wide_hit), n(&c.gfx_wide_written), n(&c.gfx_wide_saved_bytes),
         ) + &self.shelf.line()
     }
 }
@@ -684,10 +688,22 @@ struct Table {
 /// Keep a CPU copy: the upload buffer is write-combined, never read it back here.
 const SHORT_TABLE: usize = 16;
 const UPLOAD_BUCKETS: usize = 256;
-// Keep larger material tables out of the hot short-table cache. A separate
-// 16 KiB of word storage covers 64 tables of up to 256 bytes each.
+// Keep larger material tables separate and the compute-only cache small.
+// Graphics lists can alternate
+// many materials and compute passes before returning to the same table.
 const WIDE_TABLE: usize = 64;
 const WIDE_BUCKETS: usize = 64;
+const GRAPHICS_WIDE_BUCKETS: usize = 256;
+const _: () = assert!(GRAPHICS_WIDE_BUCKETS <= UPLOAD_BUCKETS && GRAPHICS_WIDE_BUCKETS <= u8::MAX as usize + 1);
+
+fn wide_capacity(compute_queue: bool) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !compute_queue && reuses() && *ON.get_or_init(|| super::dlss_inputs::says("CUBA_V23_TABLES")) {
+        GRAPHICS_WIDE_BUCKETS
+    } else {
+        WIDE_BUCKETS
+    }
+}
 
 // Keep the 256-byte aligned CBV arena separate from the 16-byte aligned tables.
 // Both refer to immutable slices in the current frame's pieces.
@@ -1007,7 +1023,7 @@ impl Recorder {
             tables: Default::default(),
             table_scratch: Vec::new(),
             uploads: vec![Upload::default(); UPLOAD_BUCKETS].into_boxed_slice(),
-            wide_uploads: vec![WideUpload::default(); WIDE_BUCKETS].into_boxed_slice(),
+            wide_uploads: vec![WideUpload::default(); wide_capacity(compute_queue)].into_boxed_slice(),
             spills: vec![Spill::default(); SPILL_BUCKETS].into_boxed_slice(),
             upload_hints: UploadHints::default(),
             stamps: 0,
@@ -2906,12 +2922,19 @@ impl Recorder {
             let at = if let Some(Ok(at)) = lookup {
                 self.tally.tables_reused += 1;
                 self.tally.words_reused += u64::from(count);
+                if wide && !self.compute_queue {
+                    self.tally.gfx_wide_hit += 1;
+                    self.tally.gfx_wide_saved_bytes += u64::from(count) * 4;
+                }
                 at
             } else {
                 let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
                 std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
                 match lookup {
-                    Some(Err(b)) if wide => self.wide_uploads[b].remember(self.frame, at, &words),
+                    Some(Err(b)) if wide => {
+                        if !self.compute_queue { self.tally.gfx_wide_written += 1; }
+                        self.wide_uploads[b].remember(self.frame, at, &words);
+                    }
                     Some(Err(b)) => self.uploads[b].remember(self.frame, at, &words),
                     _ => {}
                 }
