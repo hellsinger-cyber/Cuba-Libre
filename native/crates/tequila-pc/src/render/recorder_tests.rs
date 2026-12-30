@@ -1790,6 +1790,52 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
 }
 
 #[test]
+fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
+    use super::super::plan::TableView;
+    let Some(mut d) = Desk::new("v29-srv-slices", &[], &[]) else { return };
+    persistent(&d);
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(3, &[], &[], &[]), TABLE_A);
+    let make = |entries: &[u32]| Run {
+        param: 0,
+        count: entries.len() as u32,
+        views: entries.iter().enumerate().map(|(i, &entry)| (i as u32, TableView {
+            shift_index: i as u8, slot: TABLE_A, entry, shape: 11,
+        })).collect(),
+    };
+    let runs = [make(&[0, 1, 2]), make(&[0, 1]), make(&[1, 2]), make(&[0, 2])];
+    // SAFETY: this test owns the context and every persistent raw view.
+    // The target keys are used only for the shape check, never dereferenced.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.targets_of = Some(([1; 9], 6));
+    let t = &mut d.rec.tables[0][0];
+    t.run = NONE;
+    t.stamp = 1;
+    t.cells = [7, 21, 8].map(|slot| Cell { slot, ..EMPTY }).to_vec();
+    let shifts = [7, 21, 8].map(|slot| d.r.views.shift(slot));
+    let enabled = d.rec.slice_reuse && d.rec.open.as_ref().unwrap().touch.is_none();
+    let mut results = Vec::new();
+    for run in &runs {
+        // SAFETY: all requested entries refer to the table above.
+        results.push(unsafe { d.rec.run(0, &roots, run, &[], false) });
+    }
+    assert_eq!(results[1].1, shifts[0] | shifts[1] << 2);
+    assert_eq!(results[2].1, shifts[1] | shifts[2] << 2);
+    assert_eq!(results[3].1, shifts[0] | shifts[2] << 2);
+    let first = results[0].0;
+    assert_eq!(results[1].0 == first, enabled);
+    assert_eq!(results[2].0 == first + 1, enabled);
+    assert!(results[3].0 >= first + 3);
+    assert_eq!(d.rec.tally.draw_slice_hits, if enabled { 2 } else { 0 });
+    assert_eq!(d.rec.tally.draw_slice_slots, if enabled { 4 } else { 0 });
+    assert_eq!(d.rec.tally.runs, if enabled { 2 } else { 4 });
+    println!("v29 device SRV slices enabled={enabled} copies={} slots_saved={}", d.rec.tally.runs, d.rec.tally.draw_slice_slots);
+    d.rec.targets_of = None;
+    d.rec.end();
+    d.quiet();
+}
+
+#[test]
 fn v23_wide_graphics_material_uploads_match_across_draws_and_dispatches() {
     // Same sequence for both caches. Every returned address must refer to
     // the same frame and full material, including the last word.

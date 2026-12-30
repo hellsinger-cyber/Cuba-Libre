@@ -296,6 +296,9 @@ counts! {
     colour_checks,
     colour_skipped,
     draw_table_retained,
+    draw_slice_checks,
+    draw_slice_hits,
+    draw_slice_slots,
     draw_table_empty,
     draw_target_walks_saved,
     scissor_reused,
@@ -592,7 +595,7 @@ impl Renderer {
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
              ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
              ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={}\
-             ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={}",
+             ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={} ; v29_slice_checks={} v29_slice_hits={} v29_slice_slots={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -609,6 +612,7 @@ impl Renderer {
             n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved),
             n(&c.colour_checks), n(&c.colour_skipped),
             n(&c.draw_table_empty), n(&c.draw_table_retained), n(&c.draw_target_walks_saved),
+            n(&c.draw_slice_checks), n(&c.draw_slice_hits), n(&c.draw_slice_slots),
         ) + &self.shelf.line()
     }
 }
@@ -972,6 +976,84 @@ impl Fixed {
     }
 }
 
+/// Recent immutable SRV copies for the six-colour graphics path. A smaller
+/// contiguous table may name the matching end of a larger copy on this list.
+/// The frame-wide map still handles all exact hits first.
+#[derive(Default)]
+struct DrawSlices {
+    rows: [(u32, usize, [u32; 16]); 4],
+    next: usize,
+}
+
+impl DrawSlices {
+    fn clear(&mut self) {
+        for (_, len, _) in &mut self.rows { *len = 0; }
+        self.next = 0;
+    }
+
+    fn eligible(from: &[u32], targets: &Option<([usize; 9], u32)>) -> bool {
+        matches!(targets, Some((views, 6)) if views[8] != 0)
+            && (2..=16).contains(&from.len()) && from.iter().all(|&slot| slot <= NULL)
+    }
+
+    fn remember(&mut self, from: &[u32], first: u32) {
+        if !(3..=16).contains(&from.len()) { return; }
+        let row = &mut self.rows[self.next];
+        row.2[..from.len()].copy_from_slice(from);
+        row.0 = first;
+        row.1 = from.len();
+        self.next = (self.next + 1) % self.rows.len();
+    }
+
+    fn find(&self, from: &[u32]) -> Option<u32> {
+        if !(2..16).contains(&from.len()) { return None; }
+        for &(first, len, ref data) in &self.rows {
+            if len <= from.len() { continue; }
+            let copy = &data[..len];
+            if copy.starts_with(from) { return Some(first); }
+            if copy.ends_with(from) { return Some(first + (len - from.len()) as u32); }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod draw_slice_tests {
+    use super::{DrawSlices, NULL};
+
+    #[test]
+    fn v29_srv_slices_compare_all_slots_and_keep_offsets() {
+        let mut saved = DrawSlices::default();
+        saved.remember(&[8, 41, NULL, 7, 94], 810_000);
+        assert_eq!(saved.find(&[8, 41, NULL]), Some(810_000));
+        assert_eq!(saved.find(&[NULL, 7, 94]), Some(810_002));
+        assert_eq!(saved.find(&[8, 40, NULL]), None);
+        assert_eq!(saved.find(&[NULL, 8, 94]), None);
+        assert_eq!(saved.find(&[41, 8]), None);
+        assert_eq!(saved.find(&[8]), None);
+        assert_eq!(saved.find(&[8, 41, NULL, 7, 94]), None);
+        saved.clear();
+        assert_eq!(saved.find(&[8, 41]), None);
+    }
+
+    #[test]
+    fn v29_srv_slices_exclude_temp_slots_and_other_shapes() {
+        let mut targets = [0; 9];
+        assert!(!DrawSlices::eligible(&[1, 21], &Some((targets, 6))));
+        targets[8] = 9;
+        let six = Some((targets, 6));
+        assert!(DrawSlices::eligible(&[10, NULL], &six));
+        assert!(!DrawSlices::eligible(&[1, NULL + 6], &six));
+        assert!(!DrawSlices::eligible(&[1; 17], &six));
+        assert!(!DrawSlices::eligible(&[1, 21], &Some((targets, 5))));
+        assert!(!DrawSlices::eligible(&[1, 21], &None));
+        let mut saved = DrawSlices::default();
+        for n in 0..5 { saved.remember(&[n, 11, 99], 820_000 + n * 3); }
+        assert_eq!(saved.find(&[0, 11]), None);
+        assert_eq!(saved.find(&[4, 11]), Some(820_012));
+    }
+}
+
 /// See the module.
 pub(crate) struct Recorder {
     r: Arc<Renderer>,
@@ -1006,6 +1088,8 @@ pub(crate) struct Recorder {
     draw_setup: bool,
     colour_reuse: bool,
     draw_reuse: bool,
+    slice_reuse: bool,
+    draw_slices: DrawSlices,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
     targets: Targets,
@@ -1109,6 +1193,8 @@ impl Recorder {
             draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
             draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
+            slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
+            draw_slices: DrawSlices::default(),
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
@@ -1259,6 +1345,7 @@ impl Recorder {
         self.state = 0;
         self.targets_of = None;
         self.runs.clear();
+        self.draw_slices.clear();
         self.beside.clear();
         self.longer.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -1700,7 +1787,7 @@ impl Recorder {
                 return;
             }
             let (made, quad) = made;
-            self.mark_draw();
+            self.mark_draw(&work);
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
@@ -1985,7 +2072,7 @@ impl Recorder {
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
-    fn mark_draw(&mut self) {
+    fn mark_draw(&mut self, work: &Work) {
         if crash::on() {
             let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
             self.crumb(|| format!("draw {names}"));
@@ -1998,11 +2085,12 @@ impl Recorder {
                 if open.marks.len() == 3 {
                     let program = self.program.as_ref().map(|(_, p)| p);
                     let [_, vertex, pixel] = program.map_or([None; 3], |p| p.hashes());
-                    clock::focus_draw(&mut open.marks, program.and_then(|p| p.mesh()), vertex, pixel);
+                    let mesh = program.and_then(|p| p.mesh());
+                    clock::focus_draw(&mut open.marks, mesh, vertex, pixel);
                     let (colours, depth) = self.targets_of.as_ref()
                         .map_or((0, false), |(views, count)| (*count, views[8] != 0));
                     clock::focus_targets(&mut open.marks, colours != 0, depth);
-                    if colours != 0 { clock.focus_colour(open, colours, depth, self.bound.first()); }
+                    if colours != 0 { clock.focus_colour(open, colours, depth, self.bound.first(), work, mesh, pixel); }
                 }
                 return;
             }
@@ -3301,6 +3389,22 @@ impl Recorder {
                 self.runs.insert(key, (first, shifts));
                 return (first, shifts);
             }
+            // No UAVs, mutable tracking copies or temporary descriptor sources.
+            // Every wait and raw shift above is still performed. A miss or a
+            // changed texture generation uses the original copy path.
+            let slices = self.slice_reuse && n == 0 && !unordered
+                && DrawSlices::eligible(from, &self.targets_of)
+                && self.open.as_ref().is_some_and(|o| o.touch.is_none())
+                && r.views.went() == self.went;
+            if slices {
+                self.tally.draw_slice_checks += 1;
+                if let Some(first) = self.draw_slices.find(from) {
+                    self.tally.draw_slice_hits += 1;
+                    self.tally.draw_slice_slots += from.len() as u64;
+                    self.runs.insert(key, (first, shifts));
+                    return (first, shifts);
+                }
+            }
             let first = self.ring_slots(run.count);
             // Only a new graphics table. All texture waits, lookups, shifts
             // and substitutions above have already completed.
@@ -3318,6 +3422,7 @@ impl Recorder {
             }
             self.tally.runs += 1;
             self.copies.insert((&*from).into(), first);
+            if slices { self.draw_slices.remember(from, first); }
             self.runs.insert(key, (first, shifts));
             (first, shifts)
         }
