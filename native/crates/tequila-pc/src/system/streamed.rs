@@ -6,7 +6,7 @@
 //!
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -144,30 +144,58 @@ impl Free {
     }
 }
 
-/// The pages that came back and still have their memory.
+/// One return to the pool. Reusing the middle can leave several pieces of the same age.
+#[derive(Clone, Copy, Default)]
+struct KeptRange {
+    first: u32,
+    count: u32,
+    left: u32,
+    prev: u32,
+    next: u32,
+}
+
+/// The pages that came back and still have their memory. A page belongs to its latest
+/// return only. Unlink empty returns immediately, even when the pool is below budget.
 struct Kept {
-    is: Box<[u64]>,
+    /// Index into ranges, or zero for a page outside the cache.
+    owner: Box<[u32]>,
+    /// Slot zero anchors the FIFO. Its next is the oldest return and its prev the newest.
+    ranges: Vec<KeptRange>,
+    /// Vacant slots are linked by next, separately from the FIFO.
+    vacant: u32,
     pages: u32,
-    /// As they came. (What is no longer kept stays in here until its turn comes.)
-    order: VecDeque<(u32, u32)>,
     most: u32,
 }
 
 impl Kept {
     fn new(pages: u32, most: u32) -> Kept {
-        Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), most }
+        // Every nonempty return owns at least one page. Allow the anchor and one
+        // additional return while evicting, without allocating in the pool lock.
+        let mut ranges = Vec::with_capacity(pages.min(most) as usize + 2);
+        ranges.push(KeptRange::default());
+        Kept { owner: vec![0; pages as usize].into(), ranges, vacant: 0, pages: 0, most }
     }
 
-    fn has(&self, page: u32) -> bool {
-        self.is[(page / 64) as usize] & 1 << (page % 64) != 0
+    fn unlink(&mut self, id: u32) {
+        debug_assert_ne!(id, 0);
+        let range = self.ranges[id as usize];
+        self.ranges[range.prev as usize].next = range.next;
+        self.ranges[range.next as usize].prev = range.prev;
+        self.ranges[id as usize].next = self.vacant;
+        self.vacant = id;
     }
 
     /// `pages` from `page` on are in use again. Whether all of them have memory.
     fn take(&mut self, page: u32, pages: u32) -> bool {
         let mut had = 0;
         for p in page..page + pages {
-            if self.has(p) {
-                self.is[(p / 64) as usize] &= !(1 << (p % 64));
+            let id = std::mem::take(&mut self.owner[p as usize]);
+            if id != 0 {
+                let range = &mut self.ranges[id as usize];
+                range.left -= 1;
+                if range.left == 0 {
+                    self.unlink(id);
+                }
                 had += 1;
             }
         }
@@ -177,18 +205,33 @@ impl Kept {
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
     fn give(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
-        for p in page..page + pages {
-            self.is[(p / 64) as usize] |= 1 << (p % 64);
+        if pages == 0 {
+            return;
         }
+        let id = if self.vacant == 0 {
+            self.ranges.push(KeptRange::default());
+            (self.ranges.len() - 1) as u32
+        } else {
+            let id = self.vacant;
+            self.vacant = self.ranges[id as usize].next;
+            id
+        };
+        let prev = self.ranges[0].prev;
+        self.ranges[id as usize] = KeptRange { first: page, count: pages, left: pages, prev, next: 0 };
+        self.ranges[prev as usize].next = id;
+        self.ranges[0].prev = id;
+        let owners = &mut self.owner[page as usize..(page + pages) as usize];
+        debug_assert!(owners.iter().all(|&owner| owner == 0));
+        owners.fill(id);
         self.pages += pages;
-        self.order.push_back((page, pages));
         while self.pages > self.most {
-            let Some((from, n)) = self.order.pop_front() else { return };
+            let oldest = self.ranges[0].next;
+            let KeptRange { first: from, count: n, left, .. } = self.ranges[oldest as usize];
+            self.pages -= left;
             let mut run = 0;
             for p in from..from + n {
-                if self.has(p) {
-                    self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                    self.pages -= 1;
+                if self.owner[p as usize] == oldest {
+                    self.owner[p as usize] = 0;
                     run += 1;
                 } else if run != 0 {
                     gone(p - run, run);
@@ -198,8 +241,42 @@ impl Kept {
             if run != 0 {
                 gone(from + n - run, run);
             }
+            self.unlink(oldest);
         }
     }
+}
+
+#[test]
+fn v23_returned_pages_are_newer_than_both_halves_of_the_old_return() {
+    let mut kept = Kept::new(32, 6);
+    let mut gone = Vec::new();
+    let mut give = |kept: &mut Kept, at, n| kept.give(at, n, |a, b| gone.push((a, b)));
+    give(&mut kept, 0, 4);
+    give(&mut kept, 8, 2);
+    assert!(kept.take(1, 2));
+    give(&mut kept, 1, 2);
+    give(&mut kept, 16, 3);
+    assert_eq!(gone, [(0, 1), (3, 1), (8, 2)]);
+    assert!(kept.take(1, 2) && kept.take(16, 3));
+    assert_eq!(kept.pages, 0);
+}
+
+#[test]
+fn v23_streaming_churn_unlinks_and_recycles_the_middle_return() {
+    let mut kept = Kept::new(16, 3);
+    for p in [0, 1, 2] {
+        kept.give(p, 1, |_, _| panic!("under budget"));
+    }
+    for _ in 0..50_000 {
+        assert!(kept.take(1, 1));
+        kept.give(1, 1, |_, _| panic!("under budget"));
+    }
+    assert_eq!(kept.ranges.len(), 4);
+    let mut gone = Vec::new();
+    kept.give(3, 2, |p, n| gone.push((p, n)));
+    assert_eq!(gone, [(0, 1), (2, 1)]);
+    assert!(kept.take(1, 1) && kept.take(3, 2));
+    assert_eq!((kept.ranges[0].next, kept.ranges[0].prev), (0, 0));
 }
 
 /// The longest run of free slots in a page.
