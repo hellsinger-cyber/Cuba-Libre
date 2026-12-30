@@ -49,6 +49,7 @@ pub(super) const DISPATCH: u64 = 1 << 5;
 const TRANSFER: u64 = 1 << 6;
 const STRUCTURE_WORK: u64 = 1 << 7;
 const TRACES: u64 = 1 << 8;
+const DISPATCH_TAGGED: u64 = 1 << 15;
 
 #[inline]
 fn compact_bit(kind: u64) -> u64 {
@@ -86,8 +87,67 @@ fn gfx_group(mask: u64) -> usize {
 // and is never used to change rendering or attribute the time to one shader.
 #[inline]
 fn dispatch_tag(mark: &mut u64, hash: Option<u64>) {
-    if *mark & (1 << 15) == 0 && let Some(h) = hash {
-        *mark |= (h << 16) | (1 << 15);
+    if *mark & DISPATCH_TAGGED == 0 && let Some(h) = hash {
+        *mark |= (h << 16) | DISPATCH_TAGGED;
+    }
+}
+
+// Per-report groups of whole mixed graphics lists. A 48-bit suffix can
+// collide and several different workloads can start with the same dispatch.
+// Transfer marks include clears. Neither part of the key attributes shader time.
+#[derive(Clone, Copy, Default)]
+struct MixedGroup {
+    key: u64,
+    ticks: u64,
+    count: u64,
+    peak: u64,
+}
+
+#[derive(Default)]
+struct MixedLists {
+    // Keep retirement allocation-free for these statistics. Count any further
+    // keys separately to avoid mixing them into reported groups.
+    groups: [MixedGroup; 32],
+    used: usize,
+    untagged: MixedGroup,
+    overflow: MixedGroup,
+}
+
+impl MixedLists {
+    fn record(&mut self, mark: u64, ticks: u64) {
+        let group = if mark & DISPATCH_TAGGED == 0 {
+            &mut self.untagged
+        } else {
+            let key = mark & ((u64::MAX << 16) | TRANSFER);
+            if let Some(i) = self.groups[..self.used].iter().position(|g| g.key == key) {
+                &mut self.groups[i]
+            } else if self.used < self.groups.len() {
+                let g = &mut self.groups[self.used];
+                self.used += 1;
+                g.key = key;
+                g
+            } else {
+                &mut self.overflow
+            }
+        };
+        group.ticks += ticks;
+        group.count += 1;
+        group.peak = group.peak.max(ticks);
+    }
+
+    // Sort only the detached snapshot. As for gfx_list_*_ms, time is the
+    // sum of whole lists per report frame. Peak is a single list in ms.
+    fn report(&mut self, line: &mut String, rate: f64, frames: f64) {
+        let ms = |ticks: u64| ticks as f64 / rate / frames;
+        let groups = &mut self.groups[..self.used];
+        groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.ticks), g.key));
+        let _ = write!(line, " mixed_groups={} mixed_untagged_n={} mixed_untagged_ms={:.3} mixed_overflow_n={} mixed_overflow_ms={:.3}",
+            groups.len(), self.untagged.count, ms(self.untagged.ticks), self.overflow.count, ms(self.overflow.ticks));
+        for (i, g) in groups.iter().take(3).enumerate() {
+            let rank = i + 1;
+            let _ = write!(line, " mixed_top{rank}_first_cs48={:012x} mixed_top{rank}_transfer={} mixed_top{rank}_n={} mixed_top{rank}_ms={:.3} mixed_top{rank}_peak_ms={:.3}",
+                g.key >> 16, u8::from(g.key & TRANSFER != 0), g.count, ms(g.ticks), g.peak as f64 / rate);
+        }
     }
 }
 
@@ -115,6 +175,7 @@ struct Sums {
     gfx_lists: [(u64, u64); GFX_GROUPS.len()],
     // Longest mixed graphics list in this report, using existing endpoints.
     mixed_peak: Option<(u64, u64)>,
+    mixed: MixedLists,
     /// Ticks and stretches of a kind, by queue.
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// Lists beyond [`LISTS`].
@@ -382,8 +443,11 @@ impl Clock {
         if which == 0 && !self.detailed() {
             let i = gfx_group(marks[0]);
             let elapsed = to.saturating_sub(from);
-            if i == 4 && s.mixed_peak.is_none_or(|(peak, _)| elapsed > peak) {
-                s.mixed_peak = Some((elapsed, marks[0]));
+            if i == 4 {
+                s.mixed.record(marks[0], elapsed);
+                if s.mixed_peak.is_none_or(|(peak, _)| elapsed > peak) {
+                    s.mixed_peak = Some((elapsed, marks[0]));
+                }
             }
             let group = &mut s.gfx_lists[i];
             group.0 += elapsed;
@@ -520,12 +584,15 @@ impl Clock {
             // the sum larger than the queue's busy time. Counts are totals.
             if let Some((ticks, tag)) = s.mixed_peak {
                 let _ = write!(text, " mixed_peak_ms={:.3}", ticks as f64 / self.rate);
-                if tag & (1 << 15) != 0 {
+                if tag & DISPATCH_TAGGED != 0 {
                     let _ = write!(text, " mixed_first_cs48={:012x}", tag >> 16);
                 }
             }
             for (name, (ticks, n)) in GFX_GROUPS.into_iter().zip(s.gfx_lists) {
                 let _ = write!(text, " gfx_list_{name}_ms={:.3} gfx_list_{name}_n={n}", ms(ticks));
+            }
+            if s.mixed_peak.is_some() {
+                s.mixed.report(&mut text, self.rate, frames);
             }
         }
         text
@@ -712,6 +779,50 @@ mod tests {
     }
 
     #[test]
+    fn v22_mixed_whole_list_cost_is_ranked_by_sum_not_peak() {
+        let mut mixed = MixedLists::default();
+        let mark = |hash| {
+            let mut m = DRAW | DISPATCH;
+            dispatch_tag(&mut m, Some(hash));
+            m
+        };
+        mixed.record(mark(0), 15);
+        mixed.record(mark(7), 12);
+        mixed.record(mark(7) | TRANSFER, 19);
+        mixed.record(mark(7), 10);
+        mixed.record(DRAW | DISPATCH, 100);
+        mixed.record(mark(4), 3);
+        let mut line = String::new();
+        mixed.report(&mut line, 10.0, 2.0);
+        assert!(line.contains("mixed_groups=4 mixed_untagged_n=1 mixed_untagged_ms=5.000"));
+        assert!(line.contains("mixed_top1_first_cs48=000000000007 mixed_top1_transfer=0 mixed_top1_n=2 mixed_top1_ms=1.100 mixed_top1_peak_ms=1.200"));
+        assert!(line.contains("mixed_top2_first_cs48=000000000007 mixed_top2_transfer=1 mixed_top2_n=1 mixed_top2_ms=0.950"));
+        assert!(line.contains("mixed_top3_first_cs48=000000000000"));
+        assert!(!line.contains("mixed_top4"));
+    }
+
+    #[test]
+    fn v22_mixed_overflow_keeps_existing_tags_and_resets_each_report() {
+        let mut sums = Sums::default();
+        let slots = sums.mixed.groups.len();
+        for n in 0..=slots {
+            let mut m = DRAW | DISPATCH;
+            dispatch_tag(&mut m, Some(n as u64));
+            sums.mixed.record(m, n as u64 + 1);
+        }
+        let mut last = DRAW | DISPATCH;
+        dispatch_tag(&mut last, Some(slots as u64 - 1));
+        sums.mixed.record(last, 5);
+        let mut report = std::mem::take(&mut sums);
+        assert_eq!((sums.mixed.used, sums.mixed.overflow.count), (0, 0));
+        let mut line = String::new();
+        report.mixed.report(&mut line, 1.0, 1.0);
+        assert_eq!(report.mixed.used, slots);
+        assert_eq!((report.mixed.overflow.count, report.mixed.overflow.ticks), (1, slots as u64 + 1));
+        assert_eq!((report.mixed.groups[0].count, report.mixed.groups[0].ticks), (2, slots as u64 + 5));
+    }
+
+    #[test]
     fn r19_first_dispatch_tag_preserves_list_class_and_never_blends_identifiers() {
         let mut marker = DRAW | DISPATCH;
         dispatch_tag(&mut marker, None);
@@ -745,7 +856,9 @@ mod tests {
         clock.frame();
         let line = clock.line();
         assert!(line.contains("mixed_first_cs48=123412345678") && line.contains("gfx_list_draw_dispatch_n=1"));
-        assert!(!clock.line().contains("mixed_peak_ms="));
+        assert!(line.contains("mixed_top1_first_cs48=123412345678"));
+        let reset = clock.line();
+        assert!(!reset.contains("mixed_peak_ms=") && !reset.contains("mixed_groups="));
         assert!(gpu.complaints().is_empty());
     }
 
