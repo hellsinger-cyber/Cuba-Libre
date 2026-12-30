@@ -1,0 +1,269 @@
+//! Cuba Libre v2.2.0. Based on Tequila Native v1.0.0's governor and
+//! LarpSandwich Native (MochaMishu, GPL-3.0-or-later).
+//! WDDM supplements the existing DXGI policy for idle storage only.
+//! Never change the game budget, resident effects, visible mips or upload targets.
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use super::residency::{self, Local};
+use windows::Win32::Graphics::Direct3D12::*;
+
+const MIB: u64 = 1 << 20;
+const EVERY: Duration = Duration::from_millis(100);
+const FRESH: Duration = Duration::from_millis(350);
+const RETRY: Duration = Duration::from_secs(30);
+const CALM: Duration = Duration::from_millis(750);
+// One margin, equal to the existing texture relocation threshold. Never
+// subtract this again from the idle mip allowance or the player's cap.
+const LOW: u64 = 512 * MIB;
+const HIGH: u64 = LOW + 128 * MIB;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode { Off, Observe, Active }
+
+fn mode(value: Option<&str>, supported: impl FnOnce() -> bool) -> Mode {
+    let v = value.unwrap_or("1").trim().to_ascii_lowercase();
+    if matches!(v.as_str(), "0" | "false" | "off" | "no") || !supported() {
+        Mode::Off
+    } else if v == "log" {
+        Mode::Observe
+    } else {
+        Mode::Active
+    }
+}
+
+fn dedicated(device: &ID3D12Device) -> bool {
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: node zero, fixed-size output structure, live device.
+    unsafe {
+        device.GetNodeCount() == 1
+            && device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32).is_ok()
+            && !arch.UMA.as_bool()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    at: Instant,
+    local: Local,
+    free: u64,
+    ceiling: u64,
+}
+
+impl Look {
+    fn new(at: Instant, capacity: u64, [used, budget]: [u64; 2], local: Local) -> Option<Self> {
+        if budget == 0 || local.all > capacity || local.demoted > local.requested { return None; }
+        let other = local.all.checked_sub(local.resident())?;
+        // Reserve room once for outstanding demotions even when DXGI lags.
+        let ceiling = budget.min(capacity.checked_sub(other)?);
+        let free = ceiling.saturating_sub(used.max(local.requested));
+        Some(Self { at, local, free, ceiling })
+    }
+}
+
+#[derive(Default)]
+struct Window {
+    valid: u32,
+    missing: u32,
+    pressure: u32,
+    demotions: u32,
+    peak: u64,
+    peak_us: u128,
+}
+
+#[derive(Default)]
+struct Watch {
+    last: Option<Look>,
+    next: Option<Instant>,
+    calm: Option<Instant>,
+    pressure: bool,
+    window: Window,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Hint {
+    pub(super) pressure: bool,
+    pub(super) urgent: bool,
+    pub(super) steady: bool,
+}
+
+impl Watch {
+    fn forget(&mut self) {
+        self.last = None;
+        self.calm = None;
+        self.pressure = false;
+    }
+
+    fn hint(&self, now: Instant) -> Hint {
+        let Some(l) = self.last.filter(|l| now.saturating_duration_since(l.at) <= FRESH) else { return Hint::default() };
+        Hint {
+            pressure: self.pressure,
+            urgent: l.local.demoted >= 32 * MIB || l.free < 256 * MIB,
+            steady: l.local.demoted == 0 && l.free >= 384 * MIB,
+        }
+    }
+
+    fn update(&mut self, now: Instant, capacity: u64, dxgi: Option<[u64; 2]>, read: impl FnOnce() -> Result<Option<Local>, i32>) {
+        let Some(memory) = dxgi.filter(|m| m[1] > 0) else { self.forget(); return };
+        if self.next.is_some_and(|t| t > now) { return; }
+        self.next = Some(now + EVERY);
+        let started = Instant::now();
+        let sample = match read() {
+            Ok(raw) => raw.and_then(|s| Look::new(now, capacity, memory, s)),
+            Err(code) => {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::info!("Cuba Libre 2.2 WDDM unavailable ({code:#x}), keeping DXGI"));
+                self.next = Some(now + RETRY);
+                None
+            }
+        };
+        self.window.peak_us = self.window.peak_us.max(started.elapsed().as_micros());
+        let Some(l) = sample else {
+            self.forget();
+            self.window.missing += 1;
+            return;
+        };
+        if self.last.is_none_or(|old| now.saturating_duration_since(old.at) > FRESH) {
+            self.calm = None;
+        }
+        if l.free < LOW || l.local.demoted >= 8 * MIB {
+            self.pressure = true;
+            self.calm = None;
+        } else if l.free < HIGH || l.local.demoted != 0 {
+            self.calm = None;
+        } else if self.pressure && now.saturating_duration_since(*self.calm.get_or_insert(now)) >= CALM {
+            self.pressure = false;
+            self.calm = None;
+        }
+        self.last = Some(l);
+        self.window.valid += 1;
+        self.window.pressure += u32::from(self.pressure);
+        self.window.demotions += u32::from(l.local.demoted != 0);
+        self.window.peak = self.window.peak.max(l.local.demoted);
+    }
+}
+
+static WATCH: OnceLock<(Mode, Mutex<Watch>)> = OnceLock::new();
+
+// Only the frame thread may sample WDDM. No driver query from a worker
+// or a resource allocator, and no wait if the reporting thread is busy.
+pub(super) fn frame(dxgi: Option<[u64; 2]>) {
+    let Some(c) = super::card::get() else { return };
+    let (active, watch) = WATCH.get_or_init(|| {
+        let active = mode(std::env::var("CUBA_V22_WDDM").ok().as_deref(), || {
+            c.memory > 0 && !crate::panels::f1::base::rig::on_wine() && dedicated(&c.device)
+        });
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage only");
+        (active, Mutex::default())
+    });
+    if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
+        w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
+    }
+}
+
+// Only cache and maintenance paths on small discrete NVIDIA cards may act
+// on a fresh sample. Missing/invalid samples always retain DXGI behavior.
+pub(super) fn hint() -> Hint {
+    if let Some((Mode::Active, watch)) = WATCH.get()
+        && super::card::small_vram() && super::card::get().is_some_and(|c| c.vendor == super::driver_profile::NVIDIA)
+        && let Ok(w) = watch.try_lock()
+    {
+        w.hint(Instant::now())
+    } else {
+        Hint::default()
+    }
+}
+
+pub(super) fn report() {
+    let Some((mode, watch)) = WATCH.get() else { return };
+    if *mode == Mode::Off { return; }
+    let Ok(mut w) = watch.try_lock() else { return };
+    let window = std::mem::take(&mut w.window);
+    let sample = w.last.filter(|l| l.at.elapsed() <= FRESH);
+    drop(w);
+    let current = sample.map_or_else(|| "stale".to_owned(), |l| {
+        format!("requested_mib={} resident_mib={} demoted_kib={} global_mib={} ceiling_mib={} room_mib={}",
+            l.local.requested >> 20, l.local.resident() >> 20, l.local.demoted >> 10,
+            l.local.all >> 20, l.ceiling >> 20, l.free >> 20)
+    });
+    tracing::info!("Cuba Libre 2.2 WDDM {mode:?} {current} samples={} missing={} pressure={} demoted_samples={} peak_demoted_kib={} probe_max_us={}",
+        window.valid, window.missing, window.pressure, window.demotions, window.peak >> 10, window.peak_us);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn local(r: u64, d: u64, a: u64) -> Local {
+        Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v22_wddm_modes_keep_the_dxgi_path() {
+        for setting in ["0","false"," NO ","Off"] {
+            assert_eq!(mode(Some(setting), || panic!("disabled")), Mode::Off);
+        }
+        assert_eq!(mode(None, || false), Mode::Off);
+        assert_eq!(mode(Some("LOG"), || true), Mode::Observe);
+        assert_eq!(mode(None, || true), Mode::Active);
+    }
+
+    #[test]
+    fn v22_wddm_does_not_count_demotions_or_reserves_twice() {
+        let t = Instant::now();
+        let mem = [6500*MIB, 7100*MIB];
+        let first = Look::new(t, 8041*MIB, mem, local(6700, 0, 7841)).unwrap();
+        let later = Look::new(t, 8041*MIB, mem, local(6700, 200, 7641)).unwrap();
+        assert_eq!(first.free, 200*MIB);
+        assert_eq!(first.free, later.free);
+        assert_eq!(later.ceiling, 6900*MIB);
+        let capped = Look::new(t, 8041*MIB, [6840*MIB, 6850*MIB], later.local).unwrap();
+        assert_eq!(capped.free, 10*MIB);
+        assert_eq!(Look::new(t, 8041*MIB, [7000*MIB, 6650*MIB], later.local).unwrap().free, 0);
+        for bad in [local(6020,0,5000),local(3000,3500,4000),local(6000,0,8500)] {
+            assert!(Look::new(t, 8041*MIB, mem, bad).is_none());
+        }
+    }
+
+    #[test]
+    fn v22_wddm_only_fresh_valid_samples_can_act() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        let good = Some([6000*MIB, 7100*MIB]);
+        w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false });
+        assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
+        w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
+        w.update(t + EVERY, 8041*MIB, good, || Ok(None));
+        assert_eq!(w.hint(t + EVERY), Hint::default());
+        w.update(t + EVERY*2, 8041*MIB, good, || Err(-1));
+        w.update(t + EVERY*3, 8041*MIB, good, || panic!("retry too soon"));
+        let retry = t + EVERY*2 + RETRY;
+        w.update(retry, 8041*MIB, good, || Ok(Some(local(6000,0,6500))));
+        assert!(w.hint(retry).steady);
+        w.update(retry + EVERY, 8041*MIB, None, || panic!("missing DXGI"));
+        assert_eq!(w.hint(retry + EVERY), Hint::default());
+        assert_eq!((w.window.valid, w.window.missing, w.window.demotions, w.window.peak), (2,2,1,32*MIB));
+    }
+
+    #[test]
+    fn v22_wddm_uses_hysteresis_without_relaxing_emergencies() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        let mut step = |ms, room: u64, demoted| {
+            let at = t + Duration::from_millis(ms);
+            w.update(at, 8041*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000,demoted,6500))));
+            w.hint(at)
+        };
+        assert!(!step(0,512,0).pressure);
+        assert!(step(100,511,0).pressure);
+        assert!(step(200,850,0).pressure);
+        assert!(step(300,639,0).pressure);
+        assert!(step(400,640,0).pressure);
+        assert!(step(2000,850,0).pressure); // no evidence over a pause
+        assert!(step(2250,850,0).pressure);
+        assert!(step(2500,850,0).pressure);
+        assert!(!step(2750,850,0).pressure);
+        assert!(step(2850,850,8).pressure);
+        assert!(!step(2950,850,1).steady);
+        assert!(step(3050,200,0).urgent);
+    }
+}

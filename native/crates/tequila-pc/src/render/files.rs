@@ -1513,8 +1513,11 @@ impl Files {
         }
         static MORE: OnceLock<bool> = OnceLock::new();
         let asked = kept_asked();
-        let base = kept_most(budget, spare, kept, beside, asked);
-        let allow = asked.is_none() && *MORE.get_or_init(|| super::dlss_inputs::says("TEQUILA_R15_MIPS"))
+        // WDDM only affects the already idle LRU. Do not feed another
+        // reserve into the game, change visible textures or evict twice.
+        let hint = super::governor::hint();
+        let base = if hint.urgent { 0 } else { kept_most(budget, spare, kept, beside, asked) };
+        let allow = !hint.pressure && asked.is_none() && *MORE.get_or_init(|| super::dlss_inputs::says("TEQUILA_R15_MIPS"))
             && !super::card::short() && !super::card::tight() && super::frames::world_drawn();
         let most = adaptive_idle_limit(base, budget, kept, beside, allow);
         let store = &mut books.store;

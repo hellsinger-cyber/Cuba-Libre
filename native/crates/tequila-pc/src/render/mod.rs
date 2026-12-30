@@ -30,6 +30,8 @@ pub(crate) mod canvas;
 mod capture;
 mod card;
 mod cardawake;
+mod governor;
+mod residency;
 pub(crate) mod clock;
 pub(crate) mod compared;
 pub(crate) mod compiled;

@@ -335,6 +335,7 @@ pub(super) fn shown() {
             tracing::info!("with the generated ones {steps}");
         }
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        super::governor::report();
         times_out(past.frames as usize);
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);

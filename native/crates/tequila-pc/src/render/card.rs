@@ -143,6 +143,7 @@ static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 pub(super) fn look() {
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
     let memory = memory_used();
+    super::governor::frame(memory);
     let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
     IS_TIGHT.store(refused || memory.is_some_and(|[used, room]| used + TIGHT > room), Relaxed);
@@ -200,7 +201,7 @@ const KEPT: Duration = Duration::from_secs(5);
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || since.elapsed() >= KEPT
+    short() || since.elapsed() >= KEPT || super::governor::hint().urgent
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
