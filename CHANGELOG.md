@@ -1,5 +1,15 @@
 # Cuba Libre changes
 
+## v2.6.0 Scene Stability
+
+The separate local profile starts with **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation uses an independent copy of the v2.5.0 profile and compatible caches.
+
+* The renderer batches short, fragmented descriptor copies and reuses matching scissor calculations. It keeps draw order, geometry, shaders and ray tracing intact.
+* On supported NVIDIA cards under memory pressure, an upload can reuse a closed, empty local texture heap after the safety checks pass. The worker can release a small batch of retired resources before accepting uploads.
+* Two fresh WDDM readings can reduce the allowance for unused textures in steps. Continued demotion can trigger one bounded cleanup between regular passes. The original emergency limits still apply. The renderer keeps requested mip levels and waits for recovery before allowing optional growth again.
+
+For comparisons, set `CUBA_V26_DRAW_SETUP`, `CUBA_V26_HEAPS` or `CUBA_V26_PRESSURE` to `0` individually before launch. The GPU timing sample groups colour, depth and mixed work. It does not identify gameplay events. Compare rendered frame times, 1% lows, demotion duration and pipeline waits on the same route as v2.5.0. Gameplay results are pending.
+
 ## v2.5.0 Quality Stability
 
 The separate local profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The profile, saves and compatible cache are independent copies from v2.4.0. Only the copy switches back from Balanced to Quality.
