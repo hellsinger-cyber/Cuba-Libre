@@ -81,6 +81,7 @@ const REBOUND: Duration = Duration::from_secs(5);
 const CALM: Duration = Duration::from_secs(10);
 const URGENT: i64 = 512 << 20;
 const RELEASE_STEP: u64 = 64 << 20;
+const EARLY_RETIRE: usize = 64;
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
@@ -786,6 +787,9 @@ pub(super) struct Counts {
     v22_rebound_skips: AtomicU64,
     v28_deferred: AtomicU64,
     v28_candidate_bytes: AtomicU64,
+    v29_batches: AtomicU64,
+    v29_partial: AtomicU64,
+    v29_retired_bytes: AtomicU64,
     v23_packed: AtomicU64,
     v23_reopened: AtomicU64,
     v23_only_free: AtomicU64,
@@ -835,6 +839,9 @@ pub(super) fn trace(line: &mut String) {
     // Candidate size counts reconsidered sources, not bytes saved.
     let _ = write!(line, " sum_v28_deferred={} sum_v28_candidate_kib={}",
         n(&c.v28_deferred), n(&c.v28_candidate_bytes) >> 10);
+    // Capacity returned to the allocator before recording, not freed VRAM.
+    let _ = write!(line, " sum_v29_batches={} sum_v29_partial={} sum_v29_retired_kib={}",
+        n(&c.v29_batches), n(&c.v29_partial), n(&c.v29_retired_bytes) >> 10);
     let Ok(heaps) = card.heaps.try_lock() else { return };
     let (mut local, mut other, mut free, mut span, mut pending) = (0u64,0u64,0u64,0u64,0u64);
     for h in heaps.iter().flatten().flatten() {
@@ -1742,7 +1749,7 @@ impl Card {
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
              v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}; \
              v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}; v25_idle_heaps={} v25_idle_bytes={}; \
-             v26_heaps={} v26_recycled_heaps={} v26_recycled_capacity_bytes={} v26_early_retired_bytes={} v26_async_busy={} v26_async_margin={}; v27_pressure_fits={} v27_pressure_upload_bytes={}; v28_deferred={} v28_candidate_bytes={}",
+             v26_heaps={} v26_recycled_heaps={} v26_recycled_capacity_bytes={} v26_early_retired_bytes={} v26_async_busy={} v26_async_margin={}; v27_pressure_fits={} v27_pressure_upload_bytes={}; v28_deferred={} v28_candidate_bytes={}; v29_batches={} v29_partial={} v29_retired_bytes={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1777,6 +1784,7 @@ impl Card {
             n(&c.early_retired_bytes), n(&c.async_busy), n(&c.async_margin),
             n(&c.pressure_fits), n(&c.pressure_upload_bytes),
             n(&c.v28_deferred), n(&c.v28_candidate_bytes),
+            n(&c.v29_batches), n(&c.v29_partial), n(&c.v29_retired_bytes),
         )
     }
 }
@@ -1965,18 +1973,9 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    // Made::drop queues a slot only after the last view and in-flight copy
-    // release their references. Never inspect a flight or wait for a fence
-    // here. Large bursts and contention keep the original end-of-turn path.
-    fn recycle(card: &Card, early: bool) {
-        let graves = if early {
-            if !card.short.load(Relaxed) || !card.recycling() { return; }
-            let Ok(mut q) = card.graves.try_lock() else { return };
-            if q.is_empty() || q.len() > 64 { return; }
-            std::mem::take(&mut *q)
-        } else {
-            std::mem::take(&mut *lock(&card.graves))
-        };
+    // Made::drop enqueues only fully unreferenced slots. Never inspect a flight,
+    // change the order of publication or wait on a fence to recycle a slot.
+    fn retire(card: &Card, graves: Vec<(ID3D12Resource, Place)>) -> u64 {
         let mut bytes = 0;
         for (resource, place) in graves {
             drop(resource);
@@ -1985,20 +1984,50 @@ impl Worker {
             card.counts.alive.fetch_sub(1, Relaxed);
             card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
         }
-        if early { card.counts.early_retired_bytes.fetch_add(bytes, Relaxed); }
+        bytes
+    }
+
+    fn recycle_before(card: &Card, first: bool, left: usize, relief: impl FnOnce() -> bool) -> usize {
+        if left == 0 || !card.recycling() { return 0; }
+        let Ok(mut q) = card.graves.try_lock() else { return 0 };
+        if q.is_empty() { return 0; }
+        // Preserve the v2.6 first-batch path. Under sustained demotion, also
+        // handle bursts and late drops before the next list. Share one cap
+        // across both lists. No queue scan, no resource drop under this lock.
+        let original = first && card.short.load(Relaxed) && q.len() <= EARLY_RETIRE;
+        if !original && !relief() { return 0; }
+        let remaining = q.len().saturating_sub(left.min(EARLY_RETIRE));
+        let graves = if remaining == 0 { std::mem::take(&mut *q) } else { q.split_off(remaining) };
+        drop(q);
+        let count = graves.len();
+        let bytes = Self::retire(card, graves);
+        card.counts.early_retired_bytes.fetch_add(bytes, Relaxed);
+        if !original {
+            card.counts.v29_batches.fetch_add(1, Relaxed);
+            card.counts.v29_retired_bytes.fetch_add(bytes, Relaxed);
+            if remaining != 0 { card.counts.v29_partial.fetch_add(1, Relaxed); }
+        }
+        count
+    }
+
+    fn recycle(card: &Card) {
+        let graves = std::mem::take(&mut *lock(&card.graves));
+        Self::retire(card, graves);
     }
 
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order. Whether it tidied up.
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) -> bool {
         if let Ok(mut growth) = card.growth.try_lock() { card.reap(&mut growth); }
         let mut first = true;
+        let mut early_left = EARLY_RETIRE;
         loop {
             let jobs = card.next(&mut self.pace);
             if jobs.is_empty() {
                 break;
             }
-            if first {
-                Self::recycle(card, true);
+            if early_left != 0 {
+                let retired = Self::recycle_before(card, first, early_left, || super::governor::hint().retire_early);
+                early_left = if first { early_left - retired } else { 0 };
                 first = false;
             }
             // (What cannot be sent is over as well: its handle must not wait for it.)
@@ -2022,7 +2051,7 @@ impl Worker {
         // SAFETY: a plain query. (A card that is gone says it is through with everything.)
         let reached = unsafe { card.fence.GetCompletedValue() };
         self.land(card, reached, done);
-        Self::recycle(card, false);
+        Self::recycle(card);
         let tidy = self.tidied.is_none_or(|t| t.elapsed() >= TIDY);
         if tidy {
             self.tidied = Some(Instant::now());
@@ -2639,6 +2668,48 @@ mod tests {
     }
 
     #[test]
+    fn v29_early_retire_bounds_bursts_and_preserves_live_slots() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = v16_card(&gpu.device, true);
+        card.recycle_heaps.set(true).unwrap();
+        card.short.store(true, Relaxed);
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let texture = || Tex::new(&card, &key, &layout, 0).there().unwrap();
+        let held = texture();
+        let size = held.place.bytes;
+        for _ in 0..EARLY_RETIRE + 3 { drop(texture()); }
+        let queued = lock(&card.graves);
+        assert_eq!(queued.len(), EARLY_RETIRE + 3);
+        assert_eq!(Worker::recycle_before(&card, true, EARLY_RETIRE, || true), 0);
+        drop(queued);
+        assert_eq!(Worker::recycle_before(&card, true, EARLY_RETIRE, || false), 0);
+        assert_eq!(Worker::recycle_before(&card, true, EARLY_RETIRE, || true), EARLY_RETIRE);
+        assert_eq!(Worker::recycle_before(&card, false, 0, || true), 0);
+        assert_eq!(lock(&card.graves).len(), 3);
+        assert_eq!(card.counts.alive_bytes.load(Relaxed), 4 * size);
+        assert_eq!(card.counts.v29_partial.load(Relaxed), 1);
+        assert_eq!(card.counts.v29_retired_bytes.load(Relaxed), EARLY_RETIRE as u64 * size);
+        Worker::recycle(&card);
+        assert_eq!(card.counts.alive_bytes.load(Relaxed), size);
+        drop(texture());
+        let ordinary = Worker::recycle_before(&card, true, EARLY_RETIRE, || panic!("original path"));
+        assert_eq!(ordinary, 1);
+        card.short.store(false, Relaxed);
+        drop(texture());
+        assert_eq!(Worker::recycle_before(&card, false, EARLY_RETIRE - ordinary, || false), 0);
+        assert_eq!(Worker::recycle_before(&card, false, EARLY_RETIRE - ordinary, || true), 1);
+        assert_eq!(card.counts.v29_batches.load(Relaxed), 2);
+        assert_eq!(card.counts.v29_retired_bytes.load(Relaxed), (EARLY_RETIRE as u64 + 1) * size);
+        drop(held);
+        Worker::recycle(&card);
+        assert_eq!(card.counts.alive_bytes.load(Relaxed), 0);
+        assert_eq!(card.counts.alive.load(Relaxed), 0);
+        card.empties();
+        assert_eq!(card.memory(), (0, 0));
+    }
+
+    #[test]
     fn v26_recycle_waits_for_last_reference_and_leaves_normal_cleanup_intact() {
         let Some(gpu) = Gpu::get() else { return };
         let card = v16_card(&gpu.device, true);
@@ -2649,15 +2720,15 @@ mod tests {
         let bytes = held.place.bytes;
         drop(tex);
         card.short.store(true, Relaxed);
-        Worker::recycle(&card, true);
+        Worker::recycle_before(&card, true, EARLY_RETIRE, || false);
         assert_eq!(card.counts.alive_bytes.load(Relaxed), bytes);
         drop(held);
         card.short.store(false, Relaxed);
-        Worker::recycle(&card, true);
+        Worker::recycle_before(&card, true, EARLY_RETIRE, || false);
         assert_eq!(card.counts.alive_bytes.load(Relaxed), bytes);
         card.short.store(true, Relaxed);
-        Worker::recycle(&card, true);
-        Worker::recycle(&card, false);
+        Worker::recycle_before(&card, true, EARLY_RETIRE, || false);
+        Worker::recycle(&card);
         assert_eq!(card.counts.early_retired_bytes.load(Relaxed), bytes);
         assert_eq!(card.counts.alive_bytes.load(Relaxed), 0);
         assert_eq!(card.counts.alive.load(Relaxed), 0);

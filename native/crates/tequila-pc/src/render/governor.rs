@@ -86,6 +86,8 @@ struct Watch {
     scene_enabled: bool,
     pack_enabled: bool,
     rebound_enabled: bool,
+    retire_enabled: bool,
+    sustained_demotion: bool,
     confirmed_low: bool,
     confirmed_demotion: bool,
     idle_guard: bool,
@@ -105,6 +107,7 @@ pub(super) struct Hint {
     pub(super) mid_trim: bool,
     pub(super) pack_local: bool,
     pub(super) rebound_window: bool,
+    pub(super) retire_early: bool,
 }
 
 impl Watch {
@@ -112,6 +115,7 @@ impl Watch {
         self.last = None;
         self.confirmed_low = false;
         self.confirmed_demotion = false;
+        self.sustained_demotion = false;
         self.calm = None;
         self.pressure = false;
         self.idle_guard = false;
@@ -126,8 +130,11 @@ impl Watch {
         // Use the existing WDDM sample. Never extrapolate across a gap.
         self.confirmed_low = self.scene_enabled && l.free < IDLE_HIGH
             && last.is_some_and(|p| p.free < IDLE_HIGH);
-        self.confirmed_demotion = self.scene_enabled && l.local.demoted >= 32 * MIB
+        let demoted = self.scene_enabled && l.local.demoted >= 32 * MIB
             && last.is_some_and(|p| p.local.demoted >= 32 * MIB);
+        // Three consecutive fresh readings. A gap resets the pair as well.
+        self.sustained_demotion = self.retire_enabled && self.confirmed_demotion && demoted;
+        self.confirmed_demotion = demoted;
         if last.is_none() {
             self.idle_guard = false;
             self.idle_calm = None;
@@ -164,6 +171,9 @@ impl Watch {
             // Two fresh demotion samples, with room for prompt reclamation
             // if the budget tightens. This is a gate, never a reservation.
             rebound_window: self.rebound_enabled && self.confirmed_demotion && l.free >= 256 * MIB,
+            // Even at zero margin a dead resource can return its exact slot.
+            // This never defers reclamation or reserves an extra heap.
+            retire_early: self.sustained_demotion,
         }
     }
 
@@ -223,9 +233,10 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
         let scene_enabled = idle_enabled && super::dlss_inputs::says("CUBA_V26_PRESSURE");
         let pack_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V27_PRESSURE");
         let rebound_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V28_PRESSURE");
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={}",
-            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled));
-        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, rebound_enabled, ..Watch::default() }))
+        let retire_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V29_PRESSURE");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={} v29_pressure={}",
+            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled), u8::from(retire_enabled));
+        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, rebound_enabled, retire_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -258,7 +269,7 @@ pub(super) fn trace(line: &mut String) {
         now.saturating_duration_since(l.at).as_millis(), l.local.requested >> 10, l.local.resident() >> 10,
         l.local.demoted >> 10, l.local.all >> 10, l.ceiling >> 10, l.free >> 10,
         u8::from(hint.pack_local), u8::from(hint.mid_trim), u8::from(hint.urgent));
-    let _ = write!(line, " v28_rebound_window={}", u8::from(hint.rebound_window));
+    let _ = write!(line, " v28_rebound_window={} v29_retire={}", u8::from(hint.rebound_window), u8::from(hint.retire_early));
 }
 
 pub(super) fn report() {
@@ -282,6 +293,35 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v29_early_retire_needs_three_fresh_demotions_including_at_zero_room() {
+        let start = Instant::now();
+        let mut current = Watch { idle_enabled: true, scene_enabled: true, rebound_enabled: true,
+            retire_enabled: true, ..Watch::default() };
+        let mut prior = Watch { idle_enabled: true, scene_enabled: true, rebound_enabled: true, ..Watch::default() };
+        for (ms, demoted, allow) in [
+            (0, 256, false), (100, 64, false), (200, 32, true), (300, 31, false),
+            (400, 128, false), (500, 128, false), (900, 128, false), (1000, 128, false),
+            (1100, 128, true), (1200, 0, false),
+        ] {
+            let at = start + Duration::from_millis(ms);
+            for w in [&mut current, &mut prior] {
+                w.update(at, 8192*MIB, Some([6000*MIB, 6000*MIB]), || Ok(Some(local(6000, demoted, 6500))));
+            }
+            assert_eq!(current.hint(at), Hint { retire_early: allow, ..prior.hint(at) });
+            assert!(!prior.hint(at).retire_early);
+            assert!(!current.hint(at).rebound_window);
+            assert!(!current.hint(at + FRESH + EVERY).retire_early);
+        }
+        let at = start + Duration::from_millis(1300);
+        for n in 0..3 {
+            current.update(at + EVERY*n, 8192*MIB, Some([6000*MIB, 6800*MIB]), || Ok(Some(local(6000, 64, 6500))));
+        }
+        assert!(current.hint(at + EVERY*2).retire_early);
+        current.update(at + EVERY*3, 8192*MIB, None, || panic!("no budget"));
+        assert_eq!(current.hint(at + EVERY*3), Hint::default());
     }
 
     #[test]
@@ -455,7 +495,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, rebound_window: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, rebound_window: false, retire_early: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));
