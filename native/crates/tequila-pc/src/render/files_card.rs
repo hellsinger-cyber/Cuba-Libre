@@ -586,6 +586,39 @@ impl Tex {
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
     }
 
+    /// A published 2D resource can also back its exact one-level-shorter SRV.
+    /// Never pin a larger allocation than a separate upload would use, even
+    /// after the original handle goes away. No allocation, GPU wait or driver
+    /// query under the books lock. An unknown size takes the normal path.
+    pub(super) fn tail_footprint(&self, wanted: &Tex) -> Option<u64> {
+        // Failed command recordings also complete their queued jobs to
+        // release waiters. Never treat those publications as proof of data.
+        if self.card.counts.failed.load(Relaxed) != 0 {
+            return None;
+        }
+        let d = wanted.desc;
+        if self.base != self.held || wanted.base != wanted.held || self.held + 1 != wanted.held
+            || self.levels != wanted.levels + 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || d.DepthOrArraySize != 1 || !Arc::ptr_eq(&self.card, &wanted.card)
+            || self.desc.Dimension != d.Dimension || self.desc.DepthOrArraySize != 1
+            || self.desc.Format != d.Format || (self.desc.Width >> 1).max(1) != d.Width
+            || (self.desc.Height >> 1).max(1) != d.Height
+        {
+            return None;
+        }
+        let bytes = match &*self.made.try_lock().ok()? {
+            Stand::There(m) => m.place.bytes,
+            _ => return None,
+        };
+        if bytes == STEP[0] {
+            return Some(bytes);
+        }
+        let key = (d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, wanted.finest <= STEP[1]);
+        let entries = self.card.sizes.entries.try_read().ok()?;
+        let &(original, _, size) = entries.get(&key)?;
+        (original == d && bytes <= size).then_some(bytes)
+    }
+
     fn make(&self, request: Allocation) -> Option<Arc<Made>> {
         let began = Instant::now();
         let made = self.placed(request).map_err(|why| self.card.failed(&format!("a texture of a file's: {why}"))).ok().flatten();
@@ -632,6 +665,10 @@ impl Tex {
 
     /// A view's words (`None`: of all there is) with the levels as this texture has them. `None`: the card has no such view of it.
     pub(super) fn view(&self, words: Option<&[u32; 10]>) -> Option<[u32; 10]> {
+        self.view_from(words, self.held)
+    }
+
+    pub(super) fn view_from(&self, words: Option<&[u32; 10]>, first_available: u32) -> Option<[u32; 10]> {
         let (dimension, depth) = (self.desc.Dimension, u32::from(self.desc.DepthOrArraySize));
         let volume = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let own = self.desc.Format.0 as u32;
@@ -664,7 +701,7 @@ impl Tex {
         };
         w[0] = (!typeless(asked) && family(asked) == family(own)).then_some(asked)?;
         let (first, count) = (w[4], w[5]);
-        let begin = first.max(self.held).saturating_sub(self.base).min(self.levels - 1);
+        let begin = first.max(self.held).max(first_available).saturating_sub(self.base).min(self.levels - 1);
         if count != u32::MAX {
             w[5] = first.saturating_add(count).saturating_sub(self.base).saturating_sub(begin).clamp(1, self.levels - begin);
         }

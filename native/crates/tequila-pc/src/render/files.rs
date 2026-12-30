@@ -325,6 +325,8 @@ struct Name {
 struct Stored {
     tex: Arc<Tex>,
     key: Key,
+    /// Set only after a complete, unshifted whole upload has passed its fence.
+    tail_ready: bool,
     /// Handles that have it, or are about to. With none it is kept since then ([`Store::kept`]).
     users: u32,
     since: u64,
@@ -384,7 +386,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), key, tail_ready: false, users: 1, since: 0, bytes: 0 });
         Entered::New
     }
 
@@ -489,6 +491,9 @@ struct Record {
     changed: u64,
     /// The first level of the last change.
     target: u32,
+    /// Only for a newly issued Whole range. Its SRV must not expose the
+    /// parent's extra mip, including when a heap move republishes the view.
+    tail_first: Option<u32>,
     /// The texture after every change that is complete, the name it has in the store, and whether nothing is missing in it.
     latest: Option<Arc<Tex>>,
     name: Option<Name>,
@@ -524,6 +529,7 @@ impl Record {
             changes: VecDeque::new(),
             changed: 0,
             target: 0,
+            tail_first: None,
             latest: None,
             name: None,
             whole: false,
@@ -546,7 +552,7 @@ impl Record {
 
     /// Whether what a view with these words shows of `tex` is about to be replaced.
     fn coming(&self, words: Option<&[u32; 10]>, tex: &Tex) -> bool {
-        self.flying > 0 && (self.own.is_some() || finer(words, tex))
+        self.flying > 0 && (self.own.is_some() || words.map_or(0, |w| w[4]) < self.tail_first.unwrap_or(tex.held))
     }
 
     fn mips(&self) -> u32 {
@@ -717,6 +723,11 @@ enum Bytes {
 
 #[derive(Default)]
 struct Counts {
+    tail_checks: AtomicU64,
+    tail_ready: AtomicU64,
+    tail_shared: AtomicU64,
+    tail_published: AtomicU64,
+    tail_bytes: AtomicU64,
     /// Valid streamed views returned, including repeated use. One increment per view.
     view_mips: [AtomicU64; 4],
     retired_outside: AtomicU64,
@@ -770,6 +781,7 @@ pub(crate) struct Files {
     card: Arc<Card>,
     mip_mode: MipMode,
     share_uploads: bool,
+    share_tails: bool,
     books: Mutex<Books>,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
@@ -877,18 +889,17 @@ fn view_mip_bin(asked: u32, base: u32, first: u32) -> usize {
     }
 }
 
-fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, views: Option<&[AtomicU64; 4]>) -> Option<FileTexture> {
-    let view = FileTexture { words: tex.view(words)?, there: tex.there()? };
+fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, views: Option<&[AtomicU64; 4]>, tail: Option<u32>) -> Option<FileTexture> {
+    let adjusted = match tail {
+        Some(first) => tex.view_from(words, first)?,
+        None => tex.view(words)?,
+    };
+    let view = FileTexture { words: adjusted, there: tex.there()? };
     if let Some(views) = views {
         let bin = view_mip_bin(words.map_or(0, |w| w[4]), tex.base, view.words[4]);
         views[bin].fetch_add(1, Relaxed);
     }
     Some(view)
-}
-
-/// A view asks for finer levels than the texture has.
-fn finer(words: Option<&[u32; 10]>, tex: &Tex) -> bool {
-    words.map_or(0, |w| w[4]) < tex.held
 }
 
 impl Files {
@@ -904,6 +915,7 @@ impl Files {
             card: Card::new(device)?,
             mip_mode,
             share_uploads: super::dlss_inputs::says("TEQUILA_R21_UPLOADS"),
+            share_tails: super::dlss_inputs::says("CUBA_V30_TAIL"),
             books: Mutex::new(Books {
                 mips: StreamMips::default(), all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: Leaving::default(),
             }),
@@ -965,10 +977,37 @@ impl Files {
     // ---- What the engine wants.
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-        let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
-        let found = name.and_then(|n| store.find(n, &r.key));
-        self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
-        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        let mut name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
+        let exact = name.and_then(|n| store.find(n, &r.key));
+        let mut found = exact.is_some();
+        let mut tex = exact.or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        // The engine replaces Whole handles rather than mutating them. Only
+        // this initial immutable range can borrow a live parent's exact tail.
+        // The Store reference is always charged to the physical name, even
+        // when cancelled before issue. Ordinary exact hits still come first.
+        if self.share_tails && !found && r.changed == 0 && r.kind == Kind::Whole
+            && !r.shifted && first > 0 && first < r.mips() && new == (first, r.mips())
+            && r.key[0] == 3 && r.key[7] & 0xffff == 1
+            && let (Some(n), Some(wanted)) = (name, tex.as_ref())
+        {
+            self.counts.tail_checks.fetch_add(1, Relaxed);
+            let parent = Name { first: first - 1, ..n };
+            if let Some(s) = store.named.get_mut(&parent)
+                && s.tail_ready && s.users > 0 && s.key == r.key && s.tex.held == parent.first
+            {
+                self.counts.tail_ready.fetch_add(1, Relaxed);
+                if let Some(bytes) = s.tex.tail_footprint(wanted) {
+                    s.users += 1;
+                    tex = Some(s.tex.clone());
+                    name = Some(parent);
+                    found = true;
+                    r.tail_first = Some(first);
+                    self.counts.tail_shared.fetch_add(1, Relaxed);
+                    self.counts.tail_bytes.fetch_add(bytes, Relaxed);
+                }
+            }
+        }
+        self.counts.found.fetch_add(u64::from(found), Relaxed);
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -981,7 +1020,7 @@ impl Files {
             done: BTreeSet::new(),
             uploads: Vec::new(),
             name,
-            found: found.is_some(),
+            found,
             since: None,
         });
     }
@@ -1403,13 +1442,25 @@ impl Files {
                     by.push(handle);
                 }
             }
-            let Books { all, mips, .. } = &mut *books;
+            let Books { all, mips, store, .. } = &mut *books;
             record(all, handle).map_or(Vec::new(), |r| {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
                 if let Some(t) = tex {
                     if r.streamed() {
-                        mips.published(r.shown.as_ref().map(|old| old.held), t.held, reused);
+                        if self.share_tails && !reused && r.whole && r.kind == Kind::Whole
+                            && !r.shifted && !r.cpu_read && r.changed == 1
+                            && let Some(n) = r.name
+                            && let Some(s) = store.named.get_mut(&n)
+                            && Arc::ptr_eq(&s.tex, t)
+                        {
+                            s.tail_ready = true;
+                        }
+                        // A request can be cancelled before the copy queue publishes it.
+                        if reused && r.tail_first.is_some() {
+                            self.counts.tail_published.fetch_add(1, Relaxed);
+                        }
+                        mips.published(r.shown.as_ref().map(|old| old.held), r.tail_first.unwrap_or(t.held), reused);
                     }
                     r.shown = Some(t.clone());
                 }
@@ -1611,18 +1662,18 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming, written, streamed) = {
+        let (tex, coming, written, streamed, tail) = {
             let mut books = self.books();
             match books.get(handle) {
                 Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there), r.streamed()),
+                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there), r.streamed(), r.tail_first),
                     None if r.flying > 0 => return Seen::Coming,
                     None => return Seen::Nothing,
                 },
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words, streamed.then_some(&self.counts.view_mips)), coming, written }
+        Seen::Here { what: shown(&tex, words, streamed.then_some(&self.counts.view_mips), tail), coming, written }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1635,7 +1686,7 @@ impl Files {
                     let (writes, left) = ([p.asked, p.read, p.there], p.left);
                     format!(", the title's own at {:#x} (writes told of, read, shown: {writes:?}, left: {left})", p.address)
                 });
-                let shown = r.shown.as_ref().map(|t| t.held);
+                let shown = r.shown.as_ref().map(|t| r.tail_first.unwrap_or(t.held));
                 let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
                 format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
             })
@@ -1657,12 +1708,12 @@ impl Files {
             let _now = self.card.hurry(handle);
             self.wait(limit, ready);
         }
-        let (tex, streamed) = {
+        let (tex, streamed, tail) = {
             let mut books = self.books();
             let r = books.get(handle)?;
-            (r.shown.clone()?, r.streamed())
+            (r.shown.clone()?, r.streamed(), r.tail_first)
         };
-        shown(&tex, words, streamed.then_some(&self.counts.view_mips))
+        shown(&tex, words, streamed.then_some(&self.counts.view_mips), tail)
     }
 
     /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
@@ -1740,7 +1791,8 @@ impl Files {
              forgotten; {}{}; R15 idle_extra_peak_mib={peak} idle_hits_while_extended={hits}; \
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
-             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={}",
+             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={} \
+             v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1776,6 +1828,7 @@ impl Files {
             n(&c.view_mips[0]), n(&c.view_mips[1]), n(&c.view_mips[2]), n(&c.view_mips[3]),
             n(&c.retired_outside), n(&c.demand_frames), u8::from(self.share_uploads),
             n(&c.scene_limits), n(&c.scene_early_entries), n(&c.scene_early_bytes),
+            u8::from(self.share_tails), n(&c.tail_checks), n(&c.tail_ready), n(&c.tail_shared), n(&c.tail_bytes), n(&c.tail_published),
         )
     }
 }

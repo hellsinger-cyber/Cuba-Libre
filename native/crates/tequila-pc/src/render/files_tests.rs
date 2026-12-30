@@ -9,6 +9,81 @@ use super::super::testgpu::Gpu;
 use super::*;
 
 #[test]
+fn v30_tail_shares_only_a_published_equal_cost_resource_and_keeps_the_requested_view() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 16, 16, 1, 5, 98), 30);
+    let parent = file.range(Kind::Whole, 0, Some(93));
+    let tail = file.range(Kind::Whole, 1, Some(93));
+    let name = Name { path: 7, index: 93, first: 0 };
+    // Prime the device's ordinary footprint cache, including on adapters
+    // whose minimum placement is 64 KiB instead of 4 KiB.
+    let probe = Tex::new(&f.card, &file.key, &file.layout, 1);
+    assert!(probe.there().is_some());
+    let budget = probe.bytes();
+    drop(probe);
+    let original = f.hand_out(&parent);
+    b.read(original, 0, &file.tiled, true);
+    f.issued(original);
+    let miss = |range: Range| {
+        let h = f.hand_out(&range);
+        assert!(f.wants_reads(h));
+        f.release(h);
+    };
+    miss(tail); // Pending upload cannot supply another range.
+    f.settle();
+    let source = b.texture(original).unwrap();
+    assert!(source.bytes() <= budget);
+    miss(Range { shifted: true, ..tail });
+    miss(Range { cpu_read: true, ..tail });
+    miss(Range { kind: Kind::InPlace, ..tail });
+    miss(Range { content: Some(Content { path: 8, index: 93 }), ..tail });
+    miss(file.range(Kind::Whole, 1, Some(94)));
+    let mut other = tail;
+    other.desc[8] = 99;
+    miss(other);
+    let cancelled = f.hand_out(&tail);
+    assert_eq!(f.wants_reads(cancelled), !f.share_tails);
+    f.release(cancelled);
+    assert_eq!(f.books().store.named[&name].users, 1);
+    let h = f.hand_out(&tail);
+    assert_eq!(f.wants_reads(h), !f.share_tails);
+    if f.wants_reads(h) {
+        b.read(h, 0, &file.tiled, true);
+    }
+    f.issued(h);
+    f.release(original);
+    f.books().store.trim(0, None);
+    f.settle();
+    let result = b.texture(h).unwrap();
+    assert_eq!(Arc::ptr_eq(&source, &result), f.share_tails);
+    for level in 1..5 {
+        let got = f.card.read(&result, &file.layout, level).unwrap();
+        assert_eq!(got, file.pieces[&(level, 0)]);
+    }
+    let mut limited = view_from(0);
+    limited[5] = 3;
+    let Seen::Here { what: Some(srv), .. } = f.view(h, 11, 1, Some(&limited)) else { panic!("no SRV") };
+    assert_eq!((srv.words[4] + result.base, srv.words[5]), (1, 2));
+    let default = f.now(h, None, Duration::ZERO).unwrap();
+    assert_eq!(default.words[4] + result.base, 1);
+    let later = f.now(h, Some(&view_from(2)), Duration::ZERO).unwrap();
+    assert_eq!(later.words[4] + result.base, 2);
+    f.moved(&result);
+    assert_eq!(b.said(), [(11, 1, Some((1 - result.base, 2)), false)]);
+    f.release(h);
+    if f.share_tails {
+        assert_eq!(f.books().store.named[&name].users, 0);
+        miss(tail); // No revival of an idle parent.
+    }
+    f.books().store.trim(0, None);
+    assert_eq!(f.counts.tail_shared.load(Relaxed), if f.share_tails { 2 } else { 0 });
+    assert_eq!(f.counts.tail_published.load(Relaxed), u64::from(f.share_tails));
+    println!("{}", f.line());
+    b.quiet();
+}
+
+#[test]
 fn r21_racing_complete_reads_share_only_the_upload_and_publish_in_order() {
     let Some(b) = Bench::new() else { return };
     let f = &b.port;
