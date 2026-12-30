@@ -335,6 +335,7 @@ struct Store {
     extra_peak: u64,
     extended: bool,
     idle_hits_while_extended: u64,
+    idle_zero_tail: u64,
     late_shared: u64,
     late_unplaced: u64,
     times: u64,
@@ -396,10 +397,16 @@ impl Store {
     /// Lets go of those nobody has, but for so many bytes. How many went.
     fn trim(&mut self, bytes: u64, mut retired: Option<&mut Vec<Arc<Tex>>>) -> u64 {
         let mut n = 0;
-        while self.kept_bytes > bytes
+        // A handle can leave before placement. Its idle entry then carries a
+        // zero charge even after the upload allocates memory. At zero allowance
+        // detach that tail as well. Jobs, views and in-flight lists keep their
+        // own references. A positive allowance retains the original LRU rule.
+        while (self.kept_bytes > bytes || bytes == 0)
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
+                debug_assert_eq!(s.users, 0);
+                self.idle_zero_tail += u64::from(self.kept_bytes == 0);
                 self.kept_bytes -= s.bytes;
                 if let Some(out) = retired.as_mut() {
                     out.push(s.tex);
@@ -1672,11 +1679,11 @@ impl Files {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (there, slots, flying, open, kept, kept_bytes, plain, peak, hits, m, late, unplaced) = {
+        let (there, slots, flying, open, kept, kept_bytes, plain, peak, hits, m, late, unplaced, zero_tail) = {
             let b = self.books();
             let all = b.all.iter().filter_map(|(_, r)| r.as_ref());
             let (there, slots, flying, open) = all.fold((0, 0, 0, 0), |(t, s, f, o), r| (t + 1, s + r.slots.len(), f + r.flying, o + r.changes.len()));
-            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.extra_peak >> 20, b.store.idle_hits_while_extended, b.mips, b.store.late_shared, b.store.late_unplaced)
+            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.extra_peak >> 20, b.store.idle_hits_while_extended, b.mips, b.store.late_shared, b.store.late_unplaced, b.store.idle_zero_tail)
         };
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
         let shown = n(&c.shown).max(1);
@@ -1687,7 +1694,7 @@ impl Files {
              forgotten; {}{}; R15 idle_extra_peak_mib={peak} idle_hits_while_extended={hits}; \
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
-             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}",
+             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1970,3 +1977,26 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[test]
+fn v24_zero_allowance_detaches_only_unclaimed_late_placements() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let card = Card::new(&gpu.device).unwrap();
+    let key = tiles::tests::described(3, 512, 256, 1, 10, 98);
+    let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 2);
+    let name = Name { path: 7, index: 8, first: 2 };
+    let mut store = Store::default();
+    assert!(matches!(store.enter(name, key, &tex, false), Entered::New));
+    let mut retired = Vec::new();
+    assert_eq!(store.trim(0, Some(&mut retired)), 0);
+    store.leave(name, &tex);
+    assert_eq!(store.kept_bytes, 0);
+    let placed = tex.there().unwrap();
+    assert!(tex.bytes() > 0);
+    assert_eq!(store.trim(1, Some(&mut retired)), 0);
+    assert_eq!(store.trim(0, Some(&mut retired)), 1);
+    assert_eq!(store.idle_zero_tail, 1);
+    assert!(store.kept.is_empty() && store.named.is_empty());
+    retired.clear();
+    assert!(Arc::ptr_eq(&placed, &tex.there().unwrap()));
+}

@@ -683,8 +683,35 @@ impl Event {
     }
 }
 
+// Smaller placed allocation per old -> new mip copy job, summed per submitted
+// flight until the worker retires it. Shared sources may count in several jobs.
+// This measures pending copy pairs, not unique resident VRAM or post-fence views.
+#[derive(Default)]
+struct PendingPairs {
+    live: AtomicU64,
+    peak: AtomicU64,
+    total: AtomicU64,
+}
+
+impl PendingPairs {
+    fn submitted(&self, bytes: u64) {
+        if bytes != 0 {
+            let now = self.live.fetch_add(bytes, Relaxed) + bytes;
+            self.peak.fetch_max(now, Relaxed);
+            self.total.fetch_add(bytes, Relaxed);
+        }
+    }
+
+    fn retired(&self, bytes: u64) {
+        if bytes != 0 {
+            self.live.fetch_sub(bytes, Relaxed);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Counts {
+    pairs: PendingPairs,
     made: AtomicU64,
     /// Microseconds.
     making: AtomicU64,
@@ -1575,7 +1602,8 @@ impl Card {
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; {} allocation queries reused; R14 heaps reopened={} r14_exact_holes={} r14_exact_mib={}; \
              r20_preflight={} r20_fit={} r20_reject={} r20_fallback={} r20_alternate={}; \
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
-             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}",
+             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}; \
+             v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1604,6 +1632,7 @@ impl Card {
             u8::from(self.reuse_heaps), n(&c.spare_saves), n(&c.spare_hits),
             n(&c.tighter_uploads), n(&c.pending_reused), n(&c.early_packs), n(&c.inner_exact), n(&c.small_packs), n(&c.v22_rebound_skips),
             n(&c.v23_packed), n(&c.v23_reopened), n(&c.v23_only_free),
+            n(&c.pairs.live), n(&c.pairs.peak), n(&c.pairs.total),
         )
     }
 }
@@ -1630,6 +1659,7 @@ pub(super) enum Done {
 /// A list on its way: the fence's value when it is done, what it does, what it was recorded with, and all it names.
 struct Flight {
     value: u64,
+    pair_bytes: u64,
     jobs: Vec<Job>,
     moves: Vec<(Arc<Tex>, Arc<Made>)>,
     recorded: Recorded,
@@ -1639,8 +1669,9 @@ struct Flight {
 type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
-fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
+fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) -> u64 {
     let c = &card.counts;
+    let mut pair_bytes = 0;
     for job in jobs {
         let Some(into) = job.into.for_copy() else { continue };
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
@@ -1664,6 +1695,9 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                     list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
                 }
                 c.parts_kept.fetch_add(parts.len() as u64, Relaxed);
+                if !parts.is_empty() && !Arc::ptr_eq(&old, &into) {
+                    pair_bytes += old.place.bytes.min(into.place.bytes);
+                }
                 held.push(old);
             }
             for u in &job.uploads {
@@ -1676,6 +1710,7 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
         }
         held.push(into);
     }
+    pair_bytes
 }
 
 /// See [`Card::hurry`].
@@ -1796,8 +1831,12 @@ impl Worker {
             }
             // (What cannot be sent is over as well: its handle must not wait for it.)
             let mut held = Vec::new();
-            match self.record(card, |list| fill(card, list, &jobs, &mut held)) {
-                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), recorded, _held: held }),
+            let mut pair_bytes = 0;
+            match self.record(card, |list| pair_bytes = fill(card, list, &jobs, &mut held)) {
+                Ok((value, recorded)) => {
+                    card.counts.pairs.submitted(pair_bytes);
+                    self.flights.push_back(Flight { value, pair_bytes, jobs, moves: Vec::new(), recorded, _held: held });
+                }
                 Err(why) => {
                     card.failed(&why);
                     self.land(card, u64::MAX, done);
@@ -1874,7 +1913,7 @@ impl Worker {
         // SAFETY: two textures of one description each; both are held until the list has run.
         let copies = |list: &ID3D12GraphicsCommandList7| held.iter().zip(&moves).for_each(|(old, (_, new))| unsafe { list.CopyResource(&new.resource, &old.resource) });
         match self.record(card, copies) {
-            Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held }),
+            Ok((value, recorded)) => self.flights.push_back(Flight { value, pair_bytes: 0, jobs: Vec::new(), moves, recorded, _held: held }),
             Err(why) => card.failed(&why),
         }
     }
@@ -1890,6 +1929,7 @@ impl Worker {
                 let _ = unsafe { card.fence.SetEventOnCompletion(f.value, HANDLE::default()) };
             }
             let f = self.flights.pop_front().expect("just seen");
+            card.counts.pairs.retired(f.pair_bytes);
             f.jobs.into_iter().for_each(|j| done(Done::Filled(j)));
             for (t, new) in f.moves {
                 card.counts.moved.fetch_add(1, Relaxed);
@@ -2003,6 +2043,23 @@ mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn v24_copy_pairs_follow_submitted_flights() {
+        let pairs = PendingPairs::default();
+        pairs.submitted(4096);
+        pairs.submitted(8192);
+        pairs.retired(4096);
+        pairs.submitted(0);
+        pairs.retired(0);
+        assert_eq!(pairs.live.load(Relaxed), 8192);
+        pairs.retired(8192);
+        pairs.submitted(4096);
+        pairs.retired(4096);
+        assert_eq!(pairs.live.load(Relaxed), 0);
+        assert_eq!(pairs.peak.load(Relaxed), 12288);
+        assert_eq!(pairs.total.load(Relaxed), 16384);
+    }
 
     // Exercise both Texture memory settings without changing the environment
     // of another test. Card::new only registers a Weak for emergency cleanup.
@@ -2826,7 +2883,10 @@ mod tests {
             let kept: Vec<(u32, u32)> = (first..l.desc.mips).flat_map(|m| (0..tiles::slices(&l)).map(move |s| (m, s))).filter_map(|(m, s)| Card::common(&old, &new, m, s)).collect();
             let uploads = if first > 0 { vec![card.lay(&new, &read, &read.pieces((0, first)).0).expect("room").0] } else { Vec::new() };
             card.send(Job { handle: 2, into: new.clone(), uploads, kept: Some((old.clone(), kept)), ahead: false, since: now });
+            let before = card.counts.pairs.total.load(Relaxed);
             assert_eq!(settle(&card, &mut worker), [1, 2]);
+            assert_eq!(card.counts.pairs.live.load(Relaxed), 0);
+            assert_eq!(card.counts.pairs.total.load(Relaxed) - before, old.bytes().min(new.bytes()));
             for level in 0..l.desc.mips {
                 let want: Vec<u8> = (0..tiles::slices(&l)).flat_map(|s| painted[&(level, s)].clone()).collect();
                 assert_eq!(card.read(&new, &l, level).expect("read"), want, "level {level} of {k:?}");
