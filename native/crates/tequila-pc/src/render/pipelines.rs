@@ -3026,6 +3026,12 @@ pub(crate) mod tests {
         check_disk_variants(WarmSet::Cuba25);
     }
 
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v29_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba29);
+    }
+
     fn check_disk_variants(set: WarmSet) {
         use crate::render::ahead::{self, OFTEN, Wanted, name_of};
         use std::collections::HashSet;
@@ -3050,7 +3056,7 @@ pub(crate) mod tests {
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::with(&device, pack, 0, Some(read_only)).unwrap();
         let mut catalog = crate::render::created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
-        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25) {
+        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) {
             // The final state was first seen on this PC. Use the same supplementary
             // catalog as startup, including it when testing an aged out history.
             catalog.extend(crate::render::created::pipelines(&root.join("Profile/cache/pipelines/pc/created.bin")).unwrap());
@@ -3066,6 +3072,7 @@ pub(crate) mod tests {
             let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
             assert_eq!(ids(&wanted), targets.iter().map(|&(_, id)| id).collect::<Vec<_>>());
             let previous = match set {
+                WarmSet::Cuba29 => WarmSet::Cuba25,
                 WarmSet::Cuba25 => WarmSet::Cuba24,
                 WarmSet::Cuba24 => WarmSet::Cuba21,
                 WarmSet::Cuba21 => WarmSet::Cuba20,
@@ -3081,9 +3088,15 @@ pub(crate) mod tests {
                 WarmSet::R13 => WarmSet::R12,
                 _ => WarmSet::R11,
             };
-            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25) {
+            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) {
                 let kept = previous.targets().len();
-                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba25 {
+                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba29 {
+                    assert_eq!(ahead::v24_selected(&wanted), 16);
+                    assert_eq!(ahead::v25_selected(&wanted), 16);
+                    assert_eq!(ahead::v29_selected(&wanted[..kept]), 0);
+                    assert_eq!(ahead::v29_selected(&wanted), 2);
+                    &[(false, Some(0x12c32cee59fd7459)), (false, Some(0xbb343fc8e6684a20))]
+                } else if set == WarmSet::Cuba25 {
                     assert_eq!(ahead::v24_selected(&wanted), 16);
                     assert_eq!(ahead::v25_selected(&wanted[..kept]), 0);
                     assert_eq!(ahead::v25_selected(&wanted), n - kept);
@@ -3290,7 +3303,7 @@ pub(crate) mod tests {
             // v1.9 PC. Count these against the unmodified history, too.
             let recorded = ids(&local).into_iter().collect::<HashSet<_>>();
             let missing_before = previous.targets().iter().filter(|(_, id)| !recorded.contains(id)).count();
-            if !matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25) { assert_eq!(missing_before, 0); }
+            if !matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) { assert_eq!(missing_before, 0); }
             assert_eq!(ahead::protect(&mut old, room, &catalog, previous, cached), (previous.targets().len(), missing_before));
             let original = ids(&old);
             if set == WarmSet::Cuba16 {
@@ -3319,7 +3332,7 @@ pub(crate) mod tests {
             // the local history, not absent from the compiled disk cache.
             let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).map_or(0, |i| i + 1)).collect();
             let recovered = missing_before + prior.iter().filter(|&&slot| slot == 0).count();
-            if matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25) {
+            if matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) {
                 let kept = previous.targets().len();
                 let new = &targets[kept..];
                 let mut aged = old.clone();
@@ -3338,10 +3351,11 @@ pub(crate) mod tests {
                 let mut mixed = aged.clone();
                 let local_slot = if set == WarmSet::Cuba20 { 3 } else { 1 };
                 mixed.push(wanted[kept + local_slot].clone());
-                let valid = |p: &Pipeline, q| name_of(p, q) != new[2].1 && cached(p, q);
+                let rejected_slot = if set == WarmSet::Cuba29 { 0 } else { 2 };
+                let valid = |p: &Pipeline, q| name_of(p, q) != new[rejected_slot].1 && cached(p, q);
                 assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, valid), (n - 1, new.len() - 2));
                 let mut expected = ids(&wanted);
-                expected.remove(kept + 2);
+                expected.remove(kept + rejected_slot);
                 assert_eq!(ids(&mixed[..n - 1]), expected);
                 assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 1));
                 assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 0));

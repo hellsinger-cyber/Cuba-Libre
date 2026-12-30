@@ -113,7 +113,7 @@ pub(super) fn prioritize(before: &mut [Wanted], room: usize, order: &str) -> usi
 // each). A mesh/pixel pair is not sufficient: two have three render variants.
 // The first stage id only avoids serializing the rest of the catalog on startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21, Cuba24, Cuba25 }
+pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21, Cuba24, Cuba25, Cuba29 }
 
 impl WarmSet {
     pub(super) fn targets(self) -> &'static [(u64, Name)] {
@@ -132,7 +132,8 @@ impl WarmSet {
             Self::Cuba20 => &SLOW[..102],
             Self::Cuba21 => &SLOW[..105],
             Self::Cuba24 => &SLOW[..121],
-            Self::Cuba25 => &SLOW,
+            Self::Cuba25 => &SLOW[..137],
+            Self::Cuba29 => &SLOW,
         }
     }
 
@@ -140,15 +141,15 @@ impl WarmSet {
     // A hit in local history must not pre-empt one found later in the catalog.
     fn within(self, room: usize) -> &'static [(u64, Name)] {
         match self {
-            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
-            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 => &SLOW[..room.min(self.targets().len())],
+            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 | Self::Cuba29 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
+            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 | Self::Cuba29 => &SLOW[..room.min(self.targets().len())],
             _ => self.targets(),
         }
     }
 }
 
 const QUAD_DRAW: (u64, Name) = (0x9f8bed86647076d8, 0x710cf35003464fae3c10864b715ac653);
-const SLOW: [(u64, Name); 137] = [
+const SLOW: [(u64, Name); 139] = [
     (0x177fdca597643074, 0xf4d8d837caacd5075a46e418e552e8bd),
     (0xc31b9984b7fa1ab1, 0xb72c12bba2c4e0a5fd4357c66debff09),
     (0x8ad7dd4e65fd5d29, 0xb96b8929c9778be9c574da9aeddc7aec),
@@ -320,7 +321,15 @@ const SLOW: [(u64, Name); 137] = [
     (0xabff69182f4d0889, 0x6cbb85f274a2fc2bdd8a9d2cee955ca5), // 100 ms
     (0x3e3a42eff1581db4, 0x0e69554b034ba2946dbd074a5e09697a), // 1035 ms
     (0x64f1900f6be183dd, 0x69cd4993dc082eb20b71bd23dfbadd5f), // 167 ms
+    // v2.8.0, 2026-12-30. Two on-demand disk hits, exact non-quad states.
+    (0xf851519164999225, 0xc78708549fdc1337d5f20bd2aa2546ba), // XeSS 2x, 1441 ms
+    (0xb1a6d299fd26d0e6, 0x0f5610cc4c0d60e5ca84a50a19b8b78c), // DLSS 3x, 70 ms
 ];
+
+pub(super) fn v29_selected(protected: &[Wanted]) -> usize {
+    let extra = &WarmSet::Cuba29.targets()[WarmSet::Cuba25.targets().len()..];
+    protected.iter().filter(|(p, q)| !*q && slow_slot(p, extra).is_some()).count()
+}
 
 pub(super) fn v24_selected(protected: &[Wanted]) -> usize {
     let extra = &WarmSet::Cuba24.targets()[WarmSet::Cuba21.targets().len()..];
@@ -713,6 +722,40 @@ mod tests {
         assert_eq!(all.len(), 88);
         assert_eq!(all[87], (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885));
         assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn v29_adds_only_two_draws_after_all_existing_priorities() {
+        let old = WarmSet::Cuba25.targets();
+        let all = WarmSet::Cuba29.targets();
+        assert_eq!(old.len(), 137);
+        assert_eq!(all.len(), old.len() + 2);
+        assert_eq!(&all[..old.len()], old);
+        assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+        for room in 0..=old.len() {
+            assert_eq!(WarmSet::Cuba29.within(room), WarmSet::Cuba25.within(room));
+        }
+        for room in old.len()..=all.len() {
+            assert_eq!(WarmSet::Cuba29.within(room), &all[..room]);
+        }
+        assert_eq!(WarmSet::Cuba29.within(6144), all);
+    }
+
+    #[test]
+    fn v29_same_programs_different_state_do_not_probe_disk() {
+        for (mesh, pixel) in [
+            (0xf851519164999225, 0x12c32cee59fd7459),
+            (0xb1a6d299fd26d0e6, 0xbb343fc8e6684a20),
+        ] {
+            let mut p = of(&pair(1, pixel));
+            p.vertex = None;
+            p.mesh = Some(mesh);
+            let mut local = vec![(p.clone(), false), (p.clone(), true)];
+            let before = local.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+            assert_eq!(protect(&mut local, 6144, &[p], WarmSet::Cuba29, |_, _| panic!("unmatched state")), (0, 0));
+            assert_eq!(v29_selected(&local), 0);
+            assert_eq!(local.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>(), before);
+        }
     }
 
     #[test]
