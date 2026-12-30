@@ -1,5 +1,15 @@
 # Cuba Libre changes
 
+## v2.9.0 Stability
+
+The private profile continues from a separate copy of v2.8.0. It uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains available. Saves and cache updates stay in the version you play.
+
+* Two exact cached pipeline states that stalled during the previous drives join the 137 protected states in the existing warm-up budget. The driver and cache must accept the requested variants. This can move work to startup.
+* After three consecutive fresh WDDM readings with at least 32 MiB of local-memory demotion, the texture uploader can recycle a bounded part of a backlog or pick up later releases before the next batch. Only slots whose last references have gone qualify. The two batches share a limit of 64. The renderer keeps upload priorities, fence rules and texture quality intact.
+* Graphics lists with six colour targets and depth can reuse an identical prefix or suffix of a recent read-only descriptor table. Every requested slot is checked after the usual waits, lookups and offset calculations. The temporary index resets for every list. The existing GPU samples at 1712×960 now identify draw types and the presence of a recurring mesh and pixel program pair. The two breakdowns cover the same intervals.
+
+The changes keep shader contents, pipeline keys and cache formats unchanged. For isolated comparisons set `CUBA_LIBRE_V29_PSO`, `CUBA_V29_PRESSURE`, `CUBA_V29_DRAW` or `CUBA_V29_MIX` to `0` individually before launch. The last switch controls only the extra attribution. Compare matching routes, including an interior exit after a map visit. Real frame rates, stutters and visual results still require gameplay measurements.
+
 ## v2.8.0 Stability
 
 This private build starts with Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The local profile starts from an independent copy of v2.7.0. Saves do not sync between versions.

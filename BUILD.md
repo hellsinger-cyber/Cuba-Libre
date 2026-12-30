@@ -1,6 +1,6 @@
-# Build Cuba Libre v2.8.0 Stability on Windows
+# Build Cuba Libre v2.9.0 Stability on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.8.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.9.0 source.
 
 ## Tools
 

@@ -1,12 +1,22 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v2.8.0 Stability
+# Cuba Libre v2.9.0 Stability
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
 Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1080p and 1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
 **[Install on Windows](INSTALL.md)** · [Reference drives](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+
+## v2.9.0 Stability
+
+The private profile continues from a separate copy of v2.8.0. It uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains available. Saves and cache updates stay in the version you play.
+
+* Two exact cached pipeline states that stalled during the previous drives join the 137 protected states in the existing warm-up budget. The driver and cache must accept the requested variants. This can move work to startup.
+* After three consecutive fresh WDDM readings with at least 32 MiB of local-memory demotion, the texture uploader can recycle a bounded part of a backlog or pick up later releases before the next batch. Only slots whose last references have gone qualify. The two batches share a limit of 64. The renderer keeps upload priorities, fence rules and texture quality intact.
+* Graphics lists with six colour targets and depth can reuse an identical prefix or suffix of a recent read-only descriptor table. Every requested slot is checked after the usual waits, lookups and offset calculations. The temporary index resets for every list. The existing GPU samples at 1712×960 now identify draw types and the presence of a recurring mesh and pixel program pair. The two breakdowns cover the same intervals.
+
+The changes keep shader contents, pipeline keys and cache formats unchanged. For isolated comparisons set `CUBA_LIBRE_V29_PSO`, `CUBA_V29_PRESSURE`, `CUBA_V29_DRAW` or `CUBA_V29_MIX` to `0` individually before launch. The last switch controls only the extra attribution. Compare matching routes, including an interior exit after a map visit. Real frame rates, stutters and visual results still require gameplay measurements.
 
 ## v2.8.0 Stability
 
