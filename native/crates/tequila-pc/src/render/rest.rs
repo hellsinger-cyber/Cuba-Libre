@@ -111,18 +111,94 @@ fn needed(back: u32) -> u32 {
     REST << back.min(DOUBLED)
 }
 
+// The menu can run at 30 FPS while the world runs at 15. Do not let a
+// short map visit age the whole working set out of the texture pool.
+// This is a deferral of existing allocations only, never a reservation.
+const MAP_HOLD: Duration = Duration::from_secs(20);
+const MAP_LIMIT: u64 = 320 << 20;
+const MAP_RESERVE: u64 = 320 << 20;
+const MAP_RECOVERY: u32 = 16;
+const MAP_IDLE: u32 = 3;
+
+fn map_policy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CUBA_LIBRE_V211_MAP").is_ok_and(|v| v.trim() == "0"))
+}
+
+#[derive(Default, Clone, Copy)]
+struct Visit {
+    open: u32,
+    close: u32,
+    since: Option<Instant>,
+}
+
+impl Visit {
+    fn step(&mut self, now: u32, active: bool, at: Instant) {
+        if active && (self.open == 0 || self.close != 0) {
+            *self = Self { open: now, close: 0, since: Some(at) };
+        } else if !active && self.open != 0 {
+            if self.close == 0 {
+                self.close = now;
+            } else if now.saturating_sub(self.close) > MAP_RECOVERY {
+                *self = Self::default();
+            }
+        }
+    }
+
+    fn protect(self, now: u32, at: Instant, free: u64, left: Left) -> bool {
+        left == Left::Short && free >= MAP_RESERVE && self.open != 0
+            && (self.close == 0 || now == self.close)
+            && self.since.is_some_and(|start| at.saturating_duration_since(start) < MAP_HOLD)
+    }
+
+    fn recent(self, used: u32) -> bool {
+        used != 0 && used <= self.open && self.open - used <= 8
+    }
+
+    // Only consider a target written during the visit, unused since the
+    // transition, with a different writer in a later world interval.
+    // Both boundary scans can contain a mix of menu and world draws.
+    fn reclaim(self, now: u32, used: u32, written: u32) -> bool {
+        self.close != 0 && now.saturating_sub(self.close) <= MAP_RECOVERY
+            && written > self.open && written <= used && used < self.close
+            && now.saturating_sub(used) >= MAP_IDLE
+    }
+}
+
+pub(super) struct Pick {
+    pub(super) index: usize,
+    // Early candidates must still have the exact same last use under
+    // the object table write lock. Normal retirements keep their old test.
+    early_use: Option<u32>,
+}
+
+impl Pick {
+    pub(super) fn early(&self) -> bool {
+        self.early_use.is_some()
+    }
+
+    pub(super) fn valid(&self, books: &Books, turns: &Turns, left: Left, small: bool) -> bool {
+        match self.early_use {
+            Some(used) => turns.used.load(Relaxed) == used,
+            None => books.still_for(turns, left, small),
+        }
+    }
+}
+
 /// What the last look found, in bytes: all in the pool that are there, and those of them that could go.
 #[derive(Clone, Copy, Default)]
 struct Found {
     count: usize,
     bytes: u64,
     resting: u64,
+    deferred: u64,
 }
 
 struct Looked {
     at: Instant,
     frames: u32,
     found: Found,
+    visit: Visit,
 }
 
 pub(super) struct Books {
@@ -140,7 +216,7 @@ impl Default for Books {
     fn default() -> Books {
         Books {
             now: AtomicU32::new(1),
-            looked: Mutex::new(Looked { at: Instant::now(), frames: 0, found: Found::default() }),
+            looked: Mutex::new(Looked { at: Instant::now(), frames: 0, found: Found::default(), visit: Visit::default() }),
             came: Mutex::default(),
             lies: Mutex::default(),
             went: Default::default(),
@@ -184,7 +260,44 @@ impl Books {
         self.look_with(all, left, false)
     }
 
-    pub(super) fn look_with<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool) -> Vec<usize> {
+    #[cfg(test)]
+    fn look_with<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool) -> Vec<usize> {
+        self.select(all, left, small, Visit::default(), false).into_iter().map(|p| p.index).collect()
+    }
+
+    pub(super) fn choose<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool) -> Vec<Pick> {
+        if !small || !map_policy() || !super::frames::world_drawn() {
+            return self.select(all, left, small, Visit::default(), false);
+        }
+        let now = self.now();
+        let at = Instant::now();
+        let active = tequila_input::map_updating();
+        let visit = {
+            let mut looked = lock(&self.looked);
+            looked.visit.step(now, active, at);
+            looked.visit
+        };
+        if visit.open == 0 {
+            return self.select(all, left, small, visit, false);
+        }
+        let free = if left == Left::Short && (visit.close == 0 || now == visit.close) {
+            card::memory_used().map_or(0, |[used, budget]| budget.saturating_sub(used))
+        } else {
+            0
+        };
+        let protect = visit.protect(now, at, free, left);
+        let picked = self.select(all, left, small, visit, protect);
+        if now == visit.open || now == visit.open + 12 || (visit.close != 0 && matches!(now - visit.close, 0 | 4 | 10 | MAP_RECOVERY)) {
+            let phase = if visit.close == 0 { "open" } else { "return" };
+            let age = now - visit.close.max(visit.open);
+            let memory = card::memory().map(card::memory_line).unwrap_or_default();
+            let held = lock(&self.looked).found.deferred >> 20;
+            tracing::info!("Cuba Libre 2.1.1 map {phase}+{age}: deferred={held} MiB, pressure={left:?}, {memory}, {}", self.line());
+        }
+        picked
+    }
+
+    fn select<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool, visit: Visit, protect: bool) -> Vec<Pick> {
         let grace = first_rest(small, left);
         let now = self.now.fetch_add(1, Relaxed);
         let all: Vec<_> = all.collect();
@@ -198,19 +311,31 @@ impl Books {
         }
         let came = lock(&self.came);
         let mut found = Found { count: all.len(), ..Default::default() };
-        let mut may: Vec<(u32, u64, usize)> = Vec::new();
+        let mut may: Vec<(u32, u64, usize, Option<u32>)> = Vec::new();
         for (n, (object, turns, bytes)) in all.iter().enumerate() {
             found.bytes += bytes;
             let used = turns.used.load(Relaxed);
             // (Two that were used in the time of one look have no order. So the other one has to come a whole look later.)
-            let over = || turns.pages.iter().any(|&page| last[page as usize] > used + 1);
             let back = came.get(object).map_or(0, |c| c.back);
             let idle = if back == 0 { grace } else { needed(back) };
-            if now.saturating_sub(used) >= idle && over() {
-                found.resting += bytes;
-                if left == Left::Little || back == 0 {
-                    may.push((back, *bytes, n));
-                }
+            let normal = now.saturating_sub(used) >= idle;
+            let early = !normal && left != Left::Enough && (back == 0 || left == Left::Little)
+                && visit.reclaim(now, used, turns.written.load(Relaxed));
+            if !normal && !early {
+                continue;
+            }
+            let after = if early { visit.close } else { 0 };
+            if !turns.pages.iter().any(|&page| {
+                let latest = last[page as usize];
+                latest > used.saturating_add(1) && latest > after
+            }) {
+                continue;
+            }
+            found.resting += bytes;
+            if protect && back == 0 && visit.recent(used) && *bytes <= MAP_LIMIT - found.deferred {
+                found.deferred += bytes;
+            } else if left == Left::Little || back == 0 {
+                may.push((back, *bytes, n, early.then_some(used)));
             }
         }
         drop(came);
@@ -219,14 +344,14 @@ impl Books {
             return Vec::new();
         }
         // Those that came back least often first, and of them the largest.
-        may.sort_unstable_by_key(|&(back, bytes, n)| (back, std::cmp::Reverse(bytes), n));
+        may.sort_unstable_by_key(|&(back, bytes, n, _)| (back, std::cmp::Reverse(bytes), n));
         let mut sum = 0;
-        let fits = |&(_, bytes, _): &(u32, u64, usize)| {
+        let fits = |&(_, bytes, _, _): &(u32, u64, usize, Option<u32>)| {
             let fits = sum == 0 || sum + bytes <= MOST_BYTES;
             sum += if fits { bytes } else { 0 };
             fits
         };
-        may.into_iter().filter(fits).take(MOST).map(|(.., n)| n).collect()
+        may.into_iter().filter(fits).take(MOST).map(|(_, _, index, early_use)| Pick { index, early_use }).collect()
     }
 
     /// Whether one that was to go in the last look was not used since. (Asked while nobody can come for it.)
@@ -276,7 +401,7 @@ impl Books {
     }
 
     pub(super) fn line(&self) -> String {
-        let Found { count, bytes, resting } = lock(&self.looked).found;
+        let Found { count, bytes, resting, .. } = lock(&self.looked).found;
         let [went, went_bytes, back, back_bytes] = [&self.went[0], &self.went[1], &self.back[0], &self.back[1]].map(|n| n.load(Relaxed));
         format!(
             "{count} lie over one another in the engine's pool, {} MiB, and {} MiB of those rest; {went} went for want of room, {} MiB, and {back} came back, {} MiB",
@@ -307,6 +432,8 @@ mod tests {
         }
         went
     }
+
+    include!("rest_map_tests.rs");
 
     #[test]
     fn private_r5_earlier_retirement_still_requires_a_later_overwrite() {

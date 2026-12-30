@@ -29,6 +29,7 @@ mod linearlook;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
+pub use mouselook::map_updating;
 mod native_actions;
 pub mod pad;
 pub mod pads;

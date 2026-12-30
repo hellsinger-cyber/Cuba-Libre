@@ -1364,6 +1364,14 @@ unsafe fn map_active_at(base: usize, handler: u64, cam: u64, recent: bool) -> bo
     }
 }
 
+/// A hint for the renderer's memory policy. Only read the input thread's
+/// validated camera publication, never dereference its widgets off-thread.
+pub fn map_updating() -> bool {
+    let last = LAST_MAP_UPDATE_US.load(Ordering::Acquire);
+    last != 0 && LIVE_MAP_CAM.load(Ordering::Acquire) != 0
+        && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US
+}
+
 /// The title's map is open and updating.
 pub fn map_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
