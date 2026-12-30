@@ -311,6 +311,8 @@ pub(crate) struct Counts {
     pub(super) recovered_bytes: AtomicU64,
     pub(super) spare_unpacks: AtomicU64,
     pub(super) spare_bytes: AtomicU64,
+    pub(super) third_unpacks: AtomicU64,
+    pub(super) third_bytes: AtomicU64,
     pub(super) prefix_unpacks: AtomicU64,
     pub(super) prefix_bytes: AtomicU64,
     pub(super) triangles: AtomicU64,
@@ -823,7 +825,7 @@ impl Rays {
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; R8 shared unpacks={} scratch_bytes_avoided={}; \
              R14 nonadjacent_unpacks={} nonadjacent_scratch_bytes_avoided={}; R15 displaced_unpacks={} displaced_scratch_bytes_avoided={}; \
-             R17 corner_prefix_unpacks={} prefix_scratch_bytes_avoided={}; v18_spare_unpacks={} v18_spare_scratch_bytes_avoided={}; {}",
+             R17 corner_prefix_unpacks={} prefix_scratch_bytes_avoided={}; v18_spare_unpacks={} v18_spare_scratch_bytes_avoided={}; v25_third_unpacks={} v25_third_scratch_bytes_avoided={}; {}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -857,6 +859,8 @@ impl Rays {
             n(&c.prefix_bytes),
             n(&c.spare_unpacks),
             n(&c.spare_bytes),
+            n(&c.third_unpacks),
+            n(&c.third_bytes),
             self.scratch.line()
         )
     }

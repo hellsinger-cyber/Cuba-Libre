@@ -68,7 +68,12 @@ struct Batch {
     // v1.8: a second way for collisions. Only immutable unpacking indices
     // survive here, never a GPU address or a reference to another batch.
     spare: bool,
-    displaced: [[[(u32, u32); 2]; 32]; 2],
+    // v2.5 adds a bounded victim slot. The third index is looked up only after
+    // both previous candidates miss. All three are local to this batch.
+    displaced: [[[(u32, u32); 3]; 32]; 2],
+    third: bool,
+    third_unpacks: u64,
+    third_bytes: u64,
     recovered: u64,
     recovered_bytes: u64,
     spare_unpacks: u64,
@@ -116,11 +121,16 @@ fn spare_unpacks() -> bool {
     })
 }
 
+fn third_unpack_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| spare_unpacks() && std::env::var("CUBA_V25_DXR_REUSE").map_or(true, |s| s.trim() != "0"))
+}
+
 impl Batch {
     fn take_finished(&mut self) -> Self {
         let next = Self {
             apart: self.apart, extended: self.extended, keep_displaced: self.keep_displaced,
-            spare: self.spare, corner_prefixes: self.corner_prefixes, ..Default::default()
+            spare: self.spare, third: self.third, corner_prefixes: self.corner_prefixes, ..Default::default()
         };
         std::mem::replace(self, next)
     }
@@ -149,6 +159,7 @@ impl Batch {
                 let p = &self.unpacking[i];
                 let ways = &mut self.displaced[slot][Self::displaced_bucket(p.from[0], &p.words)];
                 if self.spare {
+                    if self.third { ways[2] = ways[1]; }
                     ways[1] = ways[0];
                 }
                 ways[0] = (n, bytes);
@@ -185,22 +196,28 @@ impl Batch {
         }
         if !self.keep_displaced { return None; }
         let ways = &mut self.displaced[slot][Self::displaced_bucket(from, words)];
-        let [(first, a), (second, b)] = *ways;
+        let [(first, a), (second, b), (third, c)] = *ways;
         // Full producer equality is mandatory even on a double hash hit.
         // Remove the hit first: remember may need this same bucket again.
         let (index, to) = if let Some(to) = matching((first as usize, u64::from(a))) {
             if self.spare {
-                *ways = [ways[1], (0, 0)];
+                *ways = [ways[1], ways[2], (0, 0)];
             }
             self.recovered += 1;
             self.recovered_bytes += bytes;
             (first, to)
-        } else if self.spare {
-            let to = matching((second as usize, u64::from(b)))?;
-            ways[1] = (0, 0);
+        } else if self.spare && let Some(to) = matching((second as usize, u64::from(b))) {
+            ways[1] = ways[2];
+            ways[2] = (0, 0);
             self.spare_unpacks += 1;
             self.spare_bytes += bytes;
             (second, to)
+        } else if self.third && self.spare && c != 0 {
+            let to = matching((third as usize, u64::from(c)))?;
+            ways[2] = (0, 0);
+            self.third_unpacks += 1;
+            self.third_bytes += bytes;
+            (third, to)
         } else {
             return None;
         };
@@ -358,6 +375,39 @@ mod v18_tests {
 
     fn lookup(batch: &mut Batch, i: usize) -> Option<u64> {
         batch.previous(0, Step::Triangles, SOURCES[i], &WORDS, 256, 1)
+    }
+
+    #[test]
+    fn v25_reuses_only_exact_geometry_after_a_double_collision() {
+        for third in [false, true] {
+            let mut batch = Batch { extended: true, keep_displaced: true, spare: true, third, ..Default::default() };
+            fill(&mut batch, 5);
+            let from = SOURCES[0];
+            for i in 0..5 {
+                let mut changed = WORDS;
+                changed[i] ^= 1;
+                assert_eq!(batch.previous(0, Step::Triangles, from, &changed, 256, 1), None);
+            }
+            assert_eq!(batch.previous(0, Step::Corners, from, &WORDS, 256, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 512, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 256, 2), None);
+            batch.unpacking[0].from[1] += 16;
+            assert_eq!(lookup(&mut batch, 0), None);
+            batch.unpacking[0].from[1] = from;
+            assert_eq!(lookup(&mut batch, 0), third.then_some(256));
+            assert_eq!((batch.third_unpacks, batch.third_bytes), if third { (1, 256) } else { (0, 0) });
+            if third {
+                for i in [3, 2, 4, 1, 0, 1, 4, 2, 0, 3] {
+                    assert_eq!(lookup(&mut batch, i), Some((i as u64 + 1) * 256));
+                }
+            }
+            let done = batch.take_finished();
+            assert_eq!(done.unpacking.len(), 5);
+            assert_eq!((batch.third_unpacks, batch.third_bytes), (0, 0));
+            assert_eq!(batch.third, third);
+            fill(&mut batch, 1);
+            for i in 1..5 { assert_eq!(lookup(&mut batch, i), None); }
+        }
     }
 
     #[test]
@@ -595,7 +645,7 @@ impl Recorder {
             let mut batch = Batch {
                 small_first: self.bench.is_none() && !apart && jobs.len() <= 4 && scratch::enabled(),
                 apart, extended: extended_unpacks(), keep_displaced: keep_displaced(),
-                spare: spare_unpacks(), corner_prefixes: corner_prefixes(), ..Default::default()
+                spare: spare_unpacks(), third: third_unpack_slot(), corner_prefixes: corner_prefixes(), ..Default::default()
             };
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
@@ -1073,6 +1123,10 @@ impl Recorder {
                 if batch.spare_unpacks != 0 {
                     r.rays.counts.spare_unpacks.fetch_add(batch.spare_unpacks, Relaxed);
                     r.rays.counts.spare_bytes.fetch_add(batch.spare_bytes, Relaxed);
+                }
+                if batch.third_unpacks != 0 {
+                    r.rays.counts.third_unpacks.fetch_add(batch.third_unpacks, Relaxed);
+                    r.rays.counts.third_bytes.fetch_add(batch.third_bytes, Relaxed);
                 }
                 if batch.prefix_unpacks != 0 {
                     r.rays.counts.prefix_unpacks.fetch_add(batch.prefix_unpacks, Relaxed);
