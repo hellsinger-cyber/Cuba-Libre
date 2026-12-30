@@ -15,6 +15,22 @@ pub(in crate::render) static ONE: Mutex<()> = Mutex::new(());
 
 const PITCH: u32 = 1024;
 
+#[test]
+fn v24_water_recovers_on_second_clear_frame() {
+    let last = AtomicU64::new(u64::MAX);
+    assert!(!water_pressure(&last, 0, false));
+    for frame in [11, 13, 15] {
+        assert!(water_pressure(&last, frame, true));
+        assert!(water_pressure(&last, frame, false));
+        assert!(water_pressure(&last, frame + 1, false));
+        assert!(water_pressure(&last, frame + 1, false));
+    }
+    assert!(!water_pressure(&last, 17, false));
+    assert!(water_pressure(&last, 18, true));
+    assert!(!water_pressure(&last, 40, false));
+    assert!(!water_pressure(&last, 0, false));
+}
+
 fn made(all: &Textures, object: usize, [width, height]: [u32; 2], format: u32) -> Arc<Tex> {
     all.of(object, &[3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, 0, 5, 0]).unwrap()
 }

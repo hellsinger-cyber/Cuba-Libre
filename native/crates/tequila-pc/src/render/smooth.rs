@@ -1,6 +1,6 @@
 //! Private R11 water-only denoising after the complete water resolve.
 //! Adapted from Darner 7eff0099 and PengVIn (GPL-3.0-or-later).
-use std::sync::{Mutex, MutexGuard, OnceLock, atomic::{AtomicU8, Ordering::Relaxed}};
+use std::sync::{Mutex, MutexGuard, OnceLock, atomic::{AtomicU8, AtomicU64, Ordering::Relaxed}};
 use super::{card, engine::Pipe, raw_shadows, recorder::Recorder, textures::Tex};
 
 mod water;
@@ -14,6 +14,16 @@ fn size(tex: &Tex) -> [u32; 2] {
 
 fn route(enabled: bool, rr: bool, tight: bool) -> u8 {
     if !enabled { 1 } else if rr { 2 } else if tight { 3 } else { 0 }
+}
+
+// Skip immediately on pressure. A single clear frame between two tight ones
+// cannot build useful history. Wait that frame, never count dispatches as frames.
+fn water_pressure(last: &AtomicU64, frame: u64, tight: bool) -> bool {
+    if tight {
+        last.store(frame, Relaxed);
+        return true;
+    }
+    frame.checked_sub(last.load(Relaxed)).is_some_and(|gap| gap <= 1)
 }
 
 /// Called by pc-ahead after publishing its queue. Existing draw-time gates
@@ -35,10 +45,11 @@ impl Recorder {
         if !self.hashes()[0].is_some_and(water::after) { return; }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         static LAST: AtomicU8 = AtomicU8::new(0);
+        static LAST_TIGHT: AtomicU64 = AtomicU64::new(u64::MAX);
         static WARNED: AtomicU8 = AtomicU8::new(0);
         let enabled = *ENABLED.get_or_init(|| std::env::var("TEQUILA_R4_WATER").as_deref() != Ok("0"));
         let now = self.shared().space.frames();
-        let state = route(enabled, raw_shadows::rr_active(now), card::tight());
+        let state = route(enabled, raw_shadows::rr_active(now), water_pressure(&LAST_TIGHT, now, card::tight()));
         if state != 0 {
             if LAST.swap(state, Relaxed) != state {
                 water::invalidate();
