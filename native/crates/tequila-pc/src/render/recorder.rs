@@ -293,6 +293,8 @@ counts! {
     avoided_scans,
     draws,
     repeated_targets,
+    colour_checks,
+    colour_skipped,
     scissor_reused,
     draw_copy_batches,
     draw_copy_calls_saved,
@@ -586,7 +588,8 @@ impl Renderer {
             "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy) R14 descending_merges={}\
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
              ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
-             ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={}",
+             ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={}\
+             ; v27_colour_checks={} v27_colour_skipped={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -601,6 +604,7 @@ impl Renderer {
             n(&c.avoided_scans),
             wide_capacity(false), n(&c.gfx_wide_hit), n(&c.gfx_wide_written), n(&c.gfx_wide_saved_bytes),
             n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved),
+            n(&c.colour_checks), n(&c.colour_skipped),
         ) + &self.shelf.line()
     }
 }
@@ -890,9 +894,27 @@ enum Kind {
     Views,
 }
 
+// The descriptor heaps of this recorder are append-only until Targets::room
+// rewinds one. Changed view descriptions or texture IDs allocate fresh slots.
+// A CPU handle alone would not prove equality across a rewind.
+#[derive(PartialEq, Clone, Copy)]
+struct ColourBinding {
+    count: u32,
+    handles: [usize; 8],
+    depth: Option<usize>,
+}
+
+impl ColourBinding {
+    #[inline]
+    fn repeats(self, previous: Option<Self>, stable: bool) -> bool {
+        stable && self.count != 0 && previous == Some(self)
+    }
+}
+
 /// The fixed state the list has.
 #[derive(Default, PartialEq, Clone, Copy)]
 struct Fixed {
+    colour: Option<ColourBinding>,
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
     clip_input: Option<[i32; 4]>,
@@ -953,6 +975,7 @@ pub(crate) struct Recorder {
     stamps: u64,
     fixed: Fixed,
     draw_setup: bool,
+    colour_reuse: bool,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
     targets: Targets,
@@ -1054,6 +1077,7 @@ impl Recorder {
             stamps: 0,
             fixed: Fixed::default(),
             draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
+            colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
@@ -2286,7 +2310,10 @@ impl Recorder {
         }
         {
             self.targets_of = None;
-            self.targets.room();
+            // Revalidate all engine descriptors even after a target dirty bit.
+            // Taking the old proof here discards it on every early error.
+            let previous = self.fixed.colour.take();
+            let stable = self.targets.room();
             self.bound.clear();
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
             let mut formats = [0; 8];
@@ -2309,9 +2336,21 @@ impl Recorder {
                     Some(t.at)
                 }
             };
-            // SAFETY: descriptors of our own heaps, read during the call.
-            unsafe {
-                list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+            let same = if self.colour_reuse && colours != 0 {
+                let next = ColourBinding { count: colours, handles: handles.map(|h| h.ptr), depth: depth.map(|h| h.ptr) };
+                self.fixed.colour = Some(next);
+                self.tally.colour_checks += 1;
+                next.repeats(previous, stable) && self.tracker.settled_on(&self.bound)
+            } else {
+                false
+            };
+            if same {
+                self.tally.colour_skipped += 1;
+            } else {
+                // SAFETY: descriptors of our own heaps, read during the call.
+                unsafe {
+                    list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+                }
             }
             self.targets_of = Some((views, colours));
             if rr::on() {
@@ -3255,6 +3294,25 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
     }
+}
+
+#[test]
+fn v27_colour_binding_requires_current_ordered_views_depth_and_valid_slots() {
+    let a = ColourBinding { count: 2, handles: [8, 12, 0, 0, 0, 0, 0, 0], depth: Some(16) };
+    assert!(a.repeats(Some(a), true));
+    assert!(!a.repeats(Some(a), false));
+    assert!(!a.repeats(Fixed::default().colour, true));
+    for changed in [
+        ColourBinding { count: 1, ..a },
+        ColourBinding { handles: [12, 8, 0, 0, 0, 0, 0, 0], ..a },
+        ColourBinding { handles: [8, 24, 0, 0, 0, 0, 0, 0], ..a },
+        ColourBinding { depth: None, ..a },
+        ColourBinding { depth: Some(17), ..a },
+    ] {
+        assert!(!changed.repeats(Some(a), true));
+    }
+    let depth_only = ColourBinding { count: 0, ..a };
+    assert!(!depth_only.repeats(Some(depth_only), true));
 }
 
 #[test]

@@ -603,6 +603,7 @@ impl Recorder {
         }
         self.tracker.after_visit(&from, Range::whole(&from));
         self.targets_of = None;
+        self.fixed.colour = None;
         self.fixed.topology = None;
         self.forget_state(0);
         self.say_once(Role::MirrorSky, [to.title.width as u32, to.title.height], wanted.share * wanted.mirror);

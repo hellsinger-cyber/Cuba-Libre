@@ -130,13 +130,17 @@ impl Targets {
     }
 
     /// Makes sure that the targets of one draw find slots without going round: what was bound before may be written over.
-    pub(crate) fn room(&mut self) {
+    /// False if either heap rewound and an old CPU handle can name new contents.
+    pub(crate) fn room(&mut self) -> bool {
+        let mut stable = true;
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
             if heap.next + 8 > heap.count {
+                stable = false;
                 heap.next = 0;
                 known.clear();
             }
         }
+        stable
     }
 
     /// The texture of the engine's target view object `view`, and our view of it.

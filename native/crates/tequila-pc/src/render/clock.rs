@@ -174,6 +174,7 @@ struct DrawRun {
 struct DrawRuns {
     groups: [DrawRun; 32],
     target_totals: [(u64, u64); 3],
+    colour_markers: u64,
     used: usize,
     overflow: u64,
     overflow_ticks: u64,
@@ -185,6 +186,9 @@ impl DrawRuns {
         let kind = match draw & TARGET_CLASSES { COLOUR_RUN => 0, DEPTH_RUN => 1, _ => 2 };
         self.target_totals[kind].0 += 1;
         self.target_totals[kind].1 += ticks;
+        if kind == 0 {
+            self.colour_markers += geometry & 0xffff;
+        }
         let i = self.groups[..self.used].iter().position(|g| g.pair == pair).unwrap_or(self.used);
         let Some(g) = self.groups.get_mut(i) else {
             self.overflow += 1;
@@ -221,6 +225,7 @@ impl DrawRuns {
         for (name, (n, ticks)) in ["colour", "depth", "other"].into_iter().zip(self.target_totals) {
             let _ = write!(line, " v26_{name}_n={n} v26_{name}_total_ms={:.4}", ticks as f64 / rate);
         }
+        let _ = write!(line, " v27_colour_markers={}", self.colour_markers);
     }
 }
 
@@ -1084,6 +1089,19 @@ mod tests {
         f.report(&mut line, 2.0);
         assert!(line.contains("v24_draw_avg_ms=5.0000"));
         assert!(line.contains("v25_d1_first=ms0123456789ab_psdeadbeeff00d v25_d1_n=2 v25_d1_marks=35 v25_d1_mixed_n=1 v25_d1_avg_ms=5.0000 v25_d1_peak_ms=6.0000"));
+    }
+
+    #[test]
+    fn v27_colour_markers_only_count_draws_in_colour_samples() {
+        let mut draws = DrawRuns::default();
+        draws.record(11, DRAW | IDENTIFIED | COLOUR_RUN, 3);
+        draws.record(9, DRAW | IDENTIFIED | COLOUR_RUN | CHANGED, 8);
+        draws.record(21, DRAW | IDENTIFIED | DEPTH_RUN, 5);
+        draws.record(7, DRAW | IDENTIFIED | COLOUR_RUN | DEPTH_RUN, 7);
+        let mut line = String::new();
+        draws.report(&mut line, 1.0);
+        assert!(line.contains(" v27_colour_markers=20"));
+        assert_eq!(draws.target_totals[0], (2, 11));
     }
 
     #[test]

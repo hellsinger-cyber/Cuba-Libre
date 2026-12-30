@@ -753,10 +753,18 @@ impl Tracker {
         true
     }
 
+    fn same_targets(&self, targets: &[Bound]) -> bool {
+        self.bound.len() == targets.len()
+            && self.bound.iter().zip(targets).all(|(a, b)| a.tex.id == b.tex.id && a.range == b.range && a.layout == b.layout)
+    }
+
+    pub(super) fn settled_on(&self, targets: &[Bound]) -> bool {
+        self.settled && self.same_targets(targets)
+    }
+
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
     pub(crate) fn bind(&mut self, targets: &[Bound]) {
-        let same = self.bound.len() == targets.len()
-            && self.bound.iter().zip(targets).all(|(a, b)| a.tex.id == b.tex.id && a.range == b.range && a.layout == b.layout);
+        let same = self.same_targets(targets);
         if same && self.settled {
             return;
         }
@@ -1238,9 +1246,13 @@ mod tests {
                 assert_eq!((t.layout(&colour, 0), t.layout(&colour, 1), t.layout(&colour, 6)), (Layout::Home, Layout::Written, Layout::Written));
                 let planes = |p| Range { mips: [0, 1], slices: [0, 1], planes: [p, 1] };
                 let first = [target(&colour, level(1), Layout::Target), target(&depth, planes(0), Layout::DepthRead), target(&depth, planes(1), Layout::Depth)];
+                assert!(!t.settled_on(&first));
                 t.bind(&first);
                 t.emit(l);
                 let before = t.counts.textures;
+                assert!(t.settled_on(&first));
+                assert!(!t.settled_on(&first[..2]));
+                assert!(!t.settled_on(&[target(&colour, level(2), Layout::Target), first[1].clone(), first[2].clone()]));
                 assert!(t.repeat_binding(&first));
                 t.bind(&first);
                 t.emit(l);
@@ -1249,6 +1261,7 @@ mod tests {
                 t.state(&colour, level(1), false, true);
                 t.emit(l);
                 assert_eq!(t.layout(&colour, 1), Layout::Home);
+                assert!(!t.settled_on(&first));
                 assert!(!t.repeat_binding(&first));
                 assert!(t.repeat_binding(&first));
                 t.emit(l);
