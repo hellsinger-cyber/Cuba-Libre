@@ -1,5 +1,6 @@
 //! The card's time of our lists, by what they do (`LARP_PC_RENDER_TIMES`: 1 by programs of dispatches and by targets of draws, 2 by programs of
 //! draws too). LARP_CARD_TIMES alone records only the endpoints of active lists. `LARP_PC_RENDER_TIMES_NAMED=<n>`: so many kinds are named.
+//! CUBA_V24_MIX_TIMES=1 samples up to three extra boundaries in selected compact lists, using the same resolve and retirement.
 //!
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
@@ -92,6 +93,64 @@ fn dispatch_tag(mark: &mut u64, hash: Option<u64>) {
     }
 }
 
+// Only the mixed group which got expensive in the v2.3 traces. The first
+// dispatch is known before the rest of the list. Recheck the *final* mask
+// at retirement, including the transfer flag. Spread ~1/32 over the serial
+// numbers rather than periodically picking the same list within each frame.
+const FOCUS_CS: u64 = 0x291b_38ea_9ce1;
+const FOCUS_STRIDE: usize = 5; // original two endpoints plus at most three splits
+
+#[inline]
+fn focus_sample(mask: u64, serial: u64) -> bool {
+    mask >> 16 == FOCUS_CS && mask & (TRANSFER | STRUCTURE_WORK | ASIDE) == 0
+        && serial.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59 == 0
+}
+
+// marks[0] always remains the full list mask. After the first known
+// dispatch, measure the contiguous dispatch run, the following draw run,
+// then all remaining work together. HOME ends either run. These boundaries
+// include setup and barriers, and never identify the cost of one shader.
+#[inline]
+fn focus_boundary(marks: &[u64], kind: u64) -> bool {
+    matches!((marks, kind), ([_, DISPATCH], DRAW | HOME) | ([_, DISPATCH, DRAW], DISPATCH | HOME))
+}
+
+#[derive(Default)]
+struct FocusTimes {
+    lists: u64,
+    samples: u64,
+    invalid: u64,
+    ticks: [u64; 4],
+}
+
+impl FocusTimes {
+    // Called only for mixed graphics lists, after the normal completion fence.
+    fn record(&mut self, marks: &[u64], at: &[u64]) {
+        if marks[0] >> 16 != FOCUS_CS || marks[0] & TRANSFER != 0 { return }
+        self.lists += 1;
+        if marks.len() == 1 { return }
+        if at.windows(2).any(|p| p[1] < p[0]) {
+            self.invalid += 1;
+            return;
+        }
+        self.samples += 1;
+        self.ticks[0] += at[1] - at[0];
+        self.ticks[1] += at[2] - at[1];
+        let tail = if marks.get(2) == Some(&DRAW) { 3 } else { 2 };
+        self.ticks[2] += at[tail] - at[2];
+        self.ticks[3] += at[marks.len()] - at[tail];
+    }
+
+    fn report(&self, line: &mut String, rate: f64) {
+        let _ = write!(line, " v24_cs48={FOCUS_CS:012x} v24_lists={} v24_samples={} v24_invalid={}", self.lists, self.samples, self.invalid);
+        if self.samples == 0 { return }
+        // Per sampled list, unlike the per-frame totals in mixed_top*_ms.
+        for (name, ticks) in ["pre", "dispatch", "draw", "tail"].into_iter().zip(self.ticks) {
+            let _ = write!(line, " v24_{name}_avg_ms={:.4}", ticks as f64 / rate / self.samples as f64);
+        }
+    }
+}
+
 // Per-report groups of whole mixed graphics lists. A 48-bit suffix can
 // collide and several different workloads can start with the same dispatch.
 // Transfer marks include clears. Neither part of the key attributes shader time.
@@ -176,6 +235,7 @@ struct Sums {
     // Longest mixed graphics list in this report, using existing endpoints.
     mixed_peak: Option<(u64, u64)>,
     mixed: MixedLists,
+    focus: FocusTimes,
     /// Ticks and stretches of a kind, by queue.
     kinds: HashMap<(usize, u64), (u64, u64)>,
     /// Lists beyond [`LISTS`].
@@ -334,8 +394,12 @@ impl Clock {
     }
 
     pub(super) fn new(device: &ID3D12Device, detailed: bool) -> Result<Clock, String> {
+        Self::create(device, detailed, std::env::var("CUBA_V24_MIX_TIMES").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    fn create(device: &ID3D12Device, detailed: bool, focus: bool) -> Result<Clock, String> {
         let lined = lined();
-        let stride = if detailed || lined.is_some() { MARKS } else { 2 };
+        let stride = if detailed || lined.is_some() { MARKS } else if focus { FOCUS_STRIDE } else { 2 };
         let count = (stride * LISTS) as u32;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
@@ -371,23 +435,35 @@ impl Clock {
             let bit = compact_bit(kind);
             if let Some(mask) = open.marks.first_mut() {
                 *mask |= bit;
+                if open.marks.len() > 1 && focus_boundary(&open.marks, kind) {
+                    self.stamp(open, kind);
+                }
                 return;
             }
             bit
         };
-        // SAFETY: a list that is open; a place of its own in the heap.
-        unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * self.stride + open.marks.len()) as u32) };
-        open.marks.push(kind);
+        self.stamp(open, kind);
         if self.detailed() {
             lock(&self.names).entry(kind).or_insert_with(name);
         }
     }
 
     #[inline]
+    fn stamp(&self, open: &mut Open, kind: u64) {
+        debug_assert!(open.number < LISTS && open.marks.len() + 1 < self.stride);
+        // SAFETY: a list that is open; a place of its own in the heap.
+        unsafe { open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, (open.number * self.stride + open.marks.len()) as u32) };
+        open.marks.push(kind);
+    }
+
+    #[inline]
     pub(super) fn compact_dispatch(&self, open: &mut Open, program: Option<u64>) {
         self.mark(open, DISPATCH, String::new);
-        if !self.detailed() && let Some(first) = open.marks.first_mut() {
+        if !self.detailed() && let Some(first) = open.marks.first_mut() && *first & DISPATCH_TAGGED == 0 {
             dispatch_tag(first, program);
+            if self.stride == FOCUS_STRIDE && focus_sample(*first, open.name) {
+                self.stamp(open, DISPATCH);
+            }
         }
     }
 
@@ -445,6 +521,7 @@ impl Clock {
             let elapsed = to.saturating_sub(from);
             if i == 4 {
                 s.mixed.record(marks[0], elapsed);
+                if self.stride == FOCUS_STRIDE { s.focus.record(marks, at); }
                 if s.mixed_peak.is_none_or(|(peak, _)| elapsed > peak) {
                     s.mixed_peak = Some((elapsed, marks[0]));
                 }
@@ -594,6 +671,7 @@ impl Clock {
             if s.mixed_peak.is_some() {
                 s.mixed.report(&mut text, self.rate, frames);
             }
+            if self.stride == FOCUS_STRIDE { s.focus.report(&mut text, self.rate); }
         }
         text
     }
@@ -823,6 +901,76 @@ mod tests {
     }
 
     #[test]
+    fn v24_focus_limits_stamps_and_preserves_the_list_key() {
+        let mut mask = DRAW | DISPATCH;
+        dispatch_tag(&mut mask, Some(0xcafe_291b_38ea_9ce1));
+        assert!(focus_sample(mask, 0));
+        assert!(!focus_sample(mask | TRANSFER, 0));
+        assert!(!focus_sample(mask ^ (1 << 16), 0));
+        let chosen = (0..32768).filter(|&n| focus_sample(mask, n)).count();
+        assert!((1020..=1028).contains(&chosen));
+        for tail in [DISPATCH, HOME] {
+            let mut marks = vec![mask, DISPATCH];
+            for kind in [DISPATCH, DRAW, DRAW, tail, DRAW, DISPATCH, HOME] {
+                if focus_boundary(&marks, kind) { marks.push(kind); }
+            }
+            assert_eq!(marks, [mask, DISPATCH, DRAW, tail]);
+            assert_eq!(marks.len() + 1, FOCUS_STRIDE);
+            assert_eq!(gfx_group(marks[0]), 4);
+            assert_eq!(marks[0] >> 16, FOCUS_CS);
+        }
+    }
+
+    #[test]
+    fn v24_focus_counts_only_completed_samples_and_averages_per_list() {
+        let mut m = DRAW | DISPATCH;
+        dispatch_tag(&mut m, Some(FOCUS_CS));
+        let mut s = Sums::default();
+        s.focus.record(&[m], &[1, 200]); // unsampled
+        s.focus.record(&[m | TRANSFER, DISPATCH], &[0, 9, 18]); // late transfer
+        s.focus.record(&[m, DISPATCH], &[10, 20, 19]); // reversed
+        s.focus.record(&[m, DISPATCH, DRAW, DISPATCH], &[10, 14, 22, 38, 40]);
+        s.focus.record(&[m, DISPATCH, HOME], &[20, 22, 26, 30]);
+        let snapshot = std::mem::take(&mut s);
+        assert_eq!(snapshot.focus.ticks, [6, 12, 16, 6]);
+        let mut line = String::new();
+        snapshot.focus.report(&mut line, 2.0);
+        assert!(line.contains("v24_lists=4 v24_samples=2 v24_invalid=1"));
+        assert!(line.contains("v24_pre_avg_ms=1.5000 v24_dispatch_avg_ms=3.0000 v24_draw_avg_ms=4.0000 v24_tail_avg_ms=1.5000"));
+        line.clear();
+        s.focus.report(&mut line, 2.0);
+        assert!(line.contains("v24_lists=0 v24_samples=0") && !line.contains("_avg_ms"));
+    }
+
+    #[test]
+    fn v24_focus_real_d3d12_compact_markers_share_the_overlay_and_stop_at_five() {
+        let gpu = Gpu::get().expect("D3D12 test device");
+        let clock = Clock::create(&gpu.device, false, true).unwrap();
+        assert_eq!(clock.stride, FOCUS_STRIDE);
+        let mut marks = Vec::new();
+        gpu.run(|list| {
+            let mut open = Open { list: list.cast().unwrap(), number: LISTS - 1, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+            assert!(clock.begin_shared(&mut open));
+            clock.compact_dispatch(&mut open, Some(FOCUS_CS));
+            for _ in 0..8 {
+                clock.mark(&mut open, DRAW, String::new);
+                clock.compact_dispatch(&mut open, Some(FOCUS_CS));
+            }
+            clock.close(&mut open);
+            marks = open.marks;
+        });
+        assert_eq!(marks.len() + 1, FOCUS_STRIDE);
+        let (start, end) = clock.landed(0, LISTS - 1, &marks).unwrap();
+        assert!(end >= start);
+        clock.frame();
+        let line = clock.line();
+        assert!(line.contains("v24_lists=1 v24_samples=1 v24_invalid=0"), "{line}");
+        assert!(line.contains("mixed_top1_first_cs48=291b38ea9ce1"));
+        assert!(line.contains("v24_tail_avg_ms="));
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
     fn r19_first_dispatch_tag_preserves_list_class_and_never_blends_identifiers() {
         let mut marker = DRAW | DISPATCH;
         dispatch_tag(&mut marker, None);
@@ -920,7 +1068,7 @@ mod tests {
     #[test]
     fn private_queue_clock_times_the_last_slot_without_collecting_names() {
         let gpu = Gpu::get().expect("D3D12 test device");
-        let clock = Clock::new(&gpu.device, false).unwrap();
+        let clock = Clock::create(&gpu.device, false, false).unwrap();
         assert_eq!(clock.stride, 2);
         let number = LISTS - 1;
         let make = || super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);

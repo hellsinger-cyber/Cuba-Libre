@@ -1260,6 +1260,13 @@ impl Runner {
             first.env("LARP_FRAME_TIMES", folder.join("frames.txt"))
                 .env("LARP_CARD_TIMES", "1")
                 .env("LARP_PC_RENDER_TIMES_NAMED", "2");
+            // Enable the short v2.4 mixed-list samples only during manual play.
+            // Keep explicit caller overrides for paired measurements.
+            for key in ["CUBA_V24_MIX_TIMES", "CUBA_LIBRE_V24_PSO"] {
+                if std::env::var_os(key).is_none() {
+                    first.env(key, "1");
+                }
+            }
             folder
         } else {
             base.join("logs")
