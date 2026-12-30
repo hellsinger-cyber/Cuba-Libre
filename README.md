@@ -1,12 +1,22 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v2.1.0 Ultra Quality Performance
+# Cuba Libre v2.4.0 Frame Stability
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
 Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1080p and 1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
 **[Install on Windows](INSTALL.md)** · [Reference drives](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+
+## v2.4.0 Frame Stability
+
+The local test profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation has its own profile, save data and compatible cache copied from v2.3.0. Progress in each installation is independent.
+
+* Sixteen additional pipeline variants seen in slow draws get priority after the previous 105 within the existing warm-up limit. Each must match a local cache entry.
+* A small sample of mixed graphics command lists records four timing intervals using the existing completion fence. These intervals include setup work. They cannot isolate the cost of one shader.
+* When the idle texture allowance reaches zero, the renderer also releases remaining unclaimed entries. It records pending texture copies separately from OS-reported memory usage. Under pressure the extra water filter pauses and resumes on the second clear frame.
+
+For the first comparison, keep the same settings throughout the drive. Compare rendered frame times, 1% lows and late-session slowdowns separately from the displayed frame rate. A gameplay comparison is still pending.
 
 ## v2.1.0 Ultra Quality Performance
 
@@ -60,11 +70,11 @@ The experimental sun shadow and local RT light controls default to off. The game
 
 The local test installation has its own profile. The steps below describe a clean package built from source.
 
-1. For a packaged release, use **Cuba-Libre-v2.0.0-windows-x64.zip**. [Verify its SHA-256](INSTALL.md#1-download-and-extract) and extract the whole archive into a new writable folder on an SSD.
+1. For a clean build, open the fresh output folder on an SSD. See [the Windows guide](INSTALL.md).
 2. Open **Cuba Libre.exe** and click **Choose Folder**. Select your own complete, legally obtained game installation.
 3. Check **PC Setup** and **Runtimes**, then click **Play**. Allow the initial local preparation to finish. It can take half an hour or more.
 
-**D3D12, SDL3 and XeSS are included.** Keep both D3D12 folders as supplied. You can install optional DLSS components from **Runtimes**. The Windows ZIP is unsigned. It includes no game files, personal profile or driver cache.
+**D3D12, SDL3 and XeSS are included.** Keep both D3D12 folders as supplied. You can install optional DLSS components from **Runtimes**. A clean package excludes the game, profile and driver cache. The existing private installation contains personal data and is for local use only.
 
 | First run | Play tab |
 | :---: | :---: |

@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v2.1.0 Ultra Quality Performance on Windows
+# Install Cuba Libre v2.4.0 Frame Stability on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -11,20 +11,14 @@
 - The launcher uses [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If the launcher reports missing Visual C++ libraries, install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 - You need the complete, compatible game installation you are entitled to use. The project does not provide the game, keys, saves or a prepared executable.
 
-## 1. Download and extract
+## 1. Open the local build
 
-For a packaged release, choose **Cuba-Libre-v2.1.0-windows-x64.zip**. Compare the SHA-256 printed by the following PowerShell command with the Windows entry in `SHA256SUMS.txt`.
+For the prepared private installation, open **Cuba Libre v2.4.0 Frame Stability** on the desktop. It has a separate profile. No download is needed. Leave both D3D12 folders in place. Check **Series S**, **2560×1440**, **DLSS Quality**, **XeSS 2×** and hardware ray tracing. Let the launcher complete any cache checks.
 
-```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath '.\Cuba-Libre-v2.1.0-windows-x64.zip'
-```
-
-If they differ, stop and get a fresh copy. Use **Extract All**. Choose a new writable folder outside your game, your source checkout and any earlier installation. Avoid running directly inside the ZIP or using a protected system directory.
-
-The extracted folder contains the following items, among others.
+For a clean build from source, use a separate writable output directory. It contains the following files.
 
 ```text
-Cuba-Libre-v2.1.0/
+Windows/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -36,7 +30,7 @@ Cuba-Libre-v2.1.0/
     SDL3.dll
 ```
 
-**Do I need to copy D3D12 from the game?** No. The ZIP already includes the matching Microsoft Direct3D 12 Agility SDK 1.620.2 runtime. Keep both D3D12 folders as supplied. Never replace Windows system DLLs. You may create a shortcut to **Cuba Libre.exe** while leaving it in place.
+**Do I need to copy D3D12 from the game?** No. The package already includes the matching Microsoft Direct3D 12 Agility SDK 1.620.2 runtime. Keep both D3D12 folders as supplied. Never replace Windows system DLLs. You may create a shortcut to **Cuba Libre.exe** while leaving it in place.
 
 ## 2. Choose the game
 

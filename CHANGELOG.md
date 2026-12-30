@@ -1,5 +1,15 @@
 # Cuba Libre changes
 
+## v2.4.0 Frame Stability
+
+The local test profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation has its own profile, save data and compatible cache copied from v2.3.0. Progress in each installation is independent.
+
+* Sixteen additional pipeline variants seen in slow draws get priority after the previous 105 within the existing warm-up limit. Each must match a local cache entry.
+* A small sample of mixed graphics command lists records four timing intervals using the existing completion fence. These intervals include setup work. They cannot isolate the cost of one shader.
+* When the idle texture allowance reaches zero, the renderer also releases remaining unclaimed entries. It records pending texture copies separately from OS-reported memory usage. Under pressure the extra water filter pauses and resumes on the second clear frame.
+
+For the first comparison, keep the same settings throughout the drive. Compare rendered frame times, 1% lows and late-session slowdowns separately from the displayed frame rate. A gameplay comparison is still pending.
+
 ## v2.1.0 Ultra Quality Performance
 
 This local build keeps the v2.0.0 shaders and visual settings. It targets 1920×1080 and 2560×1440 DLSS Ultra Quality with hardware ray tracing and either XeSS 2× or DLSS 3× frame generation. Native DLAA remains selectable.
