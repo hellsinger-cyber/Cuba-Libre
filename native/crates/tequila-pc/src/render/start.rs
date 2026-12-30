@@ -293,15 +293,18 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 WarmSet::Cuba18
             } else if std::env::var("CUBA_LIBRE_V21_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::Cuba20
-            } else {
+            } else if std::env::var("CUBA_LIBRE_V24_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::Cuba21
+            } else {
+                WarmSet::Cuba24
             };
             let cached = |p: &super::desc::Pipeline, quad| r.programs.pipelines.cached_for_start(p, quad);
             let (protected, recovered) = if protect {
                 let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
                 super::ahead::protect(&mut before, room, all, set, cached)
             } else { (0, 0) };
-            tracing::info!(first, protected, recovered, room, recent, ?set, "Cuba Libre 2.1: prioritized cached pipelines");
+            let v24_selected = if set == WarmSet::Cuba24 { super::ahead::v24_selected(&before[..protected]) } else { 0 };
+            tracing::info!(first, protected, recovered, room, recent, ?set, v24_selected, "Cuba Libre 2.1: prioritized cached pipelines");
             let tail = if recent {
                 super::ahead::tail_size(before.len(), room, card::memory_used())
             } else { 0 };

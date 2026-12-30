@@ -113,7 +113,7 @@ pub(super) fn prioritize(before: &mut [Wanted], room: usize, order: &str) -> usi
 // each). A mesh/pixel pair is not sufficient: two have three render variants.
 // The first stage id only avoids serializing the rest of the catalog on startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21 }
+pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21, Cuba24 }
 
 impl WarmSet {
     pub(super) fn targets(self) -> &'static [(u64, Name)] {
@@ -130,7 +130,8 @@ impl WarmSet {
             Self::Cuba16 => &SLOW[..92],
             Self::Cuba18 => &SLOW[..96],
             Self::Cuba20 => &SLOW[..102],
-            Self::Cuba21 => &SLOW,
+            Self::Cuba21 => &SLOW[..105],
+            Self::Cuba24 => &SLOW,
         }
     }
 
@@ -138,15 +139,15 @@ impl WarmSet {
     // A hit in local history must not pre-empt one found later in the catalog.
     fn within(self, room: usize) -> &'static [(u64, Name)] {
         match self {
-            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
-            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 => &SLOW[..room.min(self.targets().len())],
+            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
+            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 => &SLOW[..room.min(self.targets().len())],
             _ => self.targets(),
         }
     }
 }
 
 const QUAD_DRAW: (u64, Name) = (0x9f8bed86647076d8, 0x710cf35003464fae3c10864b715ac653);
-const SLOW: [(u64, Name); 105] = [
+const SLOW: [(u64, Name); 121] = [
     (0x177fdca597643074, 0xf4d8d837caacd5075a46e418e552e8bd),
     (0xc31b9984b7fa1ab1, 0xb72c12bba2c4e0a5fd4357c66debff09),
     (0x8ad7dd4e65fd5d29, 0xb96b8929c9778be9c574da9aeddc7aec),
@@ -279,7 +280,32 @@ const SLOW: [(u64, Name); 105] = [
     (0x4e373e758440fce9, 0xc7fb02fa53b36e78fec363c58c410e40),
     (0x7922388936c7b2ea, 0xe1aa48ebe8363849c058c90912142884),
     (0x1bc30d0ea2567f45, 0xf78f8947f8dcca5d982ef03fcdef615f),
+    // Five closed v2.3.0 runs, 2026-12-30. Non-quad draws from disk with at
+    // least one 50 ms wait or waits in two sessions, by cumulative wait.
+    // These are full description IDs from Made::name. The current driver's
+    // disk entry is checked separately, and the 105 earlier slots stay first.
+    (0xd906fbf2d79fece1, 0x321b75b2b0c5451b24f5b0b7130fc58b), // 676 ms
+    (0x5e4a9b8c0a9b71dc, 0x669358c1cd669f278927b9c1798317c8), // 284 ms
+    (0xb18f10f77336998a, 0x9bebea435d4b30e53defc6d9c9af9975), // 197 ms
+    (0x35369ad3cd6163a8, 0x7150911d532b4d9431bbdb0c3efe9197), // 191 ms
+    (0xd85311ca715805af, 0x9db1f0a1d49739383282e70d3203ffb8), // 176 ms
+    (0xc95a80610f5877ea, 0x8e769e2c8878b95cfb7cd70a11376bd8), // 153 ms
+    (0xa1d207b26438edea, 0xc2b970975e1b9eec5c936fe8e9365a44), // 139 ms
+    (0xf0805fca83b68676, 0x5bf50b0fc1df22ce3104fdeb640c159c), // 139 ms
+    (0x43f79341295e5779, 0x3a66765495d17a1890ce2f95ce7f752b), // 137 ms
+    (0x2e2ecf8215544e57, 0xdc66d5dc8cccf3de79a99c4f1f0156e1), // 132 ms
+    (0x29545c7adbb4e5d4, 0x66dd3af0a27f8bbea8c98b8cba1227b9), // 110 ms
+    (0xc45b2e277facbfd3, 0x5630dde72da010de163699fc8ea46fbc), // 72 ms
+    (0xa54e922bd99a73a8, 0xb248f00ff37851053c935eeb291905a9), // 68 ms
+    (0x2dfe4f1cfbf9f6d0, 0x60b134356555a35c4014b1cb683c7ff4), // 59 ms
+    (0x4d2d9f121053ada8, 0x1537dd20a7536cb54ad9d1ff9112577d), // 55 ms
+    (0x093c64546c55554e, 0x9c5ce85145ec221591328459ed080951), // 24 + 22 ms
 ];
+
+pub(super) fn v24_selected(protected: &[Wanted]) -> usize {
+    let extra = &SLOW[WarmSet::Cuba21.targets().len()..];
+    protected.iter().filter(|(p, q)| !*q && slow_slot(p, extra).is_some()).count()
+}
 
 fn slow_slot(p: &Pipeline, targets: &[(u64, Name)]) -> Option<usize> {
     let shader = p.mesh.or(p.compute)?;
@@ -662,6 +688,37 @@ mod tests {
         assert_eq!(all.len(), 88);
         assert_eq!(all[87], (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885));
         assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn v24_costly_draws_respect_the_original_quota_and_all_existing_slots() {
+        let old = WarmSet::Cuba21.targets();
+        let all = WarmSet::Cuba24.targets();
+        assert_eq!(all.len(), old.len() + 16);
+        assert_eq!(&all[..old.len()], old);
+        assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+        assert_eq!(all[old.len()].1, 0x321b75b2b0c5451b24f5b0b7130fc58b);
+        assert_eq!(all.last().unwrap().1, 0x9c5ce85145ec221591328459ed080951);
+        for room in 0..=old.len() {
+            assert_eq!(WarmSet::Cuba24.within(room), WarmSet::Cuba21.within(room));
+        }
+        for room in old.len()..=all.len() {
+            assert_eq!(WarmSet::Cuba24.within(room), &all[..room]);
+        }
+        assert_eq!(WarmSet::Cuba24.within(6144), all);
+    }
+
+    #[test]
+    fn v24_unrelated_pipeline_states_never_reach_the_cache_probe() {
+        let mut mesh = of(&pair(1, 0x6966409669b05ba8));
+        mesh.vertex = None;
+        mesh.mesh = Some(0xd906fbf2d79fece1);
+        let catalog = [mesh.clone()];
+        let mut local = vec![(mesh.clone(), false), (mesh, true)];
+        let before = local.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        assert_eq!(protect(&mut local, 6144, &catalog, WarmSet::Cuba24, |_, _| panic!("unmatched state")), (0, 0));
+        assert_eq!(v24_selected(&local), 0);
+        assert_eq!(local.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>(), before);
     }
 
     #[test]
