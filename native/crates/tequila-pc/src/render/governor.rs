@@ -16,6 +16,10 @@ const CALM: Duration = Duration::from_millis(750);
 // subtract this again from the idle mip allowance or the player's cap.
 const LOW: u64 = 512 * MIB;
 const HIGH: u64 = LOW + 128 * MIB;
+// Idle texture storage only. Match the existing DXGI short and packing
+// boundaries. Neither value is subtracted from the application's budget.
+const IDLE_LOW: u64 = 768 * MIB;
+const IDLE_HIGH: u64 = 896 * MIB;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode { Off, Observe, Active }
@@ -68,6 +72,8 @@ struct Window {
     demotions: u32,
     peak: u64,
     peak_us: u128,
+    idle_samples: u32,
+    idle_starts: u32,
 }
 
 #[derive(Default)]
@@ -76,12 +82,16 @@ struct Watch {
     next: Option<Instant>,
     calm: Option<Instant>,
     pressure: bool,
+    idle_enabled: bool,
+    idle_guard: bool,
+    idle_calm: Option<Instant>,
     window: Window,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Hint {
     pub(super) pressure: bool,
+    pub(super) idle_guard: bool,
     pub(super) urgent: bool,
     pub(super) steady: bool,
     // Limit optional growth only. No additional reservation or LOD rule.
@@ -93,17 +103,43 @@ impl Watch {
         self.last = None;
         self.calm = None;
         self.pressure = false;
+        self.idle_guard = false;
+        self.idle_calm = None;
+    }
+
+    // Two consecutive fresh low readings avoid reacting to one transient
+    // allocation. Actual demotion needs no confirmation. No timer is allowed
+    // to span a sampling gap, including a long pause or unavailable WDDM.
+    fn idle_update(&mut self, l: Look) {
+        let last = self.last.filter(|old| l.at.saturating_duration_since(old.at) <= FRESH);
+        if last.is_none() {
+            self.idle_guard = false;
+            self.idle_calm = None;
+        }
+        if !self.idle_guard {
+            if l.local.demoted >= 8 * MIB || (l.free < IDLE_LOW && last.is_some_and(|p| p.free < IDLE_LOW)) {
+                self.idle_guard = true;
+                self.window.idle_starts += 1;
+            }
+        } else if l.free < IDLE_HIGH || l.local.demoted != 0 {
+            self.idle_calm = None;
+        } else if l.at.saturating_duration_since(*self.idle_calm.get_or_insert(l.at)) >= CALM {
+            self.idle_guard = false;
+            self.idle_calm = None;
+        }
+        self.window.idle_samples += u32::from(self.idle_guard);
     }
 
     fn hint(&self, now: Instant) -> Hint {
         let Some(l) = self.last.filter(|l| now.saturating_duration_since(l.at) <= FRESH) else { return Hint::default() };
         Hint {
             pressure: self.pressure,
+            idle_guard: self.idle_guard,
             urgent: l.local.demoted >= 32 * MIB || l.free < 256 * MIB,
             steady: l.local.demoted == 0 && l.free >= 384 * MIB,
             // A 128 MiB lead over the existing 768 MiB "short" boundary:
             // a burst of four large texture heaps, not a second budget.
-            guard_growth: l.free < 896 * MIB || l.local.demoted != 0,
+            guard_growth: l.free < IDLE_HIGH || l.local.demoted != 0,
         }
     }
 
@@ -139,6 +175,7 @@ impl Watch {
             self.pressure = false;
             self.calm = None;
         }
+        if self.idle_enabled { self.idle_update(l); }
         self.last = Some(l);
         self.window.valid += 1;
         self.window.pressure += u32::from(self.pressure);
@@ -157,8 +194,10 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
         let active = mode(std::env::var("CUBA_V22_WDDM").ok().as_deref(), || {
             c.memory > 0 && !crate::panels::f1::base::rig::on_wine() && dedicated(&c.device)
         });
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage only");
-        (active, Mutex::default())
+        let idle_enabled = active == Mode::Active && c.vendor == super::driver_profile::NVIDIA
+            && super::card::small_vram() && super::dlss_inputs::says("CUBA_V25_IDLE");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage only, v25_idle={}", u8::from(idle_enabled));
+        (active, Mutex::new(Watch { idle_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -190,8 +229,8 @@ pub(super) fn report() {
             l.local.requested >> 20, l.local.resident() >> 20, l.local.demoted >> 10,
             l.local.all >> 20, l.ceiling >> 20, l.free >> 20)
     });
-    tracing::info!("Cuba Libre 2.2 WDDM {mode:?} {current} samples={} missing={} pressure={} demoted_samples={} peak_demoted_kib={} probe_max_us={}",
-        window.valid, window.missing, window.pressure, window.demotions, window.peak >> 10, window.peak_us);
+    tracing::info!("Cuba Libre 2.2 WDDM {mode:?} {current} samples={} missing={} pressure={} demoted_samples={} peak_demoted_kib={} probe_max_us={} v25_idle_samples={} v25_idle_starts={}",
+        window.valid, window.missing, window.pressure, window.demotions, window.peak >> 10, window.peak_us, window.idle_samples, window.idle_starts);
 }
 
 #[cfg(test)]
@@ -199,6 +238,57 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v25_idle_guard_requires_confirmation_and_sustained_recovery() {
+        let t = Instant::now();
+        let mut w = Watch { idle_enabled: true, ..Watch::default() };
+        let mut prior = Watch::default();
+        let mut step = |ms, room: u64, demoted| {
+            let at = t + Duration::from_millis(ms);
+            let sample = || Ok(Some(local(6000, demoted, 6500)));
+            let dxgi = Some([6000*MIB, (6000 + room)*MIB]);
+            w.update(at, 8192*MIB, dxgi, sample);
+            prior.update(at, 8192*MIB, dxgi, sample);
+            let h = w.hint(at);
+            assert_eq!(Hint { idle_guard: false, ..h }, prior.hint(at));
+            h.idle_guard
+        };
+        assert!(!step(0, 786, 0));
+        assert!(!step(100, 720, 0));
+        assert!(!step(200, 768, 0));
+        assert!(!step(300, 720, 0));
+        assert!(step(400, 534, 0));
+        assert!(step(500, 896, 0));
+        assert!(step(750, 895, 0));
+        assert!(step(1000, 896, 0));
+        assert!(step(1250, 896, 0));
+        assert!(step(1500, 896, 0));
+        assert!(!step(1750, 896, 0));
+        assert!(step(1850, 1000, 32));
+        assert_eq!(w.window.idle_starts, 2);
+        assert_eq!(w.window.idle_samples, 7);
+        assert_eq!(prior.window.idle_samples, 0);
+    }
+
+    #[test]
+    fn v25_idle_guard_forgets_gaps_and_invalid_readings() {
+        let t = Instant::now();
+        let mut w = Watch { idle_enabled: true, ..Watch::default() };
+        let free = Some([6000*MIB, 6650*MIB]);
+        let sample = || Ok(Some(local(6000, 0, 6500)));
+        w.update(t, 8192*MIB, free, sample);
+        let end = t + FRESH + EVERY;
+        w.update(end, 8192*MIB, free, sample);
+        assert!(!w.hint(end).idle_guard);
+        w.update(end + EVERY, 8192*MIB, free, sample);
+        assert!(w.hint(end + EVERY).idle_guard);
+        assert_eq!(w.hint(end + FRESH + EVERY*2), Hint::default());
+        w.update(end + EVERY*2, 8192*MIB, free, || Ok(None));
+        assert_eq!(w.hint(end + EVERY*2), Hint::default());
+        w.update(end + EVERY*3, 8192*MIB, free, sample);
+        assert!(!w.hint(end + EVERY*3).idle_guard);
     }
 
     #[test]
@@ -247,7 +337,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));

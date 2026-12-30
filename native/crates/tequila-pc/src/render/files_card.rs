@@ -219,6 +219,7 @@ struct Heaps {
     all: [Vec<Option<Heap>>; 2],
     compacted: [Option<Instant>; 2],
     rebounded: [Option<Instant>; 2],
+    idle_released: [Option<Instant>; 2],
 }
 
 impl std::ops::Deref for Heaps {
@@ -753,6 +754,8 @@ pub(super) struct Counts {
     async_fallbacks: AtomicU64,
     spare_saves: AtomicU64,
     spare_hits: AtomicU64,
+    idle_releases: AtomicU64,
+    idle_release_bytes: AtomicU64,
     tighter_uploads: AtomicU64,
     pending_reused: AtomicU64,
     early_packs: AtomicU64,
@@ -1603,7 +1606,7 @@ impl Card {
              r20_preflight={} r20_fit={} r20_reject={} r20_fallback={} r20_alternate={}; \
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
              v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}; \
-             v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}",
+             v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}; v25_idle_heaps={} v25_idle_bytes={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1633,6 +1636,7 @@ impl Card {
             n(&c.tighter_uploads), n(&c.pending_reused), n(&c.early_packs), n(&c.inner_exact), n(&c.small_packs), n(&c.v22_rebound_skips),
             n(&c.v23_packed), n(&c.v23_reopened), n(&c.v23_only_free),
             n(&c.pairs.live), n(&c.pairs.peak), n(&c.pairs.total),
+            n(&c.idle_releases), n(&c.idle_release_bytes),
         )
     }
 }
@@ -1960,17 +1964,27 @@ impl Worker {
 
     /// Gives back what nobody has used for a while.
     fn tidy(card: &Card) {
-        Self::tidy_with(card, card.reuse_heaps && !super::governor::hint().pressure && card.safe_room(0));
+        let hint = super::governor::hint();
+        Self::tidy_policy(card, card.reuse_heaps && !hint.pressure && card.safe_room(0), hint);
     }
 
+    #[cfg(test)]
     fn tidy_with(card: &Card, protect: bool) {
+        Self::tidy_policy(card, protect, Default::default());
+    }
+
+    fn tidy_policy(card: &Card, protect: bool, hint: super::governor::Hint) {
         let mut gone = Vec::new();
-        let short = card.short.load(Relaxed) || super::governor::hint().urgent;
+        let short = card.short.load(Relaxed) || hint.urgent;
         // Limit normal worker-side destruction only. A refusal always goes
         // through empties() or again(), which release all empty heaps immediately.
         let mut left = if short && card.pacing() { RELEASE_STEP } else { u64::MAX };
         let mut heaps = lock(&card.heaps);
-        let Heaps { all, compacted, .. } = &mut *heaps;
+        // At most one extra cold heap per size per normal retention period.
+        // Do not accelerate any size recently reallocated after compaction.
+        let now = Instant::now();
+        let cooling = [0, 1].map(|kind| hint.idle_guard && heaps.calm(kind, now));
+        let Heaps { all, compacted, idle_released, .. } = &mut *heaps;
         for (kind, group) in all.iter_mut().enumerate() {
             // At most one extra local empty heap of each normal size (36 MiB
             // combined), only until its original five-second idle deadline.
@@ -1979,11 +1993,16 @@ impl Worker {
                 let Some(h) = slot.as_mut() else { continue };
                 let Some(since) = h.empty else { continue };
                 let expired = since.elapsed() >= KEPT;
-                if !short && h.closing.is_none() && !h.spare && !expired { continue; }
-                if protect && !expired && !h.beside && h.bytes == HEAP[kind]
-                    && (h.spare || !saved) && card.resident(h.ready)
-                {
-                    if !h.spare {
+                let keep = !short && h.closing.is_none() && !h.spare && !expired;
+                let save = !keep && protect && !expired && !h.beside && h.bytes == HEAP[kind]
+                    && (h.spare || !saved) && card.resident(h.ready);
+                let early = hint.idle_guard && (keep || save) && left != 0 && !cooling[kind]
+                    && idle_released[kind].is_none_or(|t| now.saturating_duration_since(t) >= KEPT)
+                    && now.saturating_duration_since(since) >= TIDY * 2
+                    && !h.beside && h.bytes == HEAP[kind] && h.closing.is_none() && !h.pending
+                    && h.used == 0 && h.of.is_empty() && (save || card.resident(h.ready));
+                if (keep || save) && !early {
+                    if save && !h.spare {
                         card.counts.spare_saves.fetch_add(1, Relaxed);
                         if h.closing.is_some() { card.counts.emptied.fetch_add(1, Relaxed); }
                         (h.spare, h.closing, h.pending) = (true, None, false);
@@ -1993,6 +2012,11 @@ impl Worker {
                 }
                 if left == 0 && !h.spare { continue; }
                 if let Some(h) = slot.take() {
+                    if early {
+                        idle_released[kind] = Some(now);
+                        card.counts.idle_releases.fetch_add(1, Relaxed);
+                        card.counts.idle_release_bytes.fetch_add(h.bytes, Relaxed);
+                    }
                     if h.closing.is_some() {
                         card.counts.emptied.fetch_add(1, Relaxed);
                         if card.pace_moves && !h.beside && h.bytes == HEAP[kind] {
@@ -2310,6 +2334,39 @@ mod tests {
         assert!(!has_margin(enough, i64::MAX, n, true));
         assert!(!has_margin(Some((100, 200)), i64::MAX, 0, false));
         assert!(!has_margin(enough, -1, 0, false));
+    }
+
+    #[test]
+    fn v25_idle_heap_guard_leaves_live_and_recently_reused_heaps_alone() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let take = || card.take(0, HEAP[0], &Weak::new(), Allocation::Upload).unwrap().unwrap().1;
+        let (live, first, second) = (take(), take(), take());
+        card.give(first);
+        card.give(second);
+        let hint = super::super::governor::Hint { idle_guard: true, ..Default::default() };
+        let age = || {
+            let mut heaps = lock(&card.heaps);
+            for h in heaps[0].iter_mut().flatten().filter(|h| h.used == 0) {
+                h.empty = Some(Instant::now() - Duration::from_secs(1));
+            }
+        };
+        card.short.store(false, Relaxed);
+        age();
+        Worker::tidy_with(&card, false);
+        assert_eq!(card.memory(), (3*HEAP[0], 2*HEAP[0]));
+        lock(&card.heaps).rebounded[0] = Some(Instant::now());
+        Worker::tidy_policy(&card, false, hint);
+        assert_eq!(card.memory(), (3*HEAP[0], 2*HEAP[0]));
+        lock(&card.heaps).rebounded[0] = None;
+        Worker::tidy_policy(&card, false, hint);
+        Worker::tidy_policy(&card, false, hint);
+        assert_eq!(card.memory(), (2*HEAP[0], HEAP[0]));
+        assert_eq!(card.counts.idle_releases.load(Relaxed), 1);
+        assert_eq!(card.counts.idle_release_bytes.load(Relaxed), HEAP[0]);
+        card.give(live);
+        card.empties();
+        assert_eq!(card.memory(), (0, 0));
     }
 
     #[test]
