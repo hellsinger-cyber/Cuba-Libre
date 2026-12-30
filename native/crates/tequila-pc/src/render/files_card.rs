@@ -756,6 +756,11 @@ pub(super) struct Counts {
     spare_hits: AtomicU64,
     idle_releases: AtomicU64,
     idle_release_bytes: AtomicU64,
+    recycled_heaps: AtomicU64,
+    recycled_capacity: AtomicU64,
+    early_retired_bytes: AtomicU64,
+    async_busy: AtomicU64,
+    async_margin: AtomicU64,
     tighter_uploads: AtomicU64,
     pending_reused: AtomicU64,
     early_packs: AtomicU64,
@@ -787,6 +792,7 @@ pub(super) struct Card {
     residency: Option<ID3D12Fence>,
     completed: AtomicU64,
     reuse_heaps: bool,
+    recycle_heaps: OnceLock<bool>,
     pace_moves: bool,
     move_wait: AtomicBool,
     headroom: AtomicI64,
@@ -848,6 +854,7 @@ impl Card {
                 } else { None },
                 completed: AtomicU64::new(0),
                 reuse_heaps: super::dlss_inputs::says("CUBA_LIBRE_V11_REUSE_HEAPS"),
+                recycle_heaps: OnceLock::new(),
                 pace_moves: super::dlss_inputs::says("TEQUILA_R21_PACE"),
                 move_wait: AtomicBool::new(false),
                 headroom: AtomicI64::new(0),
@@ -881,6 +888,13 @@ impl Card {
             tracing::warn!(why, "PC renderer: a file's texture");
             all.push(why.to_owned());
         }
+    }
+
+    fn recycling(&self) -> bool {
+        self.reuse_heaps && *self.recycle_heaps.get_or_init(|| {
+            card::small_vram() && card::get().is_some_and(|c| c.vendor == super::driver_profile::NVIDIA)
+                && super::dlss_inputs::says("CUBA_V26_HEAPS")
+        })
     }
 
     /// A stretch of a heap of this kind for a texture, and the heap.
@@ -1003,6 +1017,26 @@ impl Card {
                         return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes, ready: h.ready })));
                     }
                 }
+                // Last chance before growth. A completed compaction can leave a
+                // fully retired heap closed until tidy runs. Reuse it only on
+                // real demand, without holding back any heap from cleanup.
+                if size == HEAP[kind] && self.recycling() {
+                    for (n, h) in heaps[kind].iter_mut().enumerate() {
+                        if let Some(h) = h
+                            && h.closing.is_some() && !h.pending && !h.beside && !h.spare
+                            && h.empty.is_some() && h.used == 0 && h.of.is_empty()
+                            && h.bytes == size && h.stretches.longest == size && self.resident(h.ready)
+                            && let Some(at) = h.stretches.take(bytes)
+                        {
+                            (h.closing, h.empty, h.rests) = (None, None, Some(Instant::now()));
+                            h.used = bytes;
+                            h.of.insert(at, of.clone());
+                            self.counts.recycled_heaps.fetch_add(1, Relaxed);
+                            self.counts.recycled_capacity.fetch_add(size, Relaxed);
+                            return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes, ready: h.ready })));
+                        }
+                    }
+                }
             }
             if self.residency.is_none() || gate.is_some() { break (heaps, full); }
             // Serialize growth, not suballocations. Never wait for this gate under
@@ -1035,7 +1069,11 @@ impl Card {
                     && request == Allocation::Upload && !full && size == HEAP[kind]
                 {
                     self.reap(growth);
-                    if growth.pending.is_none() && self.safe_room(size) {
+                    if growth.pending.is_some() {
+                        self.counts.async_busy.fetch_add(1, Relaxed);
+                    } else if !self.safe_room(size) {
+                        self.counts.async_margin.fetch_add(1, Relaxed);
+                    } else {
                         if let Ok(Some(heap)) = make(local, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT) {
                             background = self.enqueue(growth, heap)?;
                         }
@@ -1606,7 +1644,8 @@ impl Card {
              r20_preflight={} r20_fit={} r20_reject={} r20_fallback={} r20_alternate={}; \
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
              v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}; \
-             v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}; v25_idle_heaps={} v25_idle_bytes={}",
+             v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}; v25_idle_heaps={} v25_idle_bytes={}; \
+             v26_heaps={} v26_recycled_heaps={} v26_recycled_capacity_bytes={} v26_early_retired_bytes={} v26_async_busy={} v26_async_margin={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1637,6 +1676,8 @@ impl Card {
             n(&c.v23_packed), n(&c.v23_reopened), n(&c.v23_only_free),
             n(&c.pairs.live), n(&c.pairs.peak), n(&c.pairs.total),
             n(&c.idle_releases), n(&c.idle_release_bytes),
+            u8::from(self.recycling()), n(&c.recycled_heaps), n(&c.recycled_capacity),
+            n(&c.early_retired_bytes), n(&c.async_busy), n(&c.async_margin),
         )
     }
 }
@@ -1825,13 +1866,41 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    // Made::drop queues a slot only after the last view and in-flight copy
+    // release their references. Never inspect a flight or wait for a fence
+    // here. Large bursts and contention keep the original end-of-turn path.
+    fn recycle(card: &Card, early: bool) {
+        let graves = if early {
+            if !card.short.load(Relaxed) || !card.recycling() { return; }
+            let Ok(mut q) = card.graves.try_lock() else { return };
+            if q.is_empty() || q.len() > 64 { return; }
+            std::mem::take(&mut *q)
+        } else {
+            std::mem::take(&mut *lock(&card.graves))
+        };
+        let mut bytes = 0;
+        for (resource, place) in graves {
+            drop(resource);
+            card.give(place);
+            bytes += place.bytes;
+            card.counts.alive.fetch_sub(1, Relaxed);
+            card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
+        }
+        if early { card.counts.early_retired_bytes.fetch_add(bytes, Relaxed); }
+    }
+
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order. Whether it tidied up.
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) -> bool {
         if let Ok(mut growth) = card.growth.try_lock() { card.reap(&mut growth); }
+        let mut first = true;
         loop {
             let jobs = card.next(&mut self.pace);
             if jobs.is_empty() {
                 break;
+            }
+            if first {
+                Self::recycle(card, true);
+                first = false;
             }
             // (What cannot be sent is over as well: its handle must not wait for it.)
             let mut held = Vec::new();
@@ -1854,13 +1923,7 @@ impl Worker {
         // SAFETY: a plain query. (A card that is gone says it is through with everything.)
         let reached = unsafe { card.fence.GetCompletedValue() };
         self.land(card, reached, done);
-        let graves = std::mem::take(&mut *lock(&card.graves));
-        for (resource, place) in graves {
-            drop(resource);
-            card.give(place);
-            card.counts.alive.fetch_sub(1, Relaxed);
-            card.counts.alive_bytes.fetch_sub(place.bytes, Relaxed);
-        }
+        Self::recycle(card, false);
         let tidy = self.tidied.is_none_or(|t| t.elapsed() >= TIDY);
         if tidy {
             self.tidied = Some(Instant::now());
@@ -2334,6 +2397,67 @@ mod tests {
         assert!(!has_margin(enough, i64::MAX, n, true));
         assert!(!has_margin(Some((100, 200)), i64::MAX, 0, false));
         assert!(!has_margin(enough, -1, 0, false));
+    }
+
+    #[test]
+    fn v26_reuse_a_retired_heap_only_for_a_real_upload_under_pressure() {
+        let Some(gpu) = Gpu::get() else { return };
+        for (enabled, short, pending, resident, expected) in [
+            (true, true, false, true, true),
+            (false, true, false, true, false),
+            (true, false, false, true, false),
+            (true, true, true, true, false),
+            (true, true, false, false, false),
+        ] {
+            let card = v16_card(&gpu.device, true);
+            card.recycle_heaps.set(enabled).unwrap();
+            card.short.store(short, Relaxed);
+            let take = |how| card.take_with_policy(0, HEAP[0], &Weak::new(), how, true).unwrap().map(|(_, p)| p);
+            let p = take(Allocation::Upload).unwrap();
+            card.give(p);
+            {
+                let mut heaps = lock(&card.heaps);
+                let h = heaps[0][p.heap].as_mut().unwrap();
+                h.closing = Some(Instant::now());
+                h.pending = pending;
+                if !resident { h.ready = u64::MAX; }
+            }
+            assert!(take(Allocation::OnlyFree).is_none());
+            let next = take(Allocation::Upload).unwrap();
+            assert_eq!(next.heap == p.heap, expected);
+            assert_eq!(card.counts.heap_calls.load(Relaxed), if expected { 1 } else { 2 });
+            assert_eq!(card.counts.recycled_capacity.load(Relaxed), if expected { HEAP[0] } else { 0 });
+            card.give(next);
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn v26_recycle_waits_for_last_reference_and_leaves_normal_cleanup_intact() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = v16_card(&gpu.device, true);
+        card.recycle_heaps.set(true).unwrap();
+        let key = described(3, 64, 64, 1, 1, 28);
+        let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
+        let held = tex.there().unwrap();
+        let bytes = held.place.bytes;
+        drop(tex);
+        card.short.store(true, Relaxed);
+        Worker::recycle(&card, true);
+        assert_eq!(card.counts.alive_bytes.load(Relaxed), bytes);
+        drop(held);
+        card.short.store(false, Relaxed);
+        Worker::recycle(&card, true);
+        assert_eq!(card.counts.alive_bytes.load(Relaxed), bytes);
+        card.short.store(true, Relaxed);
+        Worker::recycle(&card, true);
+        Worker::recycle(&card, false);
+        assert_eq!(card.counts.early_retired_bytes.load(Relaxed), bytes);
+        assert_eq!(card.counts.alive_bytes.load(Relaxed), 0);
+        assert_eq!(card.counts.alive.load(Relaxed), 0);
+        card.empties();
+        assert_eq!(card.memory(), (0, 0));
     }
 
     #[test]
