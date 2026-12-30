@@ -1787,7 +1787,7 @@ impl Recorder {
                 return;
             }
             let (made, quad) = made;
-            self.mark_draw(&work);
+            let sampled = self.mark_draw(&work);
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
@@ -1831,6 +1831,7 @@ impl Recorder {
             if !drawn {
                 return;
             }
+            if let Some(issued) = sampled { issued.note(work); }
             if listing::on() {
                 let (what, from) = match work {
                     Work::Vertices { count, instances, first } => (format!("draw {count} x {instances} from {first}"), None),
@@ -2072,7 +2073,7 @@ impl Recorder {
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
-    fn mark_draw(&mut self, work: &Work) {
+    fn mark_draw(&mut self, work: &Work) -> Option<&'static clock::MeshIssued> {
         if crash::on() {
             let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
             self.crumb(|| format!("draw {names}"));
@@ -2090,9 +2091,9 @@ impl Recorder {
                     let (colours, depth) = self.targets_of.as_ref()
                         .map_or((0, false), |(views, count)| (*count, views[8] != 0));
                     clock::focus_targets(&mut open.marks, colours != 0, depth);
-                    if colours != 0 { clock.focus_colour(open, colours, depth, self.bound.first(), work, mesh, pixel); }
+                    if colours != 0 { return clock.focus_colour(open, colours, depth, self.bound.first(), work, mesh, pixel); }
                 }
-                return;
+                return None;
             }
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() > 1;
@@ -2104,6 +2105,7 @@ impl Recorder {
                 format!("draws {names} to [{}]", to.join(" "))
             });
         }
+        None
     }
 
     /// Cuts the numbers of groups at a title address into parts: where those lie. The arguments of the engine's dispatch come after it.

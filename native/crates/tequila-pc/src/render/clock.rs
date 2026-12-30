@@ -338,6 +338,104 @@ const SIX_MESH: u64 = 0x1f5b_96f4_ca93;
 const SIX_PIXEL: u64 = 0x4028_d4a1_faef;
 const SUFFIX_MASK: u64 = 0xffff_ffff_ffff;
 
+// v3.0: mark_draw precedes validation of state, bindings and indirect
+// arguments. Track actual mesh commands separately, only after recording
+// them. The argument address is a label, never a pointer we read. Reuse
+// does not imply identical contents or that either command is redundant.
+#[derive(Default)]
+pub(super) struct MeshIssued {
+    counts: AtomicU64,
+    groups: AtomicU64,
+    last: AtomicU64,
+}
+
+impl MeshIssued {
+    fn reset(&self) {
+        self.counts.store(0, Relaxed);
+        self.groups.store(0, Relaxed);
+        // The first indirect command always overwrites last.
+    }
+
+    // Same ownership as SixSlot. At most one command for each marker,
+    // fewer than 65535 markers per eligible run. Four 16-bit lanes.
+    #[inline]
+    pub(super) fn note(&self, work: Work) {
+        let mut counts = self.counts.load(Relaxed);
+        match work {
+            Work::Groups { count } => {
+                counts += 1 << 16;
+                let groups = self.groups.load(Relaxed) + u64::from(count.min(super::parts::PART));
+                self.groups.store(groups, Relaxed);
+            }
+            Work::Indirect { kind: 3, address } => {
+                if counts & 0xffff != 0 {
+                    let prev = self.last.load(Relaxed);
+                    if prev == address {
+                        counts += 1 << 32;
+                    } else if prev.abs_diff(address) < 65536 {
+                        counts += 1 << 48;
+                    }
+                }
+                self.last.store(address, Relaxed);
+                counts += 1;
+            }
+            _ => return,
+        }
+        self.counts.store(counts, Relaxed);
+    }
+}
+
+// Each bin owns a complete, already timed run, including any setup and
+// barriers. No new GPU queries. Split pure indirect runs at 64 and 128
+// commands (the previous slow samples averaged 70-110), and mixed runs
+// at 256. Direct groups are known. Indirect group counts are GPU data.
+#[derive(Default)]
+struct MeshRuns {
+    bins: [ColourCost; 6],
+    excluded: u64,
+    direct: u64,
+    groups: u64,
+    adjacent: u64,
+    same: u64,
+    near: u64,
+}
+
+impl MeshRuns {
+    fn record(&mut self, issued: &MeshIssued, n: u64, dm: u64, im: u64, ticks: u64) {
+        let counts = issued.counts.load(Relaxed);
+        if dm + im != n || counts & 0xffff != im || (counts >> 16) & 0xffff != dm {
+            // Contains non-mesh work or a draw failed after the marker.
+            self.excluded += 1;
+            return;
+        }
+        self.direct += dm;
+        self.groups += issued.groups.load(Relaxed);
+        self.adjacent += im.saturating_sub(1);
+        self.same += (counts >> 32) & 0xffff;
+        self.near += counts >> 48;
+        let bin = match (dm, im) {
+            (_, 0) => 0,
+            (0, 1..=63) => 1,
+            (0, 64..=127) => 2,
+            (0, _) => 3,
+            (_, 1..=255) => 4,
+            _ => 5,
+        };
+        // "im" counts recorded ExecuteIndirect commands, not mesh groups.
+        self.bins[bin].add(im, ticks);
+    }
+
+    fn report(&self, line: &mut String, rate: f64) {
+        let _ = write!(line, " v30_excluded={} v30_dm={} v30_direct_groups={} v30_arg_pairs={} v30_arg_same={} v30_arg_near={}",
+            self.excluded, self.direct, self.groups, self.adjacent, self.same, self.near);
+        for (name, b) in ["direct", "i1", "i64", "i128", "mix1", "mix256"].into_iter().zip(&self.bins) {
+            if b.n == 0 { continue }
+            let _ = write!(line, " v30_{name}_n={} v30_{name}_im={} v30_{name}_ms={:.4} v30_{name}_peak_ms={:.4}",
+                b.n, b.markers, b.ticks as f64 / rate, b.peak as f64 / rate);
+        }
+    }
+}
+
 // Same single owner and fence as note_shape. Three counters per word
 // (vertices, indices, mesh) plus pair matches and adjacent repeated pixels.
 // The 16-bit marker count already saturates. Drop saturated runs rather
@@ -347,12 +445,14 @@ struct SixSlot {
     direct: AtomicU64,
     indirect: AtomicU64,
     previous: AtomicU64,
+    issued: MeshIssued,
 }
 
 impl SixSlot {
     #[inline]
     fn note(&self, n: u64, work: &Work, mesh: Option<u64>, pixel: Option<u64>) {
         if n == 0 || n >= 0xffff { return }
+        if n == 1 { self.issued.reset(); }
         let (mut d, mut i) = if n == 1 { (0, 0) } else { (self.direct.load(Relaxed), self.indirect.load(Relaxed)) };
         match work {
             Work::Vertices { .. } => d += 1,
@@ -381,6 +481,7 @@ struct SixRuns {
     // These are two independent partitions of the SAME sampled time.
     route: [ColourCost; 3],
     tagged: [ColourCost; 2],
+    issued: MeshRuns,
 }
 
 impl SixRuns {
@@ -402,6 +503,7 @@ impl SixRuns {
         let route = if indirect == 0 { 0 } else if direct == 0 { 1 } else { 2 };
         self.route[route].add(n, ticks);
         self.tagged[usize::from(pair != 0)].add(n, ticks);
+        self.issued.record(&slot.issued, n, parts[2], parts[5], ticks);
     }
 
     fn report(&self, line: &mut String, rate: f64) {
@@ -413,6 +515,7 @@ impl SixRuns {
         for (name, g) in ["direct", "indirect", "both", "absent", "present"].into_iter().zip(self.route.iter().chain(&self.tagged)) {
             let _ = write!(line, " v29_{name}_n={} v29_{name}_marks={} v29_{name}_ms={:.4}", g.n, g.markers, g.ticks as f64 / rate);
         }
+        self.issued.report(line, rate);
     }
 }
 
@@ -801,10 +904,10 @@ impl Clock {
     pub(super) fn focus_colour(
         &self, open: &Open, count: u32, depth: bool, bound: Option<&super::layouts::Bound>,
         work: &Work, mesh: Option<u64>, pixel: Option<u64>,
-    ) {
-        let [_, geometry, draw] = open.marks.as_slice() else { return };
-        if *draw & TARGET_CLASSES != COLOUR_RUN { return }
-        let Some(slot) = self.colours.get(open.number) else { return };
+    ) -> Option<&MeshIssued> {
+        let [_, geometry, draw] = open.marks.as_slice() else { return None };
+        if *draw & TARGET_CLASSES != COLOUR_RUN { return None }
+        let slot = self.colours.get(open.number)?;
         let key = bound.map_or(0, |b| {
             let t = &b.tex;
             colour_shape(t.title.width, t.title.height, b.range.mips[0], t.format, count, depth)
@@ -816,7 +919,9 @@ impl Clock {
             && slot.load(Relaxed) == SIX_SHAPE
         {
             sample.note(geometry & 0xffff, work, mesh, pixel);
+            return (geometry & 0xffff < 0xffff).then_some(&sample.issued);
         }
+        None
     }
 
     /// For an overlay sample, put the compact clock's first timestamp exactly
@@ -1325,6 +1430,57 @@ mod tests {
         f.report(&mut line, 2.0);
         assert!(line.contains("v24_draw_avg_ms=5.0000"));
         assert!(line.contains("v25_d1_first=ms0123456789ab_psdeadbeeff00d v25_d1_n=2 v25_d1_marks=35 v25_d1_mixed_n=1 v25_d1_avg_ms=5.0000 v25_d1_peak_ms=6.0000"));
+    }
+
+    #[test]
+    fn v30_issued_mesh_counts_distinct_near_and_equal_arguments_and_resets() {
+        let mut sums = SixRuns::default();
+        let slot = SixSlot::default();
+        // A direct draw between indirect commands does not break their
+        // argument sequence. The first address is valid even when zero.
+        let im = |address| Work::Indirect { kind: 3, address };
+        let draws = [im(0), Work::Groups { count: u32::MAX }, im(0), im(12), im(65548), im(u64::MAX)];
+        for (i, work) in draws.into_iter().enumerate() {
+            slot.note(i as u64 + 1, &work, None, None);
+            slot.issued.note(work);
+        }
+        sums.record(&slot, 6, 32);
+        let work = im(u64::MAX);
+        slot.note(1, &work, None, None);
+        slot.issued.note(work);
+        sums.record(&slot, 1, 8);
+        let s = &sums.issued;
+        assert_eq!((s.adjacent, s.same, s.near), (4, 1, 1));
+        assert_eq!((s.direct, s.groups), (1, u64::from(super::super::parts::PART)));
+        assert_eq!(s.bins.map(|b| b.ticks), [0, 8, 0, 0, 32, 0]);
+        let mut line = String::new();
+        sums.report(&mut line, 2.0);
+        assert!(line.contains("v30_mix1_n=1 v30_mix1_im=5 v30_mix1_ms=16.0000 v30_mix1_peak_ms=16.0000"));
+    }
+
+    #[test]
+    fn v30_mesh_bins_partition_only_fully_issued_mesh_runs() {
+        let mut sums = SixRuns::default();
+        let slot = SixSlot::default();
+        for (dm, im) in [(1, 0), (0, 63), (0, 64), (0, 127), (0, 128), (2, 255), (1, 256)] {
+            for n in 1..=dm + im {
+                let work = if n <= dm { Work::Groups { count: 2 } } else { Work::Indirect { kind: 3, address: n * 12 } };
+                slot.note(n, &work, None, None);
+                slot.issued.note(work);
+            }
+            sums.record(&slot, dm + im, 10);
+        }
+        // An early return after marking, then a non-mesh draw.
+        slot.note(1, &Work::Indirect { kind: 3, address: 0 }, None, None);
+        sums.record(&slot, 1, 22);
+        slot.note(1, &Work::Vertices { count: 3, instances: 1, first: 0 }, None, None);
+        sums.record(&slot, 1, 24);
+        let s = &sums.issued;
+        assert_eq!((s.excluded, s.direct, s.groups), (2, 4, 8));
+        assert_eq!(s.bins.map(|b| b.ticks), [10, 10, 20, 10, 10, 10]);
+        assert_eq!(s.bins.map(|b| b.markers), [0, 63, 191, 128, 255, 256]);
+        assert_eq!(s.bins[2].peak, 10);
+        assert_eq!(sums.route.iter().map(|g| g.ticks).sum::<u64>(), 116);
     }
 
     #[test]
