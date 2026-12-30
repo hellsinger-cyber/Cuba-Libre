@@ -131,6 +131,12 @@ fn adaptive_idle_limit(base: u64, budget: Option<(u64, u64)>, kept: u64, beside:
     base + (room + above).saturating_sub(margin).min(EXTRA)
 }
 
+// At most one large heap step of additional idle reclamation per turn.
+// Whole entries may cross the target. A stricter DXGI or emergency limit wins.
+fn scene_idle_limit(most: u64, kept: u64, cap: Option<u64>) -> u64 {
+    cap.map_or(most, |c| most.min(c.max(kept.saturating_sub(32 << 20))))
+}
+
 fn kept_asked() -> Option<&'static str> {
     static ASKED: OnceLock<Option<String>> = OnceLock::new();
     ASKED.get_or_init(|| std::env::var("LARP_KEPT_MIPS_MB").ok()).as_deref()
@@ -395,13 +401,17 @@ impl Store {
     }
 
     /// Lets go of those nobody has, but for so many bytes. How many went.
-    fn trim(&mut self, bytes: u64, mut retired: Option<&mut Vec<Arc<Tex>>>) -> u64 {
+    fn trim(&mut self, bytes: u64, retired: Option<&mut Vec<Arc<Tex>>>) -> u64 {
+        self.trim_bounded(bytes, retired, u64::MAX)
+    }
+
+    fn trim_bounded(&mut self, bytes: u64, mut retired: Option<&mut Vec<Arc<Tex>>>, limit: u64) -> u64 {
         let mut n = 0;
         // A handle can leave before placement. Its idle entry then carries a
         // zero charge even after the upload allocates memory. At zero allowance
         // detach that tail as well. Jobs, views and in-flight lists keep their
         // own references. A positive allowance retains the original LRU rule.
-        while (self.kept_bytes > bytes || bytes == 0)
+        while n < limit && (self.kept_bytes > bytes || bytes == 0)
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
@@ -710,6 +720,9 @@ struct Counts {
     /// Valid streamed views returned, including repeated use. One increment per view.
     view_mips: [AtomicU64; 4],
     retired_outside: AtomicU64,
+    scene_limits: AtomicU64,
+    scene_early_entries: AtomicU64,
+    scene_early_bytes: AtomicU64,
     sent_jobs: AtomicU64,
     last_short_views: AtomicU64,
     last_upgrades: AtomicU64,
@@ -1420,9 +1433,13 @@ impl Files {
         crate::engine::placement::waited_for();
         let mut worker = Worker::default();
         let mut retired = Vec::new();
+        let mut middle: Option<Instant> = None;
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
-                self.trim(&mut retired);
+                middle = self.trim(&mut retired).then(Instant::now);
+            } else if middle.is_some_and(|t| t.elapsed() >= Duration::from_millis(125)) {
+                middle = None;
+                self.trim_early(&mut retired);
             }
             worker.wait(&self.card);
         }
@@ -1505,8 +1522,29 @@ impl Files {
         }
     }
 
+    // During sustained demotion the regular pass already retains zero.
+    // Spread an idle backlog across worker turns without a new wakeup,
+    // a driver poll, or waiting on the handle lock. Keep the newest tail.
+    fn trim_early(&self, retired: &mut Vec<Arc<Tex>>) {
+        debug_assert!(retired.is_empty());
+        if !super::governor::hint().mid_trim { return; }
+        let Ok(mut books) = self.books.try_lock() else { return };
+        let kept = books.store.kept_bytes;
+        if kept < 16 << 20 { return; }
+        let target = kept.saturating_sub(16 << 20).max(4 << 20);
+        let gone = books.store.trim_bounded(target, Some(&mut *retired), 64);
+        let bytes = kept - books.store.kept_bytes;
+        drop(books);
+        retired.clear();
+        self.counts.trimmed.fetch_add(gone, Relaxed);
+        self.counts.retired_outside.fetch_add(gone, Relaxed);
+        self.counts.scene_early_entries.fetch_add(gone, Relaxed);
+        self.counts.scene_early_bytes.fetch_add(bytes, Relaxed);
+    }
+
     /// Textures nobody shows go when the card has no room for them.
-    fn trim(&self, retired: &mut Vec<Arc<Tex>>) {
+    /// Whether a bounded mid-turn cleanup is eligible.
+    fn trim(&self, retired: &mut Vec<Arc<Tex>>) -> bool {
         debug_assert!(retired.is_empty());
         let budget = self.card.budget();
         let (_, spare) = self.card.memory();
@@ -1528,7 +1566,12 @@ impl Files {
         // its speculative extension, without touching requested mip levels.
         let allow = !hint.pressure && !hint.idle_guard && asked.is_none() && *MORE.get_or_init(|| super::dlss_inputs::says("TEQUILA_R15_MIPS"))
             && !super::card::short() && !super::card::tight() && super::frames::world_drawn();
-        let most = adaptive_idle_limit(base, budget, kept, beside, allow);
+        let prior = adaptive_idle_limit(base, budget, kept, beside, allow);
+        let automatic = asked.is_none() && budget.is_some() && self.mip_mode != MipMode::Original;
+        let most = scene_idle_limit(prior, kept, if automatic { hint.scene_cap } else { None });
+        if most < prior && kept > most {
+            self.counts.scene_limits.fetch_add(1, Relaxed);
+        }
         let store = &mut books.store;
         let gone = store.trim(most, (self.mip_mode != MipMode::Original).then_some(&mut *retired));
         store.extended = most > base;
@@ -1541,6 +1584,7 @@ impl Files {
             retired.clear();
         }
         self.counts.trimmed.fetch_add(gone, Relaxed);
+        automatic && hint.mid_trim
     }
 
     // ---- Views.
@@ -1696,7 +1740,7 @@ impl Files {
              forgotten; {}{}; R15 idle_extra_peak_mib={peak} idle_hits_while_extended={hits}; \
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
-             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail}",
+             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1731,6 +1775,7 @@ impl Files {
             m.requested_same, m.first_top, m.first_lower, m.coarser, m.same, m.finer, m.back_to_top, m.reused, m.reused_lower,
             n(&c.view_mips[0]), n(&c.view_mips[1]), n(&c.view_mips[2]), n(&c.view_mips[3]),
             n(&c.retired_outside), n(&c.demand_frames), u8::from(self.share_uploads),
+            n(&c.scene_limits), n(&c.scene_early_entries), n(&c.scene_early_bytes),
         )
     }
 }
@@ -1979,6 +2024,45 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[test]
+fn v26_idle_step_never_relaxes_dxgi_or_emergency_limits() {
+    let mib = 1u64 << 20;
+    assert_eq!(scene_idle_limit(256*mib, 200*mib, None), 256*mib);
+    assert_eq!(scene_idle_limit(256*mib, 200*mib, Some(128*mib)), 168*mib);
+    assert_eq!(scene_idle_limit(256*mib, 144*mib, Some(128*mib)), 128*mib);
+    assert_eq!(scene_idle_limit(256*mib, 10*mib, Some(64*mib)), 64*mib);
+    assert_eq!(scene_idle_limit(40*mib, 200*mib, Some(64*mib)), 40*mib);
+    assert_eq!(scene_idle_limit(0, 256*mib, Some(64*mib)), 0);
+}
+
+#[test]
+fn v26_bounded_release_preserves_active_and_newer_textures() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let card = Card::new(&gpu.device).unwrap();
+    let mut store = Store::default();
+    let mut retired = Vec::new();
+    let mut refs = Vec::new();
+    for index in 0..4 {
+        let key = tiles::tests::described(3, 512, 256, 1, 10, 98);
+        let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 2);
+        let name = Name { path: 7, index, first: 2 };
+        assert!(matches!(store.enter(name, key, &tex, false), Entered::New));
+        let placed = tex.there().unwrap();
+        if index != 1 { store.leave(name, &tex); }
+        refs.push((name, tex, placed));
+    }
+    assert!(store.kept_bytes > 1);
+    assert_eq!(store.trim_bounded(1, Some(&mut retired), 2), 2);
+    assert_eq!(retired.len(), 2);
+    assert!(Arc::ptr_eq(&retired[0], &refs[0].1) && Arc::ptr_eq(&retired[1], &refs[2].1));
+    assert!(store.named.contains_key(&refs[1].0) && store.named.contains_key(&refs[3].0));
+    retired.clear();
+    assert!(Arc::ptr_eq(&refs[0].2, &refs[0].1.there().unwrap()));
+    assert_eq!(store.trim(0, None), 1);
+    assert_eq!(store.named.len(), 1);
+    assert!(store.named.contains_key(&refs[1].0));
+}
 
 #[test]
 fn v24_zero_allowance_detaches_only_unclaimed_late_placements() {

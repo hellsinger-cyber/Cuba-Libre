@@ -83,6 +83,9 @@ struct Watch {
     calm: Option<Instant>,
     pressure: bool,
     idle_enabled: bool,
+    scene_enabled: bool,
+    confirmed_low: bool,
+    confirmed_demotion: bool,
     idle_guard: bool,
     idle_calm: Option<Instant>,
     window: Window,
@@ -96,11 +99,15 @@ pub(super) struct Hint {
     pub(super) steady: bool,
     // Limit optional growth only. No additional reservation or LOD rule.
     pub(super) guard_growth: bool,
+    pub(super) scene_cap: Option<u64>,
+    pub(super) mid_trim: bool,
 }
 
 impl Watch {
     fn forget(&mut self) {
         self.last = None;
+        self.confirmed_low = false;
+        self.confirmed_demotion = false;
         self.calm = None;
         self.pressure = false;
         self.idle_guard = false;
@@ -112,6 +119,11 @@ impl Watch {
     // to span a sampling gap, including a long pause or unavailable WDDM.
     fn idle_update(&mut self, l: Look) {
         let last = self.last.filter(|old| l.at.saturating_duration_since(old.at) <= FRESH);
+        // Use the existing WDDM sample. Never extrapolate across a gap.
+        self.confirmed_low = self.scene_enabled && l.free < IDLE_HIGH
+            && last.is_some_and(|p| p.free < IDLE_HIGH);
+        self.confirmed_demotion = self.scene_enabled && l.local.demoted >= 32 * MIB
+            && last.is_some_and(|p| p.local.demoted >= 32 * MIB);
         if last.is_none() {
             self.idle_guard = false;
             self.idle_calm = None;
@@ -139,7 +151,9 @@ impl Watch {
             steady: l.local.demoted == 0 && l.free >= 384 * MIB,
             // A 128 MiB lead over the existing 768 MiB "short" boundary:
             // a burst of four large texture heaps, not a second budget.
-            guard_growth: l.free < IDLE_HIGH || l.local.demoted != 0,
+            guard_growth: l.free < IDLE_HIGH || l.local.demoted != 0 || (self.scene_enabled && self.idle_guard),
+            scene_cap: self.confirmed_low.then_some(if self.idle_guard { 64 * MIB } else { 128 * MIB }),
+            mid_trim: self.confirmed_demotion,
         }
     }
 
@@ -196,8 +210,9 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
         });
         let idle_enabled = active == Mode::Active && c.vendor == super::driver_profile::NVIDIA
             && super::card::small_vram() && super::dlss_inputs::says("CUBA_V25_IDLE");
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage only, v25_idle={}", u8::from(idle_enabled));
-        (active, Mutex::new(Watch { idle_enabled, ..Watch::default() }))
+        let scene_enabled = idle_enabled && super::dlss_inputs::says("CUBA_V26_PRESSURE");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage only, v25_idle={} v26_pressure={}", u8::from(idle_enabled), u8::from(scene_enabled));
+        (active, Mutex::new(Watch { idle_enabled, scene_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -238,6 +253,37 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v26_scene_requires_two_samples_and_recovers_without_an_extra_reserve() {
+        let start = Instant::now();
+        let mut w = Watch { idle_enabled: true, scene_enabled: true, ..Watch::default() };
+        let mut read = |ms, room: u64, demoted| {
+            let at = start + Duration::from_millis(ms);
+            w.update(at, 8192*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000, demoted, 6500))));
+            w.hint(at)
+        };
+        assert_eq!(read(0, 800, 0).scene_cap, None);
+        assert_eq!(read(100, 800, 0).scene_cap, Some(128*MIB));
+        assert_eq!(read(200, 720, 0).scene_cap, Some(128*MIB));
+        assert_eq!(read(300, 720, 0).scene_cap, Some(64*MIB));
+        let first = read(400, 720, 32);
+        assert!(first.urgent && !first.mid_trim);
+        assert!(read(500, 720, 32).mid_trim);
+        let gap = read(900, 720, 36);
+        assert!(!gap.mid_trim && gap.scene_cap.is_none());
+        let recovering = read(1000, 900, 0);
+        assert!(recovering.guard_growth && !recovering.mid_trim && recovering.scene_cap.is_none());
+        assert!(read(1250, 900, 0).guard_growth);
+        assert!(read(1500, 900, 0).guard_growth);
+        assert!(!read(1750, 900, 0).guard_growth);
+        assert!(!read(1850, 700, 32).mid_trim);
+        assert!(read(1950, 700, 32).mid_trim);
+        let later = start + Duration::from_millis(2400);
+        assert_eq!(w.hint(later), Hint::default());
+        w.update(later, 8192*MIB, None, || panic!("no budget"));
+        assert!(!w.confirmed_low && !w.confirmed_demotion);
     }
 
     #[test]
@@ -337,7 +383,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));
