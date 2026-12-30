@@ -46,6 +46,30 @@ fn r18_lazy_raw_preserves_cell_size_and_eager_exceptions() {
 }
 
 #[test]
+fn v26_scissor_reuse_matches_full_calculation_and_resets_per_list() {
+    let mut fixed = Fixed::default();
+    let (mut last_view, mut last_rect) = (None, None);
+    let raw = [-1, -3, 500, 300];
+    let view = [10.5f32, 15.0, 320.0, 256.0, 0.0, 1.0].map(f32::to_bits);
+    let mut smaller = view;
+    smaller[2] = 220.0f32.to_bits();
+    for (pass, vp, on, hit) in [
+        (raw, view, true, false), (raw, view, true, true),
+        (raw, smaller, true, false), (raw, smaller, true, true),
+        ([0, 0, 800, 600], smaller, true, false), ([12, 14, 30, 42], smaller, true, false),
+        (raw, view, false, false), (raw, view, false, false),
+    ] {
+        let [x, y, w, h, ..] = vp.map(f32::from_bits);
+        let rect = engine::scissor(pass, [x, y, w, h]);
+        assert_eq!(fixed.clip(pass, vp, on), (last_view != Some(vp), (last_rect != Some(rect)).then_some(rect), hit));
+        last_view = Some(vp);
+        last_rect = Some(rect);
+    }
+    fixed = Fixed::default();
+    assert_eq!(fixed.clip(raw, view, true), (true, last_rect, false));
+}
+
+#[test]
 fn r18_lazy_raw_queries_only_once_even_after_a_slot_was_bound() {
     let address = HIGH + 0x1_fff0;
     let mut c = Cell { record: 42, slot: NONE, short_or_raw: address, pending_raw: true, va: 0x1000, len: 96, ..EMPTY };

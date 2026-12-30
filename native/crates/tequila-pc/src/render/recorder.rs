@@ -293,6 +293,9 @@ counts! {
     avoided_scans,
     draws,
     repeated_targets,
+    scissor_reused,
+    draw_copy_batches,
+    draw_copy_calls_saved,
     window_light_waits,
     shared_dxr_barriers,
     /// Inline groups that reuse their final full barrier or queue a further wait.
@@ -582,7 +585,8 @@ impl Renderer {
         ) + &format!(
             "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy) R14 descending_merges={}\
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
-             ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}",
+             ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
+             ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -596,6 +600,7 @@ impl Renderer {
             n(&c.band_merges),
             n(&c.avoided_scans),
             wide_capacity(false), n(&c.gfx_wide_hit), n(&c.gfx_wide_written), n(&c.gfx_wide_saved_bytes),
+            n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved),
         ) + &self.shelf.line()
     }
 }
@@ -890,11 +895,30 @@ enum Kind {
 struct Fixed {
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
+    clip_input: Option<[i32; 4]>,
     blend: Option<[u32; 4]>,
     stencil: Option<u32>,
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+}
+
+impl Fixed {
+    // Both the raw source rectangle and the viewport bits must match.
+    // Every new command list starts with Fixed::default().
+    #[inline]
+    fn clip(&mut self, pass: [i32; 4], viewport: [u32; 6], reuse: bool) -> (bool, Option<[i32; 4]>, bool) {
+        let changed = self.viewport != Some(viewport);
+        if reuse && !changed && self.clip_input == Some(pass) {
+            return (false, None, true);
+        }
+        self.viewport = Some(viewport);
+        self.clip_input = Some(pass);
+        let [x, y, w, h, ..] = viewport.map(f32::from_bits);
+        let rect = engine::scissor(pass, [x, y, w, h]);
+        let emit = self.scissor.replace(rect) != Some(rect);
+        (changed, emit.then_some(rect), false)
+    }
 }
 
 /// See the module.
@@ -928,6 +952,7 @@ pub(crate) struct Recorder {
     upload_hints: UploadHints,
     stamps: u64,
     fixed: Fixed,
+    draw_setup: bool,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
     targets: Targets,
@@ -1028,6 +1053,7 @@ impl Recorder {
             upload_hints: UploadHints::default(),
             stamps: 0,
             fixed: Fixed::default(),
+            draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
@@ -1918,6 +1944,9 @@ impl Recorder {
                     let program = self.program.as_ref().map(|(_, p)| p);
                     let [_, vertex, pixel] = program.map_or([None; 3], |p| p.hashes());
                     clock::focus_draw(&mut open.marks, program.and_then(|p| p.mesh()), vertex, pixel);
+                    let (colour, depth) = self.targets_of.as_ref()
+                        .map_or((false, false), |(views, count)| (*count != 0, views[8] != 0));
+                    clock::focus_targets(&mut open.marks, colour, depth);
                 }
                 return;
             }
@@ -2299,16 +2328,14 @@ impl Recorder {
         // SAFETY: the caller's; plain settings on a list of ours, with values on our stack.
         unsafe {
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
-            if self.fixed.viewport != Some(viewport) {
-                self.fixed.viewport = Some(viewport);
+            let pass = ctx!(self, at::SCISSOR);
+            let (changed, rect, reused) = self.fixed.clip(pass, viewport, self.draw_setup);
+            self.tally.scissor_reused += u64::from(reused);
+            if changed {
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
             }
-            let [x, y, w, h, ..] = viewport.map(f32::from_bits);
-            let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
-            if self.fixed.scissor != Some(scissor) {
-                self.fixed.scissor = Some(scissor);
-                let [left, top, right, bottom] = scissor;
+            if let Some([left, top, right, bottom]) = rect {
                 list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
             }
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
@@ -3193,12 +3220,19 @@ impl Recorder {
                 return (first, shifts);
             }
             let first = self.ring_slots(run.count);
-            // Views that follow each other there too are copied in one go.
-            let mut at = 0;
-            while at < from.len() {
-                let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                r.views.copy(first + at as u32, from[at], same as u32);
-                at += same;
+            // Only a new graphics table. All texture waits, lookups, shifts
+            // and substitutions above have already completed.
+            let saved = if n == 0 && self.draw_setup { r.views.copy_draw_batch(first, from) } else { 0 };
+            if saved != 0 {
+                self.tally.draw_copy_batches += 1;
+                self.tally.draw_copy_calls_saved += saved as u64;
+            } else {
+                let mut at = 0;
+                while at < from.len() {
+                    let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
+                    r.views.copy(first + at as u32, from[at], same as u32);
+                    at += same;
+                }
             }
             self.tally.runs += 1;
             self.copies.insert((&*from).into(), first);

@@ -129,6 +129,10 @@ const HAS_MESH: u64 = 1 << 9;
 const HAS_VERTEX: u64 = 1 << 10;
 const HAS_PIXEL: u64 = 1 << 11;
 const CHANGED: u64 = 1 << 12;
+const COLOUR_RUN: u64 = 1 << 13;
+const DEPTH_RUN: u64 = 1 << 14;
+const OTHER_RUN: u64 = 1 << 15;
+const TARGET_CLASSES: u64 = COLOUR_RUN | DEPTH_RUN | OTHER_RUN;
 
 #[inline]
 pub(super) fn focus_draw(marks: &mut [u64], mesh: Option<u64>, vertex: Option<u64>, pixel: Option<u64>) {
@@ -141,8 +145,18 @@ pub(super) fn focus_draw(marks: &mut [u64], mesh: Option<u64>, vertex: Option<u6
         *geometry = g | 1;
         *draw = d;
     } else {
-        if *geometry & !0xffff != g || *draw & !CHANGED != d { *draw |= CHANGED; }
+        if *geometry & !0xffff != g || *draw & !(CHANGED | TARGET_CLASSES) != d { *draw |= CHANGED; }
         if *geometry & 0xffff != 0xffff { *geometry += 1; }
+    }
+}
+
+// Record target classes on existing sampled runs. A mix is attributed to
+// neither colour nor depth, since there is no query at each target change.
+#[inline]
+pub(super) fn focus_targets(marks: &mut [u64], colour: bool, depth: bool) {
+    let [_, _, draw] = marks else { return };
+    if *draw & IDENTIFIED != 0 {
+        *draw |= if colour { COLOUR_RUN } else if depth { DEPTH_RUN } else { OTHER_RUN };
     }
 }
 
@@ -159,6 +173,7 @@ struct DrawRun {
 #[derive(Default)]
 struct DrawRuns {
     groups: [DrawRun; 32],
+    target_totals: [(u64, u64); 3],
     used: usize,
     overflow: u64,
     overflow_ticks: u64,
@@ -166,7 +181,10 @@ struct DrawRuns {
 
 impl DrawRuns {
     fn record(&mut self, geometry: u64, draw: u64, ticks: u64) {
-        let pair = (geometry >> 16, draw & !CHANGED);
+        let pair = (geometry >> 16, draw & !(CHANGED | TARGET_CLASSES));
+        let kind = match draw & TARGET_CLASSES { COLOUR_RUN => 0, DEPTH_RUN => 1, _ => 2 };
+        self.target_totals[kind].0 += 1;
+        self.target_totals[kind].1 += ticks;
         let i = self.groups[..self.used].iter().position(|g| g.pair == pair).unwrap_or(self.used);
         let Some(g) = self.groups.get_mut(i) else {
             self.overflow += 1;
@@ -199,6 +217,9 @@ impl DrawRuns {
             if draw & HAS_PIXEL != 0 { let _ = write!(line, "ps{:012x}", draw >> 16); } else { line.push_str("na"); }
             let _ = write!(line, " v25_d{r}_n={} v25_d{r}_marks={} v25_d{r}_mixed_n={} v25_d{r}_avg_ms={:.4} v25_d{r}_peak_ms={:.4}",
                 g.samples, g.markers, g.changed, g.ticks as f64 / rate / g.samples as f64, g.peak as f64 / rate);
+        }
+        for (name, (n, ticks)) in ["colour", "depth", "other"].into_iter().zip(self.target_totals) {
+            let _ = write!(line, " v26_{name}_n={n} v26_{name}_total_ms={:.4}", ticks as f64 / rate);
         }
     }
 }
@@ -1063,6 +1084,27 @@ mod tests {
         f.report(&mut line, 2.0);
         assert!(line.contains("v24_draw_avg_ms=5.0000"));
         assert!(line.contains("v25_d1_first=ms0123456789ab_psdeadbeeff00d v25_d1_n=2 v25_d1_marks=35 v25_d1_mixed_n=1 v25_d1_avg_ms=5.0000 v25_d1_peak_ms=6.0000"));
+    }
+
+    #[test]
+    fn v26_focus_separates_target_classes_and_preserves_groups() {
+        let mut draws = DrawRuns::default();
+        for (colour, depth, ticks) in [(true, true, 10), (false, true, 20), (false, false, 30)] {
+            let mut m = [0, DISPATCH, DRAW];
+            for _ in 0..2 {
+                focus_draw(&mut m, Some(7), None, None);
+                focus_targets(&mut m, colour, depth);
+            }
+            assert_eq!(m[2] & CHANGED, 0);
+            draws.record(m[1], m[2], ticks);
+        }
+        let mut m = [0, DISPATCH, DRAW];
+        focus_draw(&mut m, Some(7), None, None);
+        focus_targets(&mut m, true, false);
+        focus_targets(&mut m, false, true);
+        draws.record(m[1], m[2], 40);
+        assert_eq!(draws.used, 1);
+        assert_eq!(draws.target_totals, [(1, 10), (1, 20), (2, 70)]);
     }
 
     #[test]

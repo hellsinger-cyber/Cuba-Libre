@@ -537,6 +537,26 @@ fn occupied_slots(first: usize, shard: usize, bits: SweepBits) -> impl Iterator<
     })
 }
 
+// A new, fragmented draw table used to need one CopyDescriptorsSimple
+// call per contiguous source range. Keep the same ranges and their order.
+// Bound temporary storage and leave one- and two-range copies alone.
+const DRAW_COPY_LIMIT: usize = 16;
+
+fn draw_ranges(from: &[u32], starts: &mut [u32; DRAW_COPY_LIMIT], sizes: &mut [u32; DRAW_COPY_LIMIT]) -> usize {
+    if !(3..=DRAW_COPY_LIMIT).contains(&from.len()) { return 0 }
+    let mut n = 0;
+    for &slot in from {
+        if n > 0 && slot == starts[n - 1] + sizes[n - 1] {
+            sizes[n - 1] += 1;
+        } else {
+            starts[n] = slot;
+            sizes[n] = 1;
+            n += 1;
+        }
+    }
+    n
+}
+
 impl Views {
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
     pub(crate) fn new(
@@ -1949,6 +1969,26 @@ impl Views {
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// Returns the number of calls saved, or zero when the caller must
+    /// perform the ordinary simple copies. Called only on a fresh ring range.
+    pub(super) fn copy_draw_batch(&self, to: u32, from: &[u32]) -> usize {
+        if !(3..=DRAW_COPY_LIMIT).contains(&from.len()) { return 0 }
+        let (mut starts, mut sizes) = ([0; DRAW_COPY_LIMIT], [0; DRAW_COPY_LIMIT]);
+        let n = draw_ranges(from, &mut starts, &mut sizes);
+        if n < 3 { return 0 }
+        let mut sources = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); DRAW_COPY_LIMIT];
+        for (src, &first) in sources[..n].iter_mut().zip(&starts) { *src = self.plain.at(first); }
+        let count = from.len() as u32;
+        // SAFETY: same CBV/SRV/UAV type, distinct heaps, only CPU-readable
+        // descriptors as sources. The n runs cover exactly count entries.
+        // The API consumes all handle and size arrays during this call.
+        unsafe {
+            self.device.CopyDescriptors(1, &self.seen.at(to), Some(&count), n as u32,
+                sources.as_ptr(), Some(sizes.as_ptr()), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        n - 1
+    }
+
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.samplers_anew();
@@ -2313,6 +2353,25 @@ mod tests {
     }
 
     #[test]
+    fn v26_draw_ranges_keep_duplicates_gaps_and_source_order() {
+        let (mut starts, mut sizes) = ([0; DRAW_COPY_LIMIT], [0; DRAW_COPY_LIMIT]);
+        assert_eq!(draw_ranges(&[], &mut starts, &mut sizes), 0);
+        assert_eq!(draw_ranges(&[1, 4], &mut starts, &mut sizes), 0);
+        assert_eq!(draw_ranges(&[1; DRAW_COPY_LIMIT + 1], &mut starts, &mut sizes), 0);
+        assert_eq!(draw_ranges(&[1, 2, 3], &mut starts, &mut sizes), 1);
+        assert_eq!(draw_ranges(&[1, 2, 9], &mut starts, &mut sizes), 2);
+        for length in 3..=DRAW_COPY_LIMIT {
+            let slots = [NULL, NULL, 7, 8, 9, 2, 8, 9, 11, 12, 4, 7, 8, 9, 7, 0];
+            let from = &slots[..length];
+            let n = draw_ranges(from, &mut starts, &mut sizes);
+            assert_eq!(n, 1 + from.windows(2).filter(|pair| pair[1] != pair[0] + 1).count());
+            let actual: Vec<_> = (0..n).flat_map(|i| starts[i]..starts[i] + sizes[i]).collect();
+            assert_eq!(actual, from);
+        }
+        assert_eq!(draw_ranges(&[NULL; DRAW_COPY_LIMIT], &mut starts, &mut sizes), DRAW_COPY_LIMIT);
+    }
+
+    #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {
         let b = Blocks::new(4);
         assert_eq!((b.take(), b.take(), b.take(), b.take()), (0, 1, 2, 3));
@@ -2362,6 +2421,9 @@ mod tests {
             assert_eq!(words, (3..9).map(|n| v.word(n, packed)).collect::<Vec<_>>());
         }
         v.copy(Views::ring_slot(2, 7), 3, 5);
+        assert_eq!(v.copy_draw_batch(Views::ring_slot(2, 13), &[3, 4, 5]), 0);
+        assert_eq!(v.copy_draw_batch(Views::ring_slot(2, 13), &[3, 4, 7]), 0);
+        assert_eq!(v.copy_draw_batch(Views::ring_slot(2, 13), &[3, 4, 7, 5, 6, 3]), 3);
         v.sampler(127, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]));
         gpu.run(|l| {
             // SAFETY: heaps of ours on a list of ours.
