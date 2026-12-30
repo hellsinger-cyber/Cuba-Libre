@@ -122,6 +122,7 @@ mod rings;
 pub(crate) mod reflex;
 pub(crate) mod records;
 mod renewed;
+mod recovery;
 mod rest;
 pub(crate) mod resources;
 mod sampler_places;

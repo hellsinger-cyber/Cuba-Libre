@@ -809,6 +809,31 @@ pub(super) fn empties() {
     }
 }
 
+// Prefer a missing occupancy sample to queuing behind an upload.
+pub(super) fn trace(line: &mut String) {
+    use std::fmt::Write;
+    let Some(card) = THE_FILES.get().and_then(Weak::upgrade) else { return };
+    let c = &card.counts;
+    let n = |a: &AtomicU64| a.load(Relaxed);
+    let _ = write!(line, " tex_kib={} sum_uploaded_kib={} sum_moved_kib={} sum_heap_calls={} sum_fit={} sum_waits={} sum_rebounds={} sum_recycled={} sum_queue_busy={}",
+        n(&c.alive_bytes) >> 10, n(&c.uploaded) >> 10, n(&c.moved_bytes) >> 10, n(&c.heap_calls),
+        n(&c.pressure_fits), n(&c.waits), n(&c.rebounds), n(&c.recycled_heaps), n(&c.queue_busy));
+    let Ok(heaps) = card.heaps.try_lock() else { return };
+    let (mut local, mut other, mut free, mut span, mut pending) = (0u64,0u64,0u64,0u64,0u64);
+    for h in heaps.iter().flatten().flatten() {
+        if h.beside { other += h.bytes; continue; }
+        local += h.bytes;
+        if h.pending { pending += h.bytes; }
+        if h.closing.is_none() && !h.pending {
+            free += h.bytes.saturating_sub(h.used);
+            span = span.max(h.stretches.longest);
+        }
+    }
+    drop(heaps);
+    let _ = write!(line, " local_heap_kib={} other_heap_kib={} open_free_kib={} span_kib={} pending_kib={}",
+        local >> 10, other >> 10, free >> 10, span >> 10, pending >> 10);
+}
+
 pub(super) struct Card {
     device: ID3D12Device10,
     queue: ID3D12CommandQueue,

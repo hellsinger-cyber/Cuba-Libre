@@ -239,6 +239,21 @@ pub(super) fn hint() -> Hint {
     }
 }
 
+// Snapshot only. Never reset the five-second aggregates, query the driver or
+// block on a busy sampler. An absent sample must not read as zero demotion.
+pub(super) fn trace(line: &mut String) {
+    use std::fmt::Write;
+    let Some((_, watch)) = WATCH.get() else { return };
+    let Ok(w) = watch.try_lock() else { return };
+    let now = Instant::now();
+    let Some(l) = w.last.filter(|l| now.saturating_duration_since(l.at) <= FRESH) else { return };
+    let hint = w.hint(now);
+    let _ = write!(line, " age_ms={} requested_kib={} resident_kib={} demoted_kib={} all_kib={} ceiling_kib={} room_kib={} pack={} trim={} urgent={}",
+        now.saturating_duration_since(l.at).as_millis(), l.local.requested >> 10, l.local.resident() >> 10,
+        l.local.demoted >> 10, l.local.all >> 10, l.ceiling >> 10, l.free >> 10,
+        u8::from(hint.pack_local), u8::from(hint.mid_trim), u8::from(hint.urgent));
+}
+
 pub(super) fn report() {
     let Some((mode, watch)) = WATCH.get() else { return };
     if *mode == Mode::Off { return; }

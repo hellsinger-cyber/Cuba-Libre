@@ -516,6 +516,7 @@ struct Cards {
 /// A texture that was given up: in which frame, and whether it was to go before that has passed, but somebody had it.
 struct Gone {
     frame: u64,
+    handoff_bytes: u64,
     held: bool,
     tex: Arc<Tex>,
 }
@@ -584,6 +585,8 @@ pub(crate) struct Counts {
     said: Mutex<[u64; 5]>,
     /// Bytes given up so far.
     given_up: AtomicU64,
+    handoff_out: AtomicU64,
+    dropped_from_queue: AtomicU64,
     /// Bytes made and given up until the frame before.
     before: [AtomicU64; 2],
 }
@@ -1062,7 +1065,21 @@ impl Textures {
         }
     }
 
+    // These are cumulative engine accounting values. Leaving the retirement
+    // queue does not prove a change of WDDM residency or last COM reference.
+    pub(super) fn trace_retirement(&self, line: &mut String) {
+        use std::fmt::Write;
+        let c = &self.counts;
+        let _ = write!(line, " target_wait_kib={} sum_target_made={} sum_target_fail={} sum_target_kib={} sum_give_kib={} sum_retired_kib={} sum_handoff_out_bytes={}",
+            self.waiting.load(Relaxed) >> 10, c.made.load(Relaxed), c.failed.load(Relaxed), c.bytes.load(Relaxed) >> 10,
+            c.given_up.load(Relaxed) >> 10, c.dropped_from_queue.load(Relaxed) >> 10, c.handoff_out.load(Relaxed));
+    }
+
     fn retire(&self, t: Arc<Tex>) {
+        self.retire_tagged(t, false);
+    }
+
+    fn retire_tagged(&self, t: Arc<Tex>, handoff: bool) {
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -1075,7 +1092,8 @@ impl Textures {
         self.counts.given_up.fetch_add(t.bytes, Relaxed);
         self.waiting.fetch_add(t.bytes, Relaxed);
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
-        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, tex: t });
+        let handoff_bytes = if handoff { t.held_bytes() } else { 0 };
+        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, tex: t, handoff_bytes });
     }
 
     /// How many bytes were given up and are not gone yet.
@@ -1123,10 +1141,14 @@ impl Textures {
                     g.held = Arc::strong_count(&g.tex) > 1;
                     held += if g.held { g.tex.bytes } else { 0 };
                 }
-                if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 { went.push(g.tex) } else { gone.push_back(g) }
+                if these.contains(&g.tex.id) && Arc::strong_count(&g.tex) == 1 {
+                    if g.handoff_bytes != 0 { self.counts.handoff_out.fetch_add(g.handoff_bytes, Relaxed); }
+                    went.push(g.tex);
+                } else { gone.push_back(g) }
             }
         }
         let (count, bytes) = (went.len(), went.iter().map(|t| t.bytes).sum::<u64>());
+        self.counts.dropped_from_queue.fetch_add(bytes, Relaxed);
         // (Released outside the lock.)
         drop(went);
         tracing::info!(
@@ -1179,7 +1201,7 @@ impl Textures {
                         early_bytes += t.held_bytes();
                         if pick.handoff { handoff_bytes += t.held_bytes(); }
                     }
-                    went.extend(books.remove(object));
+                    went.extend(books.remove(object).map(|t| (t, pick.handoff)));
                     self.rest.went(*object, t.held_bytes());
                 }
             }
@@ -1189,9 +1211,9 @@ impl Textures {
             tracing::info!("Cuba Libre 2.1.1 map recovery: {} KiB queued for normal retirement v27_map_queued_bytes={handoff_bytes}", early_bytes >> 10);
         }
         if let Some(tell) = self.rests.get() {
-            tell(&went.iter().map(|t| t.id).collect());
+            tell(&went.iter().map(|(t, _)| t.id).collect());
         }
-        went.into_iter().for_each(|t| self.retire(t));
+        went.into_iter().for_each(|(t, handoff)| self.retire_tagged(t, handoff));
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -1217,7 +1239,15 @@ impl Textures {
             }
         }
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
-        self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
+        let mut removed = 0;
+        let mut handoff = 0;
+        for g in &done {
+            removed += g.tex.bytes;
+            handoff += g.handoff_bytes;
+        }
+        if removed != 0 { self.counts.dropped_from_queue.fetch_add(removed, Relaxed); }
+        if handoff != 0 { self.counts.handoff_out.fetch_add(handoff, Relaxed); }
+        self.tell_of_many(removed);
         // (Freed outside the lock.)
         drop(done);
     }

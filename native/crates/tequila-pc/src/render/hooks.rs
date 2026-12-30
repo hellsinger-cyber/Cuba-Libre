@@ -90,6 +90,15 @@ struct State {
 
 static STATE: OnceLock<State> = OnceLock::new();
 
+pub(super) fn trace_resources(line: &mut String) {
+    use std::fmt::Write;
+    let Some(s) = STATE.get() else { return };
+    let c = &s.r.counts;
+    let _ = write!(line, " sum_left_out={} sum_bind_checks={} sum_bind_skips={} sum_copy_saved={}",
+        c.left_out.load(Relaxed), c.colour_checks.load(Relaxed), c.colour_skipped.load(Relaxed), c.draw_copy_calls_saved.load(Relaxed));
+    s.r.textures.trace_retirement(line);
+}
+
 /// Where the engine's program is mapped, once its functions are ours.
 pub(super) fn base() -> Option<usize> {
     STATE.get().map(|s| s.base)
