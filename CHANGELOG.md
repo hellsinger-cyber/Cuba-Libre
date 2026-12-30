@@ -10,6 +10,10 @@ The separate local profile starts with **2560×1440, Series S, DLSS Quality, XeS
 
 For comparisons, set `CUBA_V26_DRAW_SETUP`, `CUBA_V26_HEAPS` or `CUBA_V26_PRESSURE` to `0` individually before launch. The GPU timing sample groups colour, depth and mixed work. It does not identify gameplay events. Compare rendered frame times, 1% lows, demotion duration and pipeline waits on the same route as v2.5.0. Gameplay results are pending.
 
+### Measuring repeated ray tracing builds
+
+The v2.6.0 test profile leaves the Series S structure budget unchanged. Each existing renderer report includes a `v26_blas` block for the preceding interval. It records full bottom-level builds separately from updates, the high-water mark of engine-managed pieces and zero returns from the engine allocator. A fast match requires release followed by a new eligible build from the same source description and matching tracked write stamps within one to eight rendered frames. Weak matches, changed stamps and same-frame copies are separate. A match does not establish why a structure was released. Set `CUBA_V26_BLAS=0` before launch to disable observation. There are no additional GPU readbacks or per-frame log files.
+
 ## v2.5.0 Quality Stability
 
 The separate local profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The profile, saves and compatible cache are independent copies from v2.4.0. Only the copy switches back from Balanced to Quality.
