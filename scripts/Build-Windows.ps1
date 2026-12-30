@@ -89,6 +89,6 @@ try {
     Invoke-BuildTool cargo @('test','--release','--locked','--','public_install','runtimes::tests::','process::tests::private','config_round_trips_paths_launch_and_palette','the_right_folder_is_found','the_game_check_says','ps5_pro_preset_restores_defaults','--test-threads=1')
     Invoke-BuildTool cargo @('build','--release','--locked')
     Set-Location -LiteralPath $repo
-    Invoke-BuildTool node @("$repo\scripts\package-windows.cjs",$root,$runtime,"$root\Cuba-Libre-v2.1.0",$env:TEQUILA_BUILD_ID)
-    Write-Output "Ready at $root\Cuba-Libre-v2.1.0\Cuba Libre.exe"
+    Invoke-BuildTool node @("$repo\scripts\package-windows.cjs",$root,$runtime,"$root\Cuba-Libre-v2.1.1",$env:TEQUILA_BUILD_ID)
+    Write-Output "Ready at $root\Cuba-Libre-v2.1.1\Cuba Libre.exe"
 } finally { Pop-Location }
