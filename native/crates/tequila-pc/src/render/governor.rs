@@ -84,6 +84,8 @@ pub(super) struct Hint {
     pub(super) pressure: bool,
     pub(super) urgent: bool,
     pub(super) steady: bool,
+    // Limit optional growth only. No additional reservation or LOD rule.
+    pub(super) guard_growth: bool,
 }
 
 impl Watch {
@@ -99,6 +101,9 @@ impl Watch {
             pressure: self.pressure,
             urgent: l.local.demoted >= 32 * MIB || l.free < 256 * MIB,
             steady: l.local.demoted == 0 && l.free >= 384 * MIB,
+            // A 128 MiB lead over the existing 768 MiB "short" boundary:
+            // a burst of four large texture heaps, not a second budget.
+            guard_growth: l.free < 896 * MIB || l.local.demoted != 0,
         }
     }
 
@@ -197,6 +202,19 @@ mod tests {
     }
 
     #[test]
+    fn v23_guard_needs_a_fresh_sample_and_never_raises_the_eviction_threshold() {
+        let t = Instant::now();
+        for (free, demoted, guard) in [(896,0,false), (895,0,true), (900,1,true), (700,0,true), (300,32,true)] {
+            let mut w = Watch::default();
+            w.update(t, 8192*MIB, Some([6000*MIB,(6000+free)*MIB]), || Ok(Some(local(6000,demoted,6100))));
+            assert_eq!(w.hint(t).guard_growth, guard);
+            assert_eq!(w.hint(t).urgent, demoted >= 32);
+            assert_eq!(w.hint(t).pressure, free < 512 || demoted >= 8);
+            assert_eq!(w.hint(t+FRESH+Duration::from_millis(1)), Hint::default());
+        }
+    }
+
+    #[test]
     fn v22_wddm_modes_keep_the_dxgi_path() {
         for setting in ["0","false"," NO ","Off"] {
             assert_eq!(mode(Some(setting), || panic!("disabled")), Mode::Off);
@@ -229,7 +247,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));
