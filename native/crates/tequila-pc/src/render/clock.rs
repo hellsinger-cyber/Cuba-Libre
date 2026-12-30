@@ -12,6 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -229,6 +230,105 @@ impl DrawRuns {
     }
 }
 
+// v2.8: a sample covers an entire draw run. Group colour-only samples by the
+// *shape* of the first bound colour resource (including mip), attachment
+// count and depth presence. This is not a view identity or a shader timing.
+// A run whose shape changes gets a separate bin. No D3D queries or derefs
+// of engine descriptors are involved.
+const VARIABLE_SHAPE: u64 = u64::MAX;
+
+#[inline]
+fn colour_shape(width: u64, height: u32, mip: u32, format: u32, colours: u32, depth: bool) -> u64 {
+    if width == 0 || height == 0 || mip >= 32 || format > 0xffff || !(1..=8).contains(&colours) { return 0 }
+    let w = (width >> mip).max(1);
+    let h = u64::from((height >> mip).max(1));
+    if w > 0xffff || h > 0xffff { return 0 }
+    w << 48 | h << 32 | u64::from(format) << 16 | u64::from(colours) << 8 | u64::from(depth)
+}
+
+// LISTS has the same exclusive ownership as the timestamps. The first draw
+// always overwrites the slot, even after an abandoned list. Submission
+// hands off the number to land(), which reads it before give_back().
+#[inline]
+fn note_shape(slot: &AtomicU64, first: bool, key: u64) {
+    if first {
+        slot.store(key, Relaxed);
+    } else {
+        let old = slot.load(Relaxed);
+        if old != key && old != VARIABLE_SHAPE { slot.store(VARIABLE_SHAPE, Relaxed); }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ColourCost {
+    key: u64,
+    n: u64,
+    markers: u64,
+    ticks: u64,
+    peak: u64,
+}
+
+impl ColourCost {
+    fn add(&mut self, markers: u64, ticks: u64) {
+        self.n += 1;
+        self.markers += markers;
+        self.ticks += ticks;
+        self.peak = self.peak.max(ticks);
+    }
+}
+
+#[derive(Default)]
+struct ColourCosts {
+    groups: [ColourCost; 16],
+    used: usize,
+    overflow: ColourCost,
+    density: [ColourCost; 3],
+}
+
+impl ColourCosts {
+    fn record(&mut self, key: u64, markers: u64, ticks: u64) {
+        let density = match markers { 0..=127 => 0, 128..=511 => 1, _ => 2 };
+        self.density[density].add(markers, ticks);
+        let i = self.groups[..self.used].iter().position(|g| g.key == key).unwrap_or(self.used);
+        if let Some(g) = self.groups.get_mut(i) {
+            if i == self.used {
+                self.used += 1;
+                g.key = key;
+            }
+            g.add(markers, ticks);
+        } else {
+            self.overflow.add(markers, ticks);
+        }
+    }
+
+    // Only the detached per-report snapshot is sorted. Times are sums over
+    // completed samples. Normalising by markers is useful across different
+    // draw densities but does not estimate the cost of an individual draw.
+    fn report(&mut self, line: &mut String, rate: f64) {
+        if self.used == 0 { return }
+        let _ = write!(line, " v28_c_groups={} v28_c_overflow_n={} v28_c_overflow_ms={:.4}",
+            self.used, self.overflow.n, self.overflow.ticks as f64 / rate);
+        let groups = &mut self.groups[..self.used];
+        groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.ticks), g.key));
+        for (i, g) in groups.iter().take(3).enumerate() {
+            let r = i + 1;
+            let _ = write!(line, " v28_c{r}_key=");
+            match g.key {
+                0 => line.push_str("unknown"),
+                VARIABLE_SHAPE => line.push_str("mixed"),
+                k => { let _ = write!(line, "{}x{}_fmt{}_rt{}_d{}",
+                    k >> 48, k >> 32 & 0xffff, k >> 16 & 0xffff, k >> 8 & 0xff, k & 1); }
+            }
+            let ms = g.ticks as f64 / rate;
+            let _ = write!(line, " v28_c{r}_n={} v28_c{r}_marks={} v28_c{r}_total_ms={ms:.4} v28_c{r}_peak_ms={:.4} v28_c{r}_us_per_mark={:.3}",
+                g.n, g.markers, g.peak as f64 / rate, ms * 1000.0 / g.markers.max(1) as f64);
+        }
+        for (name, g) in ["small", "mid", "large"].into_iter().zip(self.density) {
+            let _ = write!(line, " v28_{name}_n={} v28_{name}_marks={} v28_{name}_ms={:.4}", g.n, g.markers, g.ticks as f64 / rate);
+        }
+    }
+}
+
 #[derive(Default)]
 struct FocusTimes {
     lists: u64,
@@ -236,11 +336,12 @@ struct FocusTimes {
     invalid: u64,
     ticks: [u64; 4],
     draws: DrawRuns,
+    colours: ColourCosts,
 }
 
 impl FocusTimes {
     // Called only for mixed graphics lists, after the normal completion fence.
-    fn record(&mut self, marks: &[u64], at: &[u64]) {
+    fn record(&mut self, marks: &[u64], at: &[u64], shape: u64) {
         if marks[0] >> 16 != FOCUS_CS || marks[0] & TRANSFER != 0 { return }
         self.lists += 1;
         if marks.len() == 1 { return }
@@ -254,6 +355,9 @@ impl FocusTimes {
         let tail = if marks.get(2).is_some_and(|d| d & 0xff == DRAW) { 3 } else { 2 };
         if tail == 3 && marks[2] & IDENTIFIED != 0 {
             self.draws.record(marks[1], marks[2], at[3] - at[2]);
+            if marks[2] & TARGET_CLASSES == COLOUR_RUN {
+                self.colours.record(shape, marks[1] & 0xffff, at[3] - at[2]);
+            }
         }
         self.ticks[2] += at[tail] - at[2];
         self.ticks[3] += at[marks.len()] - at[tail];
@@ -267,6 +371,7 @@ impl FocusTimes {
             let _ = write!(line, " v24_{name}_avg_ms={:.4}", ticks as f64 / rate / self.samples as f64);
         }
         self.draws.report(line, rate);
+        self.colours.report(line, rate);
     }
 }
 
@@ -338,6 +443,8 @@ pub(crate) struct Clock {
     /// Ticks of a millisecond.
     rate: f64,
     sums: Mutex<Sums>,
+    /// Per list shape hints, only for the compact 1/32 sample (16 KiB).
+    colours: Vec<AtomicU64>,
     names: Mutex<HashMap<u64, String>>,
     /// For timelines: the names of lists that are closed, by their numbers.
     called: Mutex<HashMap<usize, u64>>,
@@ -536,7 +643,9 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { stride, heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), lined })
+            let slots = if stride == FOCUS_STRIDE { LISTS } else { 0 };
+            let colours = (0..slots).map(|_| AtomicU64::new(0)).collect();
+            Ok(Clock { stride, heap, answers, seen: seen as usize, rate, colours, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), lined })
         }
     }
 
@@ -584,6 +693,18 @@ impl Clock {
                 self.stamp(open, DISPATCH);
             }
         }
+    }
+
+    #[inline]
+    pub(super) fn focus_colour(&self, open: &Open, count: u32, depth: bool, bound: Option<&super::layouts::Bound>) {
+        let [_, geometry, draw] = open.marks.as_slice() else { return };
+        if *draw & TARGET_CLASSES != COLOUR_RUN { return }
+        let Some(slot) = self.colours.get(open.number) else { return };
+        let key = bound.map_or(0, |b| {
+            let t = &b.tex;
+            colour_shape(t.title.width, t.title.height, b.range.mips[0], t.format, count, depth)
+        });
+        note_shape(slot, geometry & 0xffff == 1, key);
     }
 
     /// For an overlay sample, put the compact clock's first timestamp exactly
@@ -640,7 +761,10 @@ impl Clock {
             let elapsed = to.saturating_sub(from);
             if i == 4 {
                 s.mixed.record(marks[0], elapsed);
-                if self.stride == FOCUS_STRIDE { s.focus.record(marks, at); }
+                if self.stride == FOCUS_STRIDE {
+                    let shape = if marks.len() >= 3 { self.colours[number].load(Relaxed) } else { 0 };
+                    s.focus.record(marks, at, shape);
+                }
                 if s.mixed_peak.is_none_or(|(peak, _)| elapsed > peak) {
                     s.mixed_peak = Some((elapsed, marks[0]));
                 }
@@ -1045,11 +1169,11 @@ mod tests {
         let mut m = DRAW | DISPATCH;
         dispatch_tag(&mut m, Some(FOCUS_CS));
         let mut s = Sums::default();
-        s.focus.record(&[m], &[1, 200]); // unsampled
-        s.focus.record(&[m | TRANSFER, DISPATCH], &[0, 9, 18]); // late transfer
-        s.focus.record(&[m, DISPATCH], &[10, 20, 19]); // reversed
-        s.focus.record(&[m, DISPATCH, DRAW, DISPATCH], &[10, 14, 22, 38, 40]);
-        s.focus.record(&[m, DISPATCH, HOME], &[20, 22, 26, 30]);
+        s.focus.record(&[m], &[1, 200], 0); // unsampled
+        s.focus.record(&[m | TRANSFER, DISPATCH], &[0, 9, 18], 0); // late transfer
+        s.focus.record(&[m, DISPATCH], &[10, 20, 19], 0); // reversed
+        s.focus.record(&[m, DISPATCH, DRAW, DISPATCH], &[10, 14, 22, 38, 40], 0);
+        s.focus.record(&[m, DISPATCH, HOME], &[20, 22, 26, 30], 0);
         let mut snapshot = std::mem::take(&mut s);
         assert_eq!(snapshot.focus.ticks, [6, 12, 16, 6]);
         let mut line = String::new();
@@ -1075,20 +1199,74 @@ mod tests {
         assert!(!focus_boundary(&marks, DRAW));
         assert!(focus_boundary(&marks, DISPATCH) && focus_boundary(&marks, HOME));
         let mut f = FocusTimes::default();
-        f.record(&marks, &[1, 2, 4, 12]);
+        f.record(&marks, &[1, 2, 4, 12], 0);
         focus_draw(&mut marks, None, Some(1), None);
         let mut ended = [m, marks[1], marks[2], DISPATCH];
         assert!(!focus_boundary(&ended, DRAW));
         focus_draw(&mut ended, None, None, Some(2));
         assert_eq!(&ended[..3], &marks);
-        f.record(&ended, &[1, 2, 4, 16, 20]);
+        f.record(&ended, &[1, 2, 4, 16, 20], 0);
         ended[0] |= TRANSFER;
-        f.record(&ended, &[1, 2, 4, 80, 90]);
+        f.record(&ended, &[1, 2, 4, 80, 90], 0);
         assert_eq!(f.ticks, [2, 4, 20, 4]);
         let mut line = String::new();
         f.report(&mut line, 2.0);
         assert!(line.contains("v24_draw_avg_ms=5.0000"));
         assert!(line.contains("v25_d1_first=ms0123456789ab_psdeadbeeff00d v25_d1_n=2 v25_d1_marks=35 v25_d1_mixed_n=1 v25_d1_avg_ms=5.0000 v25_d1_peak_ms=6.0000"));
+    }
+
+    #[test]
+    fn v28_colour_shapes_account_for_mips_depth_and_slot_reuse() {
+        let key = colour_shape(3424, 1920, 1, 28, 4, true);
+        assert_eq!(key, colour_shape(1712, 960, 0, 28, 4, true));
+        assert_ne!(key, colour_shape(1712, 960, 0, 28, 4, false));
+        assert_ne!(key, colour_shape(1712, 960, 0, 28, 1, true));
+        assert_ne!(key, colour_shape(1712, 960, 0, 29, 4, true));
+        assert_eq!(colour_shape(1712, 960, 32, 28, 4, true), 0);
+        let slot = AtomicU64::new(0);
+        note_shape(&slot, true, key);
+        note_shape(&slot, false, key);
+        assert_eq!(slot.load(Relaxed), key);
+        note_shape(&slot, false, 0);
+        note_shape(&slot, false, key);
+        assert_eq!(slot.load(Relaxed), VARIABLE_SHAPE);
+        note_shape(&slot, true, key);
+        assert_eq!(slot.load(Relaxed), key);
+    }
+
+    #[test]
+    fn v28_colour_costs_use_only_valid_colour_runs_and_keep_phase_totals() {
+        let m = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let d = DRAW | IDENTIFIED | COLOUR_RUN;
+        let key = colour_shape(1712, 960, 0, 28, 4, true);
+        let mut f = FocusTimes::default();
+        for (n, k) in [(127, key), (128, key), (511, 0), (512, VARIABLE_SHAPE)] {
+            f.record(&[m, n, d | CHANGED, HOME], &[1, 3, 5, 15, 16], k);
+        }
+        f.record(&[m, 17, d | DEPTH_RUN, HOME], &[1, 3, 5, 15, 16], key);
+        f.record(&[m | TRANSFER, 1, d], &[1, 3, 5, 50], key);
+        f.record(&[m, 1, d], &[1, 3, 5, 4], key);
+        assert_eq!(f.ticks, [10, 10, 50, 5]);
+        assert_eq!((f.samples, f.invalid, f.draws.colour_markers), (5, 1, 1278));
+        let mut line = String::new();
+        std::mem::take(&mut f).report(&mut line, 2.0);
+        assert!(line.contains("v28_c1_key=1712x960_fmt28_rt4_d1 v28_c1_n=2 v28_c1_marks=255 v28_c1_total_ms=10.0000 v28_c1_peak_ms=5.0000 v28_c1_us_per_mark=39.216"));
+        assert!(line.contains("v28_c2_key=unknown") && line.contains("v28_c3_key=mixed"));
+        assert!(line.contains("v28_small_n=1 v28_small_marks=127 v28_small_ms=5.0000"));
+        assert!(line.contains("v28_mid_n=2 v28_mid_marks=639 v28_mid_ms=10.0000"));
+        assert!(line.contains("v28_large_n=1 v28_large_marks=512 v28_large_ms=5.0000"));
+        assert_eq!(f.colours.used, 0);
+    }
+
+    #[test]
+    fn v28_colour_overflow_keeps_known_shapes_and_counts_all_densities() {
+        let mut groups = ColourCosts::default();
+        let limit = groups.groups.len();
+        for n in 0..=limit { groups.record(n as u64, 128, 10); }
+        groups.record(0, 128, 20);
+        assert_eq!((groups.used, groups.overflow.n, groups.overflow.ticks), (limit, 1, 10));
+        assert_eq!((groups.groups[0].n, groups.groups[0].ticks), (2, 30));
+        assert_eq!(groups.density[1].n, limit as u64 + 2);
     }
 
     #[test]
@@ -1132,14 +1310,14 @@ mod tests {
         let mut s = FocusTimes::default();
         let mut mesh = [m, DISPATCH, DRAW];
         focus_draw(&mut mesh, Some(0), None, None);
-        for _ in 0..2 { s.record(&mesh, &[1, 2, 3, 10]); }
+        for _ in 0..2 { s.record(&mesh, &[1, 2, 3, 10], 0); }
         let mut vertex = [m, DISPATCH, DRAW];
         focus_draw(&mut vertex, None, Some(0), Some(0));
-        s.record(&vertex, &[1, 2, 3, 13]);
+        s.record(&vertex, &[1, 2, 3, 13], 0);
         for id in 1..=31 {
             let mut marks = [m, DISPATCH, DRAW];
             focus_draw(&mut marks, None, Some(id), None);
-            s.record(&marks, &[1, 2, 3, 4]);
+            s.record(&marks, &[1, 2, 3, 4], 0);
         }
         let mut line = String::new();
         std::mem::take(&mut s).report(&mut line, 1.0);

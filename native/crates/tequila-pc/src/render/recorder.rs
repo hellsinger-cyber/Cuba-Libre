@@ -1968,9 +1968,10 @@ impl Recorder {
                     let program = self.program.as_ref().map(|(_, p)| p);
                     let [_, vertex, pixel] = program.map_or([None; 3], |p| p.hashes());
                     clock::focus_draw(&mut open.marks, program.and_then(|p| p.mesh()), vertex, pixel);
-                    let (colour, depth) = self.targets_of.as_ref()
-                        .map_or((false, false), |(views, count)| (*count != 0, views[8] != 0));
-                    clock::focus_targets(&mut open.marks, colour, depth);
+                    let (colours, depth) = self.targets_of.as_ref()
+                        .map_or((0, false), |(views, count)| (*count, views[8] != 0));
+                    clock::focus_targets(&mut open.marks, colours != 0, depth);
+                    if colours != 0 { clock.focus_colour(open, colours, depth, self.bound.first()); }
                 }
                 return;
             }
