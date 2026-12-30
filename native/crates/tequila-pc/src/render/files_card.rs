@@ -109,6 +109,17 @@ const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 const NAP: Duration = Duration::from_millis(100);
 const TIDY: Duration = Duration::from_millis(250);
 
+// One optional tidy pass per size, at most once in three periods. A real
+// upload just regrew that size after compaction. During the next burst, let
+// the uploader use a partially occupied source before copying it elsewhere.
+// Always compact cheap sources and large pools of stranded free space.
+fn v28_defer(now: Instant, grew: Option<Instant>, last: Option<Instant>, used: u64, heap: u64, free: u64, all: u64) -> bool {
+    let window = TIDY * 3;
+    grew.is_some_and(|t| now.saturating_duration_since(t) < window)
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= window)
+        && used >= heap / 4 && free <= (all / 8).max(3 * heap)
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -219,6 +230,7 @@ struct Heaps {
     all: [Vec<Option<Heap>>; 2],
     compacted: [Option<Instant>; 2],
     rebounded: [Option<Instant>; 2],
+    deferred: [Option<Instant>; 2],
     idle_released: [Option<Instant>; 2],
 }
 
@@ -772,6 +784,8 @@ pub(super) struct Counts {
     rebounds: AtomicU64,
     calm_skips: AtomicU64,
     v22_rebound_skips: AtomicU64,
+    v28_deferred: AtomicU64,
+    v28_candidate_bytes: AtomicU64,
     v23_packed: AtomicU64,
     v23_reopened: AtomicU64,
     v23_only_free: AtomicU64,
@@ -818,6 +832,9 @@ pub(super) fn trace(line: &mut String) {
     let _ = write!(line, " tex_kib={} sum_uploaded_kib={} sum_moved_kib={} sum_heap_calls={} sum_fit={} sum_waits={} sum_rebounds={} sum_recycled={} sum_queue_busy={}",
         n(&c.alive_bytes) >> 10, n(&c.uploaded) >> 10, n(&c.moved_bytes) >> 10, n(&c.heap_calls),
         n(&c.pressure_fits), n(&c.waits), n(&c.rebounds), n(&c.recycled_heaps), n(&c.queue_busy));
+    // Candidate size counts reconsidered sources, not bytes saved.
+    let _ = write!(line, " sum_v28_deferred={} sum_v28_candidate_kib={}",
+        n(&c.v28_deferred), n(&c.v28_candidate_bytes) >> 10);
     let Ok(heaps) = card.heaps.try_lock() else { return };
     let (mut local, mut other, mut free, mut span, mut pending) = (0u64,0u64,0u64,0u64,0u64);
     for h in heaps.iter().flatten().flatten() {
@@ -1218,8 +1235,11 @@ impl Card {
     }
 
     fn choose_with(&self, preflight_on: bool) {
+        self.choose_for(preflight_on, super::governor::hint());
+    }
+
+    fn choose_for(&self, preflight_on: bool, hint: super::governor::Hint) {
         let short = self.short.load(Relaxed);
-        let hint = super::governor::hint();
         // Keep the normal thresholds, candidate count and mandatory migrations.
         // A maintenance copy cannot cause a new heap allocation in the lead-in.
         let guarded = !short && self.reuse_heaps && v23_growth_enabled() && hint.guard_growth;
@@ -1235,7 +1255,13 @@ impl Card {
             && hint.steady;
         let active = steady && moving_window(URGENT, self.last_frame.load(Relaxed), self.began.elapsed().as_millis() as u64 + 1);
         let recent = book.rebounded.map(|t| t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2)));
-        for (kind, heaps) in book.all.iter_mut().enumerate() {
+        // This only gates NEW local, optional compactions. No change to
+        // emergency cleanup, budget-driven turns, or previously queued work.
+        let rebound = hint.rebound_window && short && self.reuse_heaps && self.pace_moves && !card::tight()
+            && self.headroom.load(Relaxed) >= (256 << 20)
+            && moving_window(URGENT, self.last_frame.load(Relaxed), self.began.elapsed().as_millis() as u64 + 1);
+        let Heaps { all: groups, rebounded, deferred, .. } = &mut *book;
+        for (kind, heaps) in groups.iter_mut().enumerate() {
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for h in heaps.iter_mut().flatten() {
                 if h.closing.is_some_and(|c| c.elapsed() >= STUBBORN) {
@@ -1309,6 +1335,14 @@ impl Card {
                 chosen
             };
             if let Some(heap) = chosen && let Some(h) = &mut heaps[heap] {
+                if rebound && h.bytes == HEAP[kind]
+                    && v28_defer(now, rebounded[kind], deferred[kind], h.used, h.bytes, free, all)
+                {
+                    deferred[kind] = Some(now);
+                    self.counts.v28_deferred.fetch_add(1, Relaxed);
+                    self.counts.v28_candidate_bytes.fetch_add(h.used, Relaxed);
+                    continue;
+                }
                 h.closing = Some(Instant::now());
                 h.pending = only_free;
                 if guarded { self.counts.v23_only_free.fetch_add(1, Relaxed); }
@@ -1708,7 +1742,7 @@ impl Card {
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
              v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}; \
              v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}; v25_idle_heaps={} v25_idle_bytes={}; \
-             v26_heaps={} v26_recycled_heaps={} v26_recycled_capacity_bytes={} v26_early_retired_bytes={} v26_async_busy={} v26_async_margin={}; v27_pressure_fits={} v27_pressure_upload_bytes={}",
+             v26_heaps={} v26_recycled_heaps={} v26_recycled_capacity_bytes={} v26_early_retired_bytes={} v26_async_busy={} v26_async_margin={}; v27_pressure_fits={} v27_pressure_upload_bytes={}; v28_deferred={} v28_candidate_bytes={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1742,6 +1776,7 @@ impl Card {
             u8::from(self.recycling()), n(&c.recycled_heaps), n(&c.recycled_capacity),
             n(&c.early_retired_bytes), n(&c.async_busy), n(&c.async_margin),
             n(&c.pressure_fits), n(&c.pressure_upload_bytes),
+            n(&c.v28_deferred), n(&c.v28_candidate_bytes),
         )
     }
 }
@@ -2220,6 +2255,61 @@ mod tests {
         Arc::new(card)
     }
 
+
+    #[test]
+    fn v28_defer_requires_costly_recent_regrowth_and_a_cooldown() {
+        let t = Instant::now();
+        for heap in HEAP {
+            let cost = heap / 4;
+            let check = |now, grew, last, used, free| v28_defer(now, grew, last, used, heap, free, 16 * heap);
+            assert!(check(t, Some(t), None, cost, 2 * heap));
+            assert!(!check(t, None, None, cost, 2 * heap));
+            assert!(!check(t, Some(t), None, cost - 1, 2 * heap));
+            assert!(!check(t, Some(t), None, cost, 3 * heap + 1));
+            assert!(!check(t + TIDY * 3, Some(t), None, cost, 2 * heap));
+            assert!(!check(t + TIDY, Some(t), Some(t), cost, 2 * heap));
+            assert!(!check(t + TIDY * 2, Some(t + TIDY), Some(t), cost, 2 * heap));
+            assert!(check(t + TIDY * 3, Some(t + TIDY), Some(t), cost, 2 * heap));
+        }
+    }
+
+    #[test]
+    fn v28_rebound_only_postpones_one_optional_pass_and_leaves_uploads_open() {
+        let Some(gpu) = Gpu::get() else { return };
+        for (guard, margin, expect) in [(false, 300, false), (true, 255, false), (true, 300, true)] {
+            let mut inner = Arc::into_inner(Card::new(&gpu.device).unwrap()).unwrap();
+            inner.reuse_heaps = true;
+            inner.pace_moves = true;
+            let card = Arc::new(inner);
+            let take = || card.take_guarded(0, HEAP[0] / 2, &Weak::new(), Allocation::Upload, true, 0, false, false)
+                .unwrap().unwrap().1;
+            let places = [(); 8].map(|_| take());
+            for p in places.into_iter().step_by(2) { card.give(p); }
+            card.short.store(true, Relaxed);
+            card.headroom.store(margin << 20, Relaxed);
+            let before = card.memory();
+            let hint = super::super::governor::Hint { rebound_window: guard, ..Default::default() };
+            lock(&card.heaps).rebounded[0] = Some(Instant::now());
+            card.begins();
+            card.choose_for(true, hint);
+            assert_eq!(lock(&card.moves).is_empty(), expect);
+            assert_eq!(card.counts.v28_deferred.load(Relaxed), u64::from(expect));
+            assert_eq!(card.counts.v28_candidate_bytes.load(Relaxed), if expect { HEAP[0] / 2 } else { 0 });
+            if expect {
+                let p = take();
+                assert_eq!(p, places[0]);
+                card.give(p);
+                card.choose_for(true, hint);
+                assert!(!lock(&card.moves).is_empty());
+                assert_eq!(card.counts.v28_deferred.load(Relaxed), 1);
+            }
+            assert_eq!(card.memory(), before);
+            assert_eq!(card.counts.moved.load(Relaxed), 0);
+            for p in places.into_iter().skip(1).step_by(2) { card.give(p); }
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+        }
+    }
 
     #[test]
     fn v27_pressure_packing_keeps_room_for_large_uploads_and_bounds_work() {

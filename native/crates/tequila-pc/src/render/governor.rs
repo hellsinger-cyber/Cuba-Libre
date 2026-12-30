@@ -85,6 +85,7 @@ struct Watch {
     idle_enabled: bool,
     scene_enabled: bool,
     pack_enabled: bool,
+    rebound_enabled: bool,
     confirmed_low: bool,
     confirmed_demotion: bool,
     idle_guard: bool,
@@ -103,6 +104,7 @@ pub(super) struct Hint {
     pub(super) scene_cap: Option<u64>,
     pub(super) mid_trim: bool,
     pub(super) pack_local: bool,
+    pub(super) rebound_window: bool,
 }
 
 impl Watch {
@@ -159,6 +161,9 @@ impl Watch {
             // Use existing fresh pairs to protect large contiguous spans before
             // the DXGI hard limit. No second reserve or extra driver sample.
             pack_local: self.pack_enabled && (self.confirmed_low || self.confirmed_demotion),
+            // Two fresh demotion samples, with room for prompt reclamation
+            // if the budget tightens. This is a gate, never a reservation.
+            rebound_window: self.rebound_enabled && self.confirmed_demotion && l.free >= 256 * MIB,
         }
     }
 
@@ -217,9 +222,10 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
             && super::card::small_vram() && super::dlss_inputs::says("CUBA_V25_IDLE");
         let scene_enabled = idle_enabled && super::dlss_inputs::says("CUBA_V26_PRESSURE");
         let pack_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V27_PRESSURE");
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={}",
-            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled));
-        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, ..Watch::default() }))
+        let rebound_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V28_PRESSURE");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={}",
+            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled));
+        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, rebound_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -252,6 +258,7 @@ pub(super) fn trace(line: &mut String) {
         now.saturating_duration_since(l.at).as_millis(), l.local.requested >> 10, l.local.resident() >> 10,
         l.local.demoted >> 10, l.local.all >> 10, l.ceiling >> 10, l.free >> 10,
         u8::from(hint.pack_local), u8::from(hint.mid_trim), u8::from(hint.urgent));
+    let _ = write!(line, " v28_rebound_window={}", u8::from(hint.rebound_window));
 }
 
 pub(super) fn report() {
@@ -275,6 +282,29 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v28_rebound_window_needs_fresh_demotion_and_stops_at_critical_pressure() {
+        let start = Instant::now();
+        let mut current = Watch { idle_enabled: true, scene_enabled: true, pack_enabled: true, rebound_enabled: true, ..Watch::default() };
+        let mut prior = Watch { idle_enabled: true, scene_enabled: true, pack_enabled: true, ..Watch::default() };
+        for (ms, room, demoted, allow) in [
+            (0, 400, 192, false), (100, 400, 192, true), (200, 255, 320, false),
+            (300, 256, 224, true), (400, 400, 0, false), (500, 300, 32, false),
+            (600, 300, 32, true), (1000, 300, 192, false), (1100, 300, 192, true),
+        ] {
+            let at = start + Duration::from_millis(ms);
+            for w in [&mut current, &mut prior] {
+                w.update(at, 8192*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000, demoted, 6500))));
+            }
+            assert_eq!(current.hint(at), Hint { rebound_window: allow, ..prior.hint(at) });
+            assert!(!prior.hint(at).rebound_window);
+        }
+        let later = start + Duration::from_millis(1500);
+        assert_eq!(current.hint(later), Hint::default());
+        current.update(later, 8192*MIB, None, || panic!("missing budget"));
+        assert!(!current.hint(later).rebound_window);
     }
 
     #[test]
@@ -425,7 +455,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, rebound_window: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));
