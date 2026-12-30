@@ -87,6 +87,8 @@ struct Watch {
     pack_enabled: bool,
     rebound_enabled: bool,
     retire_enabled: bool,
+    lead_enabled: bool,
+    retire_lead: bool,
     sustained_demotion: bool,
     confirmed_low: bool,
     confirmed_demotion: bool,
@@ -108,6 +110,7 @@ pub(super) struct Hint {
     pub(super) pack_local: bool,
     pub(super) rebound_window: bool,
     pub(super) retire_early: bool,
+    pub(super) retire_lead: bool,
 }
 
 impl Watch {
@@ -115,6 +118,7 @@ impl Watch {
         self.last = None;
         self.confirmed_low = false;
         self.confirmed_demotion = false;
+        self.retire_lead = false;
         self.sustained_demotion = false;
         self.calm = None;
         self.pressure = false;
@@ -135,6 +139,12 @@ impl Watch {
         // Three consecutive fresh readings. A gap resets the pair as well.
         self.sustained_demotion = self.retire_enabled && self.confirmed_demotion && demoted;
         self.confirmed_demotion = demoted;
+        // The interior -> street burst can start while WDDM still reports no
+        // demotions. Use the existing pressure recovery boundary as a lead
+        // signal for the copy worker only. Require a fresh pair below it and
+        // hand back to v2.9 as soon as its normal pressure gate takes over.
+        self.retire_lead = self.lead_enabled && !self.sustained_demotion
+            && l.free < HIGH && last.is_some_and(|p| p.free < HIGH);
         if last.is_none() {
             self.idle_guard = false;
             self.idle_calm = None;
@@ -174,6 +184,7 @@ impl Watch {
             // Even at zero margin a dead resource can return its exact slot.
             // This never defers reclamation or reserves an extra heap.
             retire_early: self.sustained_demotion,
+            retire_lead: self.retire_lead,
         }
     }
 
@@ -234,9 +245,10 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
         let pack_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V27_PRESSURE");
         let rebound_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V28_PRESSURE");
         let retire_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V29_PRESSURE");
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={} v29_pressure={}",
-            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled), u8::from(retire_enabled));
-        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, rebound_enabled, retire_enabled, ..Watch::default() }))
+        let lead_enabled = retire_enabled && super::dlss_inputs::says("CUBA_V30_PRESSURE");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={} v29_pressure={} v30_pressure={}",
+            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled), u8::from(retire_enabled), u8::from(lead_enabled));
+        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, rebound_enabled, retire_enabled, lead_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -269,7 +281,8 @@ pub(super) fn trace(line: &mut String) {
         now.saturating_duration_since(l.at).as_millis(), l.local.requested >> 10, l.local.resident() >> 10,
         l.local.demoted >> 10, l.local.all >> 10, l.ceiling >> 10, l.free >> 10,
         u8::from(hint.pack_local), u8::from(hint.mid_trim), u8::from(hint.urgent));
-    let _ = write!(line, " v28_rebound_window={} v29_retire={}", u8::from(hint.rebound_window), u8::from(hint.retire_early));
+    let _ = write!(line, " v28_rebound_window={} v29_retire={} v30_lead={}",
+        u8::from(hint.rebound_window), u8::from(hint.retire_early), u8::from(hint.retire_lead));
 }
 
 pub(super) fn report() {
@@ -293,6 +306,34 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v30_lead_only_recycles_on_fresh_low_pairs_and_hands_back_to_v29() {
+        let start = Instant::now();
+        let watch = |lead_enabled| Watch { idle_enabled: true, scene_enabled: true,
+            pack_enabled: true, rebound_enabled: true, retire_enabled: true, lead_enabled, ..Watch::default() };
+        let (mut current, mut prior) = (watch(true), watch(false));
+        for (ms, room, demoted, allow) in [
+            (0, 640, 0, false), (100, 614, 0, false), (200, 571, 0, true),
+            (300, 640, 0, false), (400, 515, 0, false), (800, 515, 0, false),
+            (900, 380, 192, true), (1000, 320, 192, true), (1100, 300, 192, false),
+            (1200, 650, 0, false), (1300, 500, 0, false), (1400, 510, 0, true),
+        ] {
+            let at = start + Duration::from_millis(ms);
+            for w in [&mut current, &mut prior] {
+                w.update(at, 8192*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000, demoted, 6500))));
+            }
+            assert_eq!(current.hint(at), Hint { retire_lead: allow, ..prior.hint(at) });
+            assert!(!prior.hint(at).retire_lead);
+            assert_eq!(current.hint(at).retire_early, ms == 1100);
+            assert!(!current.hint(at + FRESH + EVERY).retire_lead);
+        }
+        let at = start + Duration::from_millis(1500);
+        current.update(at, 8192*MIB, None, || panic!("no budget"));
+        assert_eq!(current.hint(at), Hint::default());
+        current.update(at + EVERY, 8192*MIB, Some([6000*MIB, 6500*MIB]), || Ok(Some(local(6000, 0, 6500))));
+        assert!(!current.hint(at + EVERY).retire_lead);
     }
 
     #[test]
@@ -495,7 +536,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, rebound_window: false, retire_early: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, rebound_window: false, retire_early: false, retire_lead: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));
