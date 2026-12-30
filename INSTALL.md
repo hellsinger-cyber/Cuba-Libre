@@ -1,6 +1,6 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v2.4.0 Frame Stability on Windows
+# Install Cuba Libre v2.5.0 Quality Stability on Windows
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -13,7 +13,7 @@
 
 ## 1. Open the local build
 
-For the prepared private installation, open **Cuba Libre v2.4.0 Frame Stability** on the desktop. It has a separate profile. No download is needed. Leave both D3D12 folders in place. Check **Series S**, **2560×1440**, **DLSS Quality**, **XeSS 2×** and hardware ray tracing. Let the launcher complete any cache checks.
+For the prepared private installation, open **Cuba Libre v2.5.0 Quality Stability** on the desktop. It has a separate profile. No download is needed. Leave both D3D12 folders in place. Check **Series S**, **2560×1440**, **DLSS Quality**, **XeSS 2×** and hardware ray tracing. Let the launcher complete any cache checks.
 
 For a clean build from source, use a separate writable output directory. It contains the following files.
 

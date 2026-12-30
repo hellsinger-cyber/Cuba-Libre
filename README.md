@@ -1,12 +1,22 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v2.4.0 Frame Stability
+# Cuba Libre v2.5.0 Quality Stability
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
 Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1080p and 1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
 **[Install on Windows](INSTALL.md)** · [Reference drives](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+
+## v2.5.0 Quality Stability
+
+The separate local profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The profile, saves and compatible cache are independent copies from v2.4.0. Only the copy switches back from Balanced to Quality.
+
+* On supported NVIDIA cards with a small memory budget, the renderer uses fresh WDDM samples to detect sustained pressure. It can return idle, empty texture heaps in small steps and retains the existing fallback rules for urgent pressure. Live texture quality is unchanged.
+* The existing warm-up budget now prioritizes 16 more cached pipeline variants that caused waits in the two reference sessions. A matching local entry is required. The launcher retains the previous bundled pipeline list alongside the newer local list and still validates the cache.
+* A third lookup slot can reuse an exact geometry unpack within the same batch. Ray tracing builds and draws are preserved. Sampled GPU intervals now identify more of the draw work involved. A mixed interval can cover several draws and cannot establish the cost of a single shader.
+
+No shaders changed. Gameplay performance is unmeasured. Use the same route and settings as v2.4.0 and compare rendered frame times, 1% lows, memory pressure and pipeline waits separately from frame generation.
 
 ## v2.4.0 Frame Stability
 

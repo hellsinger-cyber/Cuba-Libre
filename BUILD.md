@@ -1,6 +1,6 @@
-# Build Cuba Libre v2.4.0 Frame Stability on Windows
+# Build Cuba Libre v2.5.0 Quality Stability on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.4.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.5.0 source.
 
 ## Tools
 
@@ -11,13 +11,13 @@ Use 64-bit Windows, Visual Studio C++ Build Tools with the MSVC x64 toolchain, W
 Open a Developer PowerShell for Visual Studio. Choose a **new output directory outside this repository**. The build downloads Rust and npm dependencies as needed. The runtime helper requests Microsoft Direct3D 12 Agility, Intel XeSS and SDL3 from their respective publishers. It checks the hashes in the scripts and the release manifest. No game installation, account, profile, access token or previous Cuba Libre installation is required.
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-240
+powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-250
 ```
 
 With a full local npm and Cargo dependency cache and the matching runtime files, the offline equivalent is
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-240-offline -RuntimeSource C:\Runtimes\CubaLibre -Offline
+powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-250-offline -RuntimeSource C:\Runtimes\CubaLibre -Offline
 ```
 
 `-RuntimeSource` must contain the relative filenames and SHA-256 values in `packaging/runtimes.json`. A clean release's `Play` directory is a valid source. The build reads only the listed files. Use `-Jobs 2` to limit parallel compilation. If your SDK is installed elsewhere, set `DXC` to the full path of its x64 compiler.

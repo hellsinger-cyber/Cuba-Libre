@@ -1,5 +1,15 @@
 # Cuba Libre changes
 
+## v2.5.0 Quality Stability
+
+The separate local profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The profile, saves and compatible cache are independent copies from v2.4.0. Only the copy switches back from Balanced to Quality.
+
+* On supported NVIDIA cards with a small memory budget, the renderer uses fresh WDDM samples to detect sustained pressure. It can return idle, empty texture heaps in small steps and retains the existing fallback rules for urgent pressure. Live texture quality is unchanged.
+* The existing warm-up budget now prioritizes 16 more cached pipeline variants that caused waits in the two reference sessions. A matching local entry is required. The launcher retains the previous bundled pipeline list alongside the newer local list and still validates the cache.
+* A third lookup slot can reuse an exact geometry unpack within the same batch. Ray tracing builds and draws are preserved. Sampled GPU intervals now identify more of the draw work involved. A mixed interval can cover several draws and cannot establish the cost of a single shader.
+
+No shaders changed. Gameplay performance is unmeasured. Use the same route and settings as v2.4.0 and compare rendered frame times, 1% lows, memory pressure and pipeline waits separately from frame generation.
+
 ## v2.4.0 Frame Stability
 
 The local test profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation has its own profile, save data and compatible cache copied from v2.3.0. Progress in each installation is independent.
