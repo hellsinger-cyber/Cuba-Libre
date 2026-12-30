@@ -1,5 +1,15 @@
 # Cuba Libre changes
 
+## v2.8.0 Stability
+
+This private build starts with Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The local profile starts from an independent copy of v2.7.0. Saves do not sync between versions.
+
+* On this 32 GB system, the unpacked stream cache can grow from 256 to 512 MiB when both available physical memory and commit headroom reach 8 GiB. If either drops below 5 GiB, new inserts gradually drain oversized partitions. Emergency release remains immediate. Explicit cache limits take precedence.
+* After repeated WDDM demotion and rapid regrowth of a texture heap, a bounded delay can prevent an optional move from competing with fresh uploads. Demanded uploads, emergency reclamation, mip selection and GPU fences remain unchanged.
+* The graphics recorder retains small CPU arrays for unused layout slots after invalidating their contents. It avoids a second target walk only when the exact views and resource state have already been verified. New counters group existing GPU samples by colour target shape and draw density.
+
+Set one of `CUBA_V28_WARM`, `CUBA_V28_PRESSURE` or `CUBA_V28_DRAW` to `0` before launch to disable that change for comparison. No shader or pipeline format changed. In-game throughput and recovery after leaving an interior need a controlled comparison with v2.7.0.
+
 ## v2.7.0 Recovery
 
 The private copy uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The copy has its own profile, save files and compatible cache from v2.6.0.

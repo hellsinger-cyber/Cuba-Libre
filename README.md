@@ -1,12 +1,22 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v2.7.0 Recovery
+# Cuba Libre v2.8.0 Stability
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
 Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1080p and 1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
 **[Install on Windows](INSTALL.md)** · [Reference drives](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+
+## v2.8.0 Stability
+
+This private build starts with Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The local profile starts from an independent copy of v2.7.0. Saves do not sync between versions.
+
+* On this 32 GB system, the unpacked stream cache can grow from 256 to 512 MiB when both available physical memory and commit headroom reach 8 GiB. If either drops below 5 GiB, new inserts gradually drain oversized partitions. Emergency release remains immediate. Explicit cache limits take precedence.
+* After repeated WDDM demotion and rapid regrowth of a texture heap, a bounded delay can prevent an optional move from competing with fresh uploads. Demanded uploads, emergency reclamation, mip selection and GPU fences remain unchanged.
+* The graphics recorder retains small CPU arrays for unused layout slots after invalidating their contents. It avoids a second target walk only when the exact views and resource state have already been verified. New counters group existing GPU samples by colour target shape and draw density.
+
+Set one of `CUBA_V28_WARM`, `CUBA_V28_PRESSURE` or `CUBA_V28_DRAW` to `0` before launch to disable that change for comparison. No shader or pipeline format changed. In-game throughput and recovery after leaving an interior need a controlled comparison with v2.7.0.
 
 ## v2.7.0 Recovery
 
