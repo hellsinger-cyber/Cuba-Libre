@@ -1,6 +1,6 @@
-# Build Cuba Libre v2.6.0 Scene Stability on Windows
+# Build Cuba Libre v2.7.0 Recovery on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.6.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.7.0 source.
 
 ## Tools
 

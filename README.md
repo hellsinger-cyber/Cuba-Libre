@@ -1,12 +1,24 @@
 ![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
 
-# Cuba Libre v2.6.0 Scene Stability
+# Cuba Libre v2.7.0 Recovery
 
 **Windows x64 · Native D3D12 · Independent Tequila fork**
 
 Cuba Libre is an independent Windows fork of Tequila for *Grand Theft Auto VI*. It brings the graphics controls developed through Tequila Private R21 to a portable launcher. The current focus is **1080p and 1440p on an 8 GB graphics card**, with hardware ray tracing, readable detail at a distance and steadier frame times.
 
 **[Install on Windows](INSTALL.md)** · [Reference drives](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build from source](BUILD.md) · [Credits](ATTRIBUTION.md)
+
+## v2.7.0 Recovery
+
+The private copy uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The copy has its own profile, save files and compatible cache from v2.6.0.
+
+* On a small graphics card under pressure, the renderer can retire a temporary target last used just after leaving the map. A write during the visit, an idle interval and a later write to overlapping pool memory must all be observed. The final check covers texture identity and both access stamps. Retirement follows the normal GPU lifetime rules.
+* Two recent WDDM readings can extend the search for a suitable gap for local texture uploads. The search inspects at most 16 more slots. Required uploads, mip levels and the existing VRAM budget are unchanged.
+* A graphics command list may skip a redundant colour target bind only when the ordered views, depth, resource state and descriptor lifetime still match. Draws, ray tracing and shaders are preserved.
+
+The normal session log records roughly one additional line per second. It separates rendered frames from reported generated images. It also tracks map transitions, draw counts, aggregate CPU timings, upload activity, texture retirement and recent residency samples. Concurrent worker timings can overlap. The original GPU timestamp reports and BLAS observations continue at their existing cadence. Gameplay and logging overhead still need measurement.
+
+For an isolated comparison, set one of `CUBA_V27_MAP`, `CUBA_V27_PRESSURE`, `CUBA_V27_COLOUR` or `CUBA_V27_TRACE` to `0` before launch. The last switch disables the additional timeline. The original v2.6.0 installation remains available.
 
 ## v2.6.0 Scene Stability
 

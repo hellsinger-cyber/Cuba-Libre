@@ -1,5 +1,17 @@
 # Cuba Libre changes
 
+## v2.7.0 Recovery
+
+The private copy uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The copy has its own profile, save files and compatible cache from v2.6.0.
+
+* On a small graphics card under pressure, the renderer can retire a temporary target last used just after leaving the map. A write during the visit, an idle interval and a later write to overlapping pool memory must all be observed. The final check covers texture identity and both access stamps. Retirement follows the normal GPU lifetime rules.
+* Two recent WDDM readings can extend the search for a suitable gap for local texture uploads. The search inspects at most 16 more slots. Required uploads, mip levels and the existing VRAM budget are unchanged.
+* A graphics command list may skip a redundant colour target bind only when the ordered views, depth, resource state and descriptor lifetime still match. Draws, ray tracing and shaders are preserved.
+
+The normal session log records roughly one additional line per second. It separates rendered frames from reported generated images. It also tracks map transitions, draw counts, aggregate CPU timings, upload activity, texture retirement and recent residency samples. Concurrent worker timings can overlap. The original GPU timestamp reports and BLAS observations continue at their existing cadence. Gameplay and logging overhead still need measurement.
+
+For an isolated comparison, set one of `CUBA_V27_MAP`, `CUBA_V27_PRESSURE`, `CUBA_V27_COLOUR` or `CUBA_V27_TRACE` to `0` before launch. The last switch disables the additional timeline. The original v2.6.0 installation remains available.
+
 ## v2.6.0 Scene Stability
 
 The separate local profile starts with **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation uses an independent copy of the v2.5.0 profile and compatible caches.
