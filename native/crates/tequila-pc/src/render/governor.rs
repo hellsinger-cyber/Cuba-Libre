@@ -1,6 +1,6 @@
 //! Cuba Libre v2.2.0. Based on Tequila Native v1.0.0's governor and
 //! LarpSandwich Native (MochaMishu, GPL-3.0-or-later).
-//! WDDM supplements the existing DXGI policy for idle storage only.
+//! WDDM supplements the existing DXGI policy for idle storage and local placement.
 //! Never change the game budget, resident effects, visible mips or upload targets.
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -84,6 +84,7 @@ struct Watch {
     pressure: bool,
     idle_enabled: bool,
     scene_enabled: bool,
+    pack_enabled: bool,
     confirmed_low: bool,
     confirmed_demotion: bool,
     idle_guard: bool,
@@ -101,6 +102,7 @@ pub(super) struct Hint {
     pub(super) guard_growth: bool,
     pub(super) scene_cap: Option<u64>,
     pub(super) mid_trim: bool,
+    pub(super) pack_local: bool,
 }
 
 impl Watch {
@@ -154,6 +156,9 @@ impl Watch {
             guard_growth: l.free < IDLE_HIGH || l.local.demoted != 0 || (self.scene_enabled && self.idle_guard),
             scene_cap: self.confirmed_low.then_some(if self.idle_guard { 64 * MIB } else { 128 * MIB }),
             mid_trim: self.confirmed_demotion,
+            // Use existing fresh pairs to protect large contiguous spans before
+            // the DXGI hard limit. No second reserve or extra driver sample.
+            pack_local: self.pack_enabled && (self.confirmed_low || self.confirmed_demotion),
         }
     }
 
@@ -211,15 +216,17 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
         let idle_enabled = active == Mode::Active && c.vendor == super::driver_profile::NVIDIA
             && super::card::small_vram() && super::dlss_inputs::says("CUBA_V25_IDLE");
         let scene_enabled = idle_enabled && super::dlss_inputs::says("CUBA_V26_PRESSURE");
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage only, v25_idle={} v26_pressure={}", u8::from(idle_enabled), u8::from(scene_enabled));
-        (active, Mutex::new(Watch { idle_enabled, scene_enabled, ..Watch::default() }))
+        let pack_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V27_PRESSURE");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={}",
+            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled));
+        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
     }
 }
 
-// Only cache and maintenance paths on small discrete NVIDIA cards may act
+// Only cache, placement and maintenance paths on small discrete NVIDIA cards may act
 // on a fresh sample. Missing/invalid samples always retain DXGI behavior.
 pub(super) fn hint() -> Hint {
     if let Some((Mode::Active, watch)) = WATCH.get()
@@ -253,6 +260,26 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+    }
+
+    #[test]
+    fn v27_packing_needs_a_fresh_pair_and_never_tightens_upload_limits() {
+        let start = Instant::now();
+        let mut baseline = Watch { idle_enabled: true, scene_enabled: true, ..Watch::default() };
+        let mut current = Watch { idle_enabled: true, scene_enabled: true, pack_enabled: true, ..Watch::default() };
+        for (ms, room, demoted, pack) in [
+            (0, 800, 0, false), (100, 800, 0, true), (200, 896, 0, false),
+            (300, 970, 32, false), (400, 970, 32, true), (800, 660, 192, false),
+            (900, 512, 384, true), (1000, 960, 0, false),
+        ] {
+            let at = start + Duration::from_millis(ms);
+            for w in [&mut baseline, &mut current] {
+                w.update(at, 8192*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000, demoted, 6500))));
+            }
+            assert_eq!(current.hint(at), Hint { pack_local: pack, ..baseline.hint(at) });
+            assert!(!baseline.hint(at).pack_local);
+        }
+        assert_eq!(current.hint(start + Duration::from_millis(1400)), Hint::default());
     }
 
     #[test]
@@ -383,7 +410,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));
