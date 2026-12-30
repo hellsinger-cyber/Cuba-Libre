@@ -46,6 +46,28 @@ fn r18_lazy_raw_preserves_cell_size_and_eager_exceptions() {
 }
 
 #[test]
+fn v28_draw_slots_invalidate_all_references_and_bound_retained_capacity() {
+    for (cells, words, retained) in [(0, 0, false), (8, 3, true), (64, 8, true), (65, 1, false), (1, 9, false)] {
+        let mut t = Table {
+            layout: 75, ready: 44, dirty: false, stamp: 1 << 40, run: 13,
+            cells: vec![Cell { record: 3, ..EMPTY }; cells], words: vec![(true, 22, 33); words],
+        };
+        let old = (t.cells.capacity(), t.words.capacity());
+        assert_eq!(t.clear_draw_slot(), retained);
+        assert!(t.cells.is_empty() && t.words.is_empty());
+        assert_eq!((t.layout, t.ready, t.stamp, t.run, t.dirty), (0, 0, 0, NONE, true));
+        assert_eq!((t.cells.capacity(), t.words.capacity()), if retained { old } else { (0, 0) });
+        assert!(!t.clear_draw_slot());
+        t.cells.resize(4, EMPTY);
+        assert!(t.cells.iter().all(|c| c.record == 0 && !c.pending_raw));
+    }
+    let mut t = Table::default();
+    assert!(!t.clear_draw_slot());
+    assert_eq!(t.run, NONE);
+    assert!(t.dirty);
+}
+
+#[test]
 fn v26_scissor_reuse_matches_full_calculation_and_resets_per_list() {
     let mut fixed = Fixed::default();
     let (mut last_view, mut last_rect) = (None, None);

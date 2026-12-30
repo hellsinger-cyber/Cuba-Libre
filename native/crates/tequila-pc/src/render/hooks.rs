@@ -96,6 +96,8 @@ pub(super) fn trace_resources(line: &mut String) {
     let c = &s.r.counts;
     let _ = write!(line, " sum_left_out={} sum_bind_checks={} sum_bind_skips={} sum_copy_saved={}",
         c.left_out.load(Relaxed), c.colour_checks.load(Relaxed), c.colour_skipped.load(Relaxed), c.draw_copy_calls_saved.load(Relaxed));
+    let _ = write!(line, " sum_v28_empty={} sum_v28_retained={} sum_v28_walks={}",
+        c.draw_table_empty.load(Relaxed), c.draw_table_retained.load(Relaxed), c.draw_target_walks_saved.load(Relaxed));
     s.r.textures.trace_retirement(line);
 }
 

@@ -295,6 +295,9 @@ counts! {
     repeated_targets,
     colour_checks,
     colour_skipped,
+    draw_table_retained,
+    draw_table_empty,
+    draw_target_walks_saved,
     scissor_reused,
     draw_copy_batches,
     draw_copy_calls_saved,
@@ -589,7 +592,7 @@ impl Renderer {
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
              ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
              ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={}\
-             ; v27_colour_checks={} v27_colour_skipped={}",
+             ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -605,6 +608,7 @@ impl Renderer {
             wide_capacity(false), n(&c.gfx_wide_hit), n(&c.gfx_wide_written), n(&c.gfx_wide_saved_bytes),
             n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved),
             n(&c.colour_checks), n(&c.colour_skipped),
+            n(&c.draw_table_empty), n(&c.draw_table_retained), n(&c.draw_target_walks_saved),
         ) + &self.shelf.line()
     }
 }
@@ -690,6 +694,31 @@ struct Table {
     stamp: u64,
     /// Words written for it: whether with raw views' shifts, for whose special entries (a plan's address; 0: nobody's), and where.
     words: Vec<(bool, usize, u64)>,
+}
+
+impl Table {
+    /// An absent graphics slot must forget *every* cached argument, including ready views.
+    /// Keep only bounded CPU vector capacity, never descriptors, lifetimes or GPU data.
+    #[inline]
+    fn clear_draw_slot(&mut self) -> bool {
+        if self.stamp == 0 && self.run == NONE && self.dirty && self.layout == 0 && self.ready == 0
+            && self.cells.is_empty() && self.words.is_empty()
+        {
+            return false;
+        }
+        if self.cells.capacity() > 64 || self.words.capacity() > 8 {
+            *self = Self { dirty: true, run: NONE, ..Self::default() };
+            return false;
+        }
+        self.layout = 0;
+        self.ready = 0;
+        self.dirty = true;
+        self.run = NONE;
+        self.stamp = 0;
+        self.cells.clear();
+        self.words.clear();
+        self.cells.capacity() > 0 || self.words.capacity() > 0
+    }
 }
 
 /// A small two-way cache of immutable, frame-local upload offsets. The shader receives
@@ -976,6 +1005,7 @@ pub(crate) struct Recorder {
     fixed: Fixed,
     draw_setup: bool,
     colour_reuse: bool,
+    draw_reuse: bool,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
     targets: Targets,
@@ -1078,6 +1108,7 @@ impl Recorder {
             fixed: Fixed::default(),
             draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
+            draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
@@ -2357,6 +2388,12 @@ impl Recorder {
             if rr::on() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
+            // 'same' proves settled_on for these exact planes. No tracker mutation
+            // since that check. bind would walk them again and immediately return.
+            if same && self.draw_reuse {
+                self.tally.draw_target_walks_saved += 1;
+                return Ok(());
+            }
         }
         self.tracker.bind(&self.bound);
         Ok(())
@@ -2545,7 +2582,12 @@ impl Recorder {
     /// Brings table `i` of a pipe up to date: a ready one of the engine's, or the entries of what is bound to the engine's slots now.
     unsafe fn table(&mut self, pipe: Pipe, n: usize, i: usize, roots: &Roots) {
         let Some(layout) = roots.layout(i) else {
-            self.tables[n][i] = Table { dirty: true, run: NONE, ..Default::default() };
+            if n == 0 && self.draw_reuse {
+                self.tally.draw_table_empty += 1;
+                self.tally.draw_table_retained += u64::from(self.tables[n][i].clear_draw_slot());
+            } else {
+                self.tables[n][i] = Table { dirty: true, run: NONE, ..Default::default() };
+            }
             return;
         };
         let ready: u64 = ctx!(self, pipe.values().0 + 8 * i);
