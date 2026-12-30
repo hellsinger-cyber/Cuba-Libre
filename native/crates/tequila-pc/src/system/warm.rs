@@ -4,8 +4,9 @@
 //! has no memory for a read. `LARP_INFLATE_CACHE_MB`: how much there is of it (0: none; not said: by the PC's memory).
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -69,9 +70,11 @@ impl Part {
 
 pub(super) struct Warm {
     parts: [Mutex<Part>; PARTS],
-    /// Bytes a part may have.
+    /// Base limit per part. Expansion never changes which streams are eligible.
     most: usize,
+    adaptive: Option<Adaptive>,
     hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 fn lock(part: &Mutex<Part>) -> std::sync::MutexGuard<'_, Part> {
@@ -88,23 +91,103 @@ fn mib(gib: Option<u64>) -> usize {
     }
 }
 
-fn gib() -> Option<u64> {
+/// CPU-only cache. The existing 256 MiB tier can temporarily double its limit.
+/// No extra bytes are preallocated. Explicit limits always win.
+#[derive(Clone, Copy, Default)]
+struct Room {
+    gib: u64,
+    physical_mib: u64,
+    commit_mib: u64,
+}
+
+fn memory() -> Option<Room> {
     let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: a place of the right size.
-    (unsafe { GlobalMemoryStatusEx(&mut all) } != 0).then_some(all.ullTotalPhys >> 30)
+    (unsafe { GlobalMemoryStatusEx(&mut all) } != 0).then_some(Room {
+        gib: all.ullTotalPhys >> 30,
+        physical_mib: all.ullAvailPhys >> 20,
+        commit_mib: all.ullAvailPageFile >> 20,
+    })
+}
+
+fn expand(room: Option<Room>, expanded: bool) -> bool {
+    let threshold = if expanded { 5 * 1024 } else { 8 * 1024 };
+    room.is_some_and(|r| r.physical_mib.min(r.commit_mib) >= threshold)
+}
+
+struct Adaptive {
+    start: Instant,
+    next_ms: AtomicU64,
+    expanded: AtomicBool,
+    /// Last available headroom and number of contractions.
+    state: Mutex<(Room, u64)>,
+}
+
+impl Adaptive {
+    fn new(room: Room) -> Self {
+        Self {
+            start: Instant::now(),
+            next_ms: AtomicU64::new(1000),
+            expanded: AtomicBool::new(expand(Some(room), false)),
+            state: Mutex::new((room, 0)),
+        }
+    }
+
+    /// Only read workers inserting newly unpacked streams sample Windows. Hits never poll.
+    fn poll(&self) {
+        let now = self.start.elapsed().as_millis() as u64;
+        if now < self.next_ms.load(Relaxed) {
+            return;
+        }
+        let Ok(mut state) = self.state.try_lock() else { return };
+        if now >= self.next_ms.load(Relaxed) {
+            self.update(&mut state, memory(), now + 1000);
+        }
+    }
+
+    fn update(&self, state: &mut (Room, u64), room: Option<Room>, next: u64) {
+        let before = self.expanded.load(Relaxed);
+        let after = expand(room, before);
+        state.0 = room.unwrap_or_default();
+        state.1 += u64::from(before && !after);
+        self.expanded.store(after, Relaxed);
+        self.next_ms.store(next, Relaxed);
+    }
+
+    fn emergency(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.update(&mut state, None, self.start.elapsed().as_millis() as u64 + 15_000);
+    }
 }
 
 impl Warm {
     /// As the player says, else by the PC's memory.
     pub(super) fn asked() -> Warm {
         let said = std::env::var("LARP_INFLATE_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let mib = said.unwrap_or_else(|| mib(gib())).min(2048);
-        tracing::info!("files: {mib} MiB for streams unpacked a short time ago");
-        Warm::new(mib << 20)
+        let enabled = !std::env::var("CUBA_V28_WARM").ok().is_some_and(|v| {
+            ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off))
+        });
+        let warm = Warm::configured(said, enabled, memory());
+        let mib = (warm.limit() * PARTS) >> 20;
+        tracing::info!("files: {mib} MiB for streams unpacked a short time ago, v28_warm_auto={}", u8::from(warm.adaptive.is_some()));
+        warm
+    }
+
+    fn configured(said: Option<usize>, enabled: bool, room: Option<Room>) -> Warm {
+        let base = said.unwrap_or_else(|| mib(room.map(|r| r.gib))).min(2048);
+        let mut warm = Warm::new(base << 20);
+        if enabled && said.is_none() && base == 256 {
+            warm.adaptive = room.map(Adaptive::new);
+        }
+        warm
+    }
+
+    fn limit(&self) -> usize {
+        if self.adaptive.as_ref().is_some_and(|a| a.expanded.load(Relaxed)) { self.most * 2 } else { self.most }
     }
 
     fn new(bytes: usize) -> Warm {
-        Warm { parts: Default::default(), most: bytes / PARTS, hits: AtomicU64::new(0) }
+        Warm { parts: Default::default(), most: bytes / PARTS, adaptive: None, hits: AtomicU64::new(0), misses: AtomicU64::new(0) }
     }
 
     /// Whether one so large is kept.
@@ -120,7 +203,10 @@ impl Warm {
 
     /// Puts it into `out`, and says how many bytes it has.
     pub(super) fn get(&self, key: &Key, out: &mut [u8]) -> Option<usize> {
-        let bytes = lock(self.part(key)).get(key)?;
+        let Some(bytes) = lock(self.part(key)).get(key) else {
+            self.misses.fetch_add(1, Relaxed);
+            return None;
+        };
         out.get_mut(..bytes.len())?.copy_from_slice(&bytes);
         self.hits.fetch_add(1, Relaxed);
         Some(bytes.len())
@@ -141,13 +227,26 @@ impl Warm {
 
     pub(super) fn put(&self, key: Key, bytes: Vec<u8>) {
         if self.takes(bytes.len()) {
-            let gone = lock(self.part(&key)).put(key, Arc::new(bytes), self.most);
+            if let Some(adaptive) = &self.adaptive {
+                adaptive.poll();
+            }
+            let bytes = Arc::new(bytes);
+            let gone = {
+                let mut part = lock(self.part(&key));
+                // After a contraction drain at least 1 MiB per new insertion in an oversized
+                // part. This spreads the release across reads, keeping the second-chance order.
+                let most = self.limit().max(part.bytes.saturating_sub(1 << 20));
+                part.put(key, bytes, most)
+            };
             drop(gone);
         }
     }
 
     /// The PC is short of memory: all of it goes. (What is being copied just now stays until that is done.)
     pub(super) fn let_go(&self) {
+        if let Some(adaptive) = &self.adaptive {
+            adaptive.emergency();
+        }
         for part in &self.parts {
             let gone = std::mem::take(&mut *lock(part));
             drop(gone);
@@ -157,7 +256,14 @@ impl Warm {
     /// How often one was there, and how many bytes there are.
     pub(super) fn line(&self) -> String {
         let bytes: usize = self.parts.iter().map(|part| lock(part).bytes).sum();
-        format!("{} streams unpacked before ({} MiB of them)", self.hits.load(Relaxed), bytes >> 20)
+        let (room, shrinks) = self.adaptive.as_ref().map_or_else(Default::default, |a| {
+            *a.state.lock().unwrap_or_else(|e| e.into_inner())
+        });
+        format!(
+            "{} streams unpacked before ({} MiB of them), v28_warm_auto={} v28_warm_target_mib={} v28_warm_misses={} v28_warm_shrinks={shrinks} v28_warm_phys_mib={} v28_warm_commit_mib={}",
+            self.hits.load(Relaxed), bytes >> 20, u8::from(self.adaptive.is_some()), (self.limit() * PARTS) >> 20,
+            self.misses.load(Relaxed), room.physical_mib, room.commit_mib,
+        )
     }
 }
 
@@ -167,6 +273,61 @@ mod tests {
 
     fn key(i: u32) -> Key {
         Key::of_memory(&i.to_le_bytes(), 5000)
+    }
+
+    #[test]
+    fn v28_warm_headroom_and_explicit_limits() {
+        let ample = Room { gib: 31, physical_mib: 8192, commit_mib: 8192 };
+        let limit = |v, on, r| (Warm::configured(v, on, r).limit() * PARTS) >> 20;
+        assert_eq!(limit(None, true, Some(ample)), 512);
+        assert_eq!(limit(None, false, Some(ample)), 256);
+        assert_eq!(limit(None, true, None), 0);
+        assert_eq!(limit(None, true, Some(Room { gib: 15, ..ample })), 192);
+        assert_eq!(limit(None, true, Some(Room { gib: 63, ..ample })), 768);
+        for n in [0, 256, 400, 4096] {
+            let warm = Warm::configured(Some(n), true, Some(ample));
+            assert!(warm.adaptive.is_none());
+            assert_eq!((warm.limit() * PARTS) >> 20, n.min(2048));
+        }
+        assert!(!expand(Some(Room { physical_mib: 5119, ..ample }), true));
+        assert!(!expand(Some(Room { commit_mib: 5119, ..ample }), true));
+        let near = Some(Room { commit_mib: 5120, ..ample });
+        assert!(!expand(near, false) && expand(near, true));
+        assert!(!expand(None, true));
+    }
+
+    #[test]
+    fn v28_warm_drains_oversized_parts_on_new_inserts() {
+        let mut warm = Warm::new(PARTS * (2 << 20));
+        let adaptive = Adaptive::new(Room { gib: 31, physical_mib: 9000, commit_mib: 9000 });
+        adaptive.next_ms.store(u64::MAX, Relaxed);
+        warm.adaptive = Some(adaptive);
+        let part = warm.part(&key(0));
+        let keys: Vec<_> = (0..4096).map(key).filter(|k| std::ptr::eq(warm.part(k), part)).take(6).collect();
+        assert_eq!(keys.len(), 6);
+        for &k in &keys[..4] {
+            warm.put(k, vec![7; 1 << 20]);
+        }
+        assert_eq!(lock(part).bytes, 4 << 20);
+        warm.adaptive.as_ref().unwrap().emergency();
+        warm.put(keys[4], vec![7; 1 << 20]);
+        assert_eq!(lock(part).bytes, 3 << 20);
+        warm.put(keys[5], vec![7; 1 << 20]);
+        assert_eq!(lock(part).bytes, 2 << 20);
+        assert!(warm.has(&keys[4]) && warm.has(&keys[5]));
+    }
+
+    #[test]
+    fn v28_warm_emergency_resets_the_target_and_drops_cached_bytes() {
+        let warm = Warm::configured(None, true, Some(Room { gib: 31, physical_mib: 9000, commit_mib: 9000 }));
+        warm.put(key(23), vec![3; 5000]);
+        let reader = lock(warm.part(&key(23))).get(&key(23)).unwrap();
+        warm.let_go();
+        assert_eq!((warm.limit() * PARTS) >> 20, 256);
+        assert_eq!(reader[12], 3);
+        assert!(!warm.has(&key(23)));
+        assert!(warm.line().contains("v28_warm_shrinks=1"));
+        assert!(warm.adaptive.as_ref().unwrap().next_ms.load(Relaxed) >= 15_000);
     }
 
     #[test]
