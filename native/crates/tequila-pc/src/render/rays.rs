@@ -23,6 +23,8 @@ use windows::core::{Interface, w};
 
 #[path = "dxr_scratch.rs"]
 pub(super) mod scratch;
+#[path = "blas_probe.rs"]
+pub(super) mod blas;
 
 use super::card::Radeon;
 use super::fast::Sum;
@@ -270,9 +272,24 @@ struct Taken {
     dealt: bool,
     /// First frame + 1 of the current run of TLAS builds. Zero for BLAS and unbuilt storage.
     top_epoch: u64,
+    probe_key: blas::Key,
     built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+}
+
+// Keep observations ordered by the same lock as the address changes.
+struct Registry {
+    items: HashMap<u64, Taken>,
+    probe: Option<blas::Probe>,
+}
+
+impl Registry {
+    fn removed(&mut self, t: &Taken, frame: u64, replaced: bool) {
+        if let Some(p) = &mut self.probe {
+            p.release(t.probe_key, frame, t.dealt, t.len, replaced);
+        }
+    }
 }
 
 /// Programs of ours that run for builds.
@@ -339,7 +356,9 @@ pub(crate) struct Rays {
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
-    taken: Mutex<HashMap<u64, Taken>>,
+    taken: Mutex<Registry>,
+    pub(super) observe_blas: bool,
+    render_frame: AtomicU64,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
@@ -481,6 +500,7 @@ impl Rays {
         let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        let observe_blas = builds && super::dlss_inputs::says("CUBA_V26_BLAS");
         Ok(Rays {
             device: own,
             nothing,
@@ -492,7 +512,9 @@ impl Rays {
             structures,
             pool,
             places,
-            taken: Mutex::default(),
+            taken: Mutex::new(Registry { items: HashMap::new(), probe: observe_blas.then(blas::Probe::new) }),
+            observe_blas,
+            render_frame: AtomicU64::new(0),
             dealt: Mutex::default(),
             signature,
             programs,
@@ -531,7 +553,18 @@ impl Rays {
         &self.programs[which as usize]
     }
 
-    fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
+    // Real engine frames, independent of successful GPU retirement and FG.
+    pub(super) fn blas_frame(&self) {
+        if self.observe_blas { self.render_frame.fetch_add(1, Relaxed); }
+    }
+
+    pub(super) fn engine_denied(&self, bytes: u64) {
+        if self.observe_blas && bytes != 0 && let Some(p) = &mut self.taken().probe {
+            p.denied(bytes);
+        }
+    }
+
+    fn taken(&self) -> MutexGuard<'_, Registry> {
         self.taken.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -599,7 +632,7 @@ impl Rays {
             Ok(at) => {
                 self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, ..Default::default() });
+                self.taken().items.insert(at, Taken { len: bytes, ..Default::default() });
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -628,7 +661,13 @@ impl Rays {
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let before = {
+            let mut r = self.taken();
+            let old = r.items.insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+            if let Some(t) = &old { r.removed(t, self.render_frame.load(Relaxed), true); }
+            if let Some(p) = &mut r.probe { p.add_piece(bytes); }
+            old
+        };
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -646,7 +685,12 @@ impl Rays {
         self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
         // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
-        let gone = self.taken().remove(&at);
+        let gone = {
+            let mut r = self.taken();
+            let old = r.items.remove(&at);
+            if let Some(t) = &old { r.removed(t, self.render_frame.load(Relaxed), false); }
+            old
+        };
         if let Some(t) = gone {
             self.leaves(at, &t, now);
             return !t.dealt;
@@ -654,7 +698,12 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left = {
+                let mut r = self.taken();
+                let left: Vec<_> = r.items.extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+                for (_, t) in &left { r.removed(t, self.render_frame.load(Relaxed), false); }
+                left
+            };
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -700,7 +749,7 @@ impl Rays {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken().items.get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
     /// A ray query can only start at a live TLAS, never a BLAS or a compacted geometry copy.
@@ -708,7 +757,7 @@ impl Rays {
         if !self.on || !self.holds(address) || address % ALIGN != 0 {
             return None;
         }
-        let taken = self.taken();
+        let taken = &self.taken().items;
         let t = taken.get(&(address - self.structures.va))?;
         (t.top_epoch != 0 && t.built.is_some_and(|b| !b.small)).then_some(t.top_epoch)
     }
@@ -716,12 +765,21 @@ impl Rays {
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
     /// instances.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
+    #[cfg(test)]
     pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+        self.built_observed(address, built, beside, varies, blas::Event::Skip)
+    }
+
+    pub(super) fn built_observed(&self, address: u64, built: Built, beside: u64, varies: bool, event: blas::Event) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
-        let mut taken = self.taken();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
+        let mut guard = self.taken();
+        let Registry { items, probe } = &mut *guard;
+        let Some(t) = items.get_mut(&at) else { return NOWHERE };
+        if let Some(p) = probe {
+            t.probe_key = p.build(event, self.render_frame.load(Relaxed), t.dealt);
+        }
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
@@ -750,12 +808,14 @@ impl Rays {
     pub(super) fn made_small(&self, from: u64, to: u64) {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
-        let mut taken = self.taken();
+        let mut registry = self.taken();
+        let taken = &mut registry.items;
         let Some(&source) = taken.get(&from) else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
+            t.probe_key = blas::Key::default();
             t.beside = None;
         }
         if let Some(t) = taken.get_mut(&to) {
@@ -763,6 +823,7 @@ impl Rays {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
             t.top_epoch = 0;
+            t.probe_key = source.probe_key;
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
@@ -770,7 +831,7 @@ impl Rays {
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
-        self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
+        self.taken().items.get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
     /// A buffer the lists recorded so far still use.
@@ -792,7 +853,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken().items.iter().map(|(&at, &t)| (at, t)).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -813,11 +874,16 @@ impl Rays {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
-        for t in self.taken().values() {
+        let mut registry = self.taken();
+        for t in registry.items.values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
+        let observed = registry.probe.as_mut().map(blas::Probe::report);
+        let frame = self.render_frame.load(Relaxed);
+        drop(registry);
+        let diagnostics = observed.map(|w| w.line(frame)).unwrap_or_default();
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
@@ -825,7 +891,7 @@ impl Rays {
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; R8 shared unpacks={} scratch_bytes_avoided={}; \
              R14 nonadjacent_unpacks={} nonadjacent_scratch_bytes_avoided={}; R15 displaced_unpacks={} displaced_scratch_bytes_avoided={}; \
-             R17 corner_prefix_unpacks={} prefix_scratch_bytes_avoided={}; v18_spare_unpacks={} v18_spare_scratch_bytes_avoided={}; v25_third_unpacks={} v25_third_scratch_bytes_avoided={}; {}",
+             R17 corner_prefix_unpacks={} prefix_scratch_bytes_avoided={}; v18_spare_unpacks={} v18_spare_scratch_bytes_avoided={}; v25_third_unpacks={} v25_third_scratch_bytes_avoided={}; {}{diagnostics}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),

@@ -1008,6 +1008,7 @@ extern "system" fn frame_ends() -> u64 {
         }
         super::work::frame();
         s.forgotten();
+        s.r.rays.blas_frame();
         if s.frame_end.says() {
             let began = std::time::Instant::now();
             s.say();

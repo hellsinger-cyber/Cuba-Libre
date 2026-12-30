@@ -27,6 +27,7 @@ struct Job {
     /// The engine's buffer that takes the size it can be made smaller to (0: none).
     size_to: usize,
     of_file: bool,
+    record: usize,
 }
 
 /// One of our programs, with what it reads and writes.
@@ -527,7 +528,7 @@ impl Recorder {
             // SAFETY: the caller's.
             let (of, size_to) = unsafe { (get::<Inputs>(record + 0x28), get::<usize>(record + 0x20)) };
             let small = !again && of.kind != TOP && of.flags & ALLOW_COMPACTION != 0;
-            Job { of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
+            Job { record, of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
         };
         let jobs: Vec<Job> = records.iter().zip(to).enumerate().map(job).collect();
         // SAFETY: the caller's.
@@ -542,7 +543,7 @@ impl Recorder {
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         // SAFETY: the caller's.
         let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+            known.map(|(&record, &to)| Job { record, of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -571,7 +572,7 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    self.structures(&[Job { record: 0, of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -661,7 +662,7 @@ impl Recorder {
                         if r.views.rt_lights && job.of.kind == TOP {
                             of.kind = TOP;
                         }
-                        let _ = self.prepare(&mut batch, &Job { of, to: job.to, again: false, size_to: 0, of_file: false });
+                        let _ = self.prepare(&mut batch, &Job { record: 0, of, to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }
@@ -805,7 +806,16 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept, top);
+        let event = if !all.observe_blas || top || again {
+            rays::blas::Event::Skip
+        } else if job.again || job.record == 0 {
+            rays::blas::Event::Full
+        } else {
+            rays::blas::identify(job.record, job.of_file, is.flags, &geometries, |a, n| {
+                r.space.stamp(r.space.title_address(a), n)
+            })
+        };
+        let place = all.built_observed(job.to, is, kept, top, event);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
