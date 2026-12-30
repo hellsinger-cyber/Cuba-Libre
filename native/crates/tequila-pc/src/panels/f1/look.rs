@@ -3675,7 +3675,7 @@ fn view(s: &State) -> View {
         hover_tab: s.menu.look.hover_tab,
         top: s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free)),
         chinese,
-        title: "CUBA LIBRE · v2.5.0".to_owned(),
+        title: "CUBA LIBRE · v2.6.0".to_owned(),
         tabs: tabs.iter().map(|page| {
             let key = match page.name {
                 QUICK => "look.section.quick",
