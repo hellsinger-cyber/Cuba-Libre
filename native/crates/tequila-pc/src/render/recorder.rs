@@ -1914,6 +1914,11 @@ impl Recorder {
         {
             if !clock.detailed() {
                 clock.mark(open, clock::DRAW, String::new);
+                if open.marks.len() == 3 {
+                    let program = self.program.as_ref().map(|(_, p)| p);
+                    let [_, vertex, pixel] = program.map_or([None; 3], |p| p.hashes());
+                    clock::focus_draw(&mut open.marks, program.and_then(|p| p.mesh()), vertex, pixel);
+                }
                 return;
             }
             let mut kind = DefaultHasher::new();

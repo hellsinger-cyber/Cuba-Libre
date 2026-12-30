@@ -112,7 +112,95 @@ fn focus_sample(mask: u64, serial: u64) -> bool {
 // include setup and barriers, and never identify the cost of one shader.
 #[inline]
 fn focus_boundary(marks: &[u64], kind: u64) -> bool {
-    matches!((marks, kind), ([_, DISPATCH], DRAW | HOME) | ([_, DISPATCH, DRAW], DISPATCH | HOME))
+    match (marks, kind) {
+        ([_, DISPATCH], DRAW | HOME) => true,
+        ([_, _, draw], DISPATCH | HOME) => draw & 0xff == DRAW,
+        _ => false,
+    }
+}
+
+// Reuse the two sampled phase words only *after* entering the draw run.
+// The first word of the list stays untouched. The dispatch word now holds
+// the first geometry suffix and a saturating count of draw markers. The draw
+// word keeps DRAW in the low byte, with stage flags and the first pixel suffix.
+// A change of program pair marks the whole run mixed. No GPU queries added.
+const IDENTIFIED: u64 = 1 << 8;
+const HAS_MESH: u64 = 1 << 9;
+const HAS_VERTEX: u64 = 1 << 10;
+const HAS_PIXEL: u64 = 1 << 11;
+const CHANGED: u64 = 1 << 12;
+
+#[inline]
+pub(super) fn focus_draw(marks: &mut [u64], mesh: Option<u64>, vertex: Option<u64>, pixel: Option<u64>) {
+    let [_, geometry, draw] = marks else { return };
+    if *draw & 0xff != DRAW { return }
+    let stage = if mesh.is_some() { HAS_MESH } else if vertex.is_some() { HAS_VERTEX } else { 0 };
+    let g = mesh.or(vertex).unwrap_or(0) << 16;
+    let d = DRAW | IDENTIFIED | stage | (if pixel.is_some() { HAS_PIXEL } else { 0 }) | (pixel.unwrap_or(0) << 16);
+    if *draw & IDENTIFIED == 0 {
+        *geometry = g | 1;
+        *draw = d;
+    } else {
+        if *geometry & !0xffff != g || *draw & !CHANGED != d { *draw |= CHANGED; }
+        if *geometry & 0xffff != 0xffff { *geometry += 1; }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct DrawRun {
+    pair: (u64, u64),
+    samples: u64,
+    markers: u64,
+    changed: u64,
+    ticks: u64,
+    peak: u64,
+}
+
+#[derive(Default)]
+struct DrawRuns {
+    groups: [DrawRun; 32],
+    used: usize,
+    overflow: u64,
+    overflow_ticks: u64,
+}
+
+impl DrawRuns {
+    fn record(&mut self, geometry: u64, draw: u64, ticks: u64) {
+        let pair = (geometry >> 16, draw & !CHANGED);
+        let i = self.groups[..self.used].iter().position(|g| g.pair == pair).unwrap_or(self.used);
+        let Some(g) = self.groups.get_mut(i) else {
+            self.overflow += 1;
+            self.overflow_ticks += ticks;
+            return;
+        };
+        if i == self.used {
+            self.used += 1;
+            g.pair = pair;
+        }
+        g.samples += 1;
+        g.markers += geometry & 0xffff;
+        g.changed += u64::from(draw & CHANGED != 0);
+        g.ticks += ticks;
+        g.peak = g.peak.max(ticks);
+    }
+
+    // Rank by time of whole sampled runs. The pair is a label, not a
+    // shader timing: suffixes may collide and a run can contain other draws.
+    fn report(&mut self, line: &mut String, rate: f64) {
+        if self.used == 0 { return }
+        let groups = &mut self.groups[..self.used];
+        groups.sort_unstable_by_key(|g| (std::cmp::Reverse(g.ticks), g.pair));
+        let _ = write!(line, " v25_draw_groups={} v25_draw_overflow_n={} v25_draw_overflow_ms={:.4}", self.used, self.overflow, self.overflow_ticks as f64 / rate);
+        for (i, g) in groups.iter().take(3).enumerate() {
+            let r = i + 1;
+            let (geometry, draw) = g.pair;
+            let stage = if draw & HAS_MESH != 0 { "ms" } else if draw & HAS_VERTEX != 0 { "vs" } else { "na" };
+            let _ = write!(line, " v25_d{r}_first={stage}{geometry:012x}_");
+            if draw & HAS_PIXEL != 0 { let _ = write!(line, "ps{:012x}", draw >> 16); } else { line.push_str("na"); }
+            let _ = write!(line, " v25_d{r}_n={} v25_d{r}_marks={} v25_d{r}_mixed_n={} v25_d{r}_avg_ms={:.4} v25_d{r}_peak_ms={:.4}",
+                g.samples, g.markers, g.changed, g.ticks as f64 / rate / g.samples as f64, g.peak as f64 / rate);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -121,6 +209,7 @@ struct FocusTimes {
     samples: u64,
     invalid: u64,
     ticks: [u64; 4],
+    draws: DrawRuns,
 }
 
 impl FocusTimes {
@@ -136,18 +225,22 @@ impl FocusTimes {
         self.samples += 1;
         self.ticks[0] += at[1] - at[0];
         self.ticks[1] += at[2] - at[1];
-        let tail = if marks.get(2) == Some(&DRAW) { 3 } else { 2 };
+        let tail = if marks.get(2).is_some_and(|d| d & 0xff == DRAW) { 3 } else { 2 };
+        if tail == 3 && marks[2] & IDENTIFIED != 0 {
+            self.draws.record(marks[1], marks[2], at[3] - at[2]);
+        }
         self.ticks[2] += at[tail] - at[2];
         self.ticks[3] += at[marks.len()] - at[tail];
     }
 
-    fn report(&self, line: &mut String, rate: f64) {
+    fn report(&mut self, line: &mut String, rate: f64) {
         let _ = write!(line, " v24_cs48={FOCUS_CS:012x} v24_lists={} v24_samples={} v24_invalid={}", self.lists, self.samples, self.invalid);
         if self.samples == 0 { return }
         // Per sampled list, unlike the per-frame totals in mixed_top*_ms.
         for (name, ticks) in ["pre", "dispatch", "draw", "tail"].into_iter().zip(self.ticks) {
             let _ = write!(line, " v24_{name}_avg_ms={:.4}", ticks as f64 / rate / self.samples as f64);
         }
+        self.draws.report(line, rate);
     }
 }
 
@@ -931,7 +1024,7 @@ mod tests {
         s.focus.record(&[m, DISPATCH], &[10, 20, 19]); // reversed
         s.focus.record(&[m, DISPATCH, DRAW, DISPATCH], &[10, 14, 22, 38, 40]);
         s.focus.record(&[m, DISPATCH, HOME], &[20, 22, 26, 30]);
-        let snapshot = std::mem::take(&mut s);
+        let mut snapshot = std::mem::take(&mut s);
         assert_eq!(snapshot.focus.ticks, [6, 12, 16, 6]);
         let mut line = String::new();
         snapshot.focus.report(&mut line, 2.0);
@@ -940,6 +1033,61 @@ mod tests {
         line.clear();
         s.focus.report(&mut line, 2.0);
         assert!(line.contains("v24_lists=0 v24_samples=0") && !line.contains("_avg_ms"));
+    }
+
+    #[test]
+    fn v25_focus_draw_labels_preserve_boundaries_and_reject_late_transfers() {
+        let mut m = DRAW | DISPATCH;
+        dispatch_tag(&mut m, Some(FOCUS_CS));
+        let mut marks = [m, DISPATCH, DRAW];
+        for _ in 0..17 {
+            focus_draw(&mut marks, Some(0xcafe_0123_4567_89ab), None, Some(0xface_dead_beef_f00d));
+        }
+        assert_eq!(marks[0], m);
+        assert_eq!(marks[1] & 0xffff, 17);
+        assert_eq!(marks[2] & CHANGED, 0);
+        assert!(!focus_boundary(&marks, DRAW));
+        assert!(focus_boundary(&marks, DISPATCH) && focus_boundary(&marks, HOME));
+        let mut f = FocusTimes::default();
+        f.record(&marks, &[1, 2, 4, 12]);
+        focus_draw(&mut marks, None, Some(1), None);
+        let mut ended = [m, marks[1], marks[2], DISPATCH];
+        assert!(!focus_boundary(&ended, DRAW));
+        focus_draw(&mut ended, None, None, Some(2));
+        assert_eq!(&ended[..3], &marks);
+        f.record(&ended, &[1, 2, 4, 16, 20]);
+        ended[0] |= TRANSFER;
+        f.record(&ended, &[1, 2, 4, 80, 90]);
+        assert_eq!(f.ticks, [2, 4, 20, 4]);
+        let mut line = String::new();
+        f.report(&mut line, 2.0);
+        assert!(line.contains("v24_draw_avg_ms=5.0000"));
+        assert!(line.contains("v25_d1_first=ms0123456789ab_psdeadbeeff00d v25_d1_n=2 v25_d1_marks=35 v25_d1_mixed_n=1 v25_d1_avg_ms=5.0000 v25_d1_peak_ms=6.0000"));
+    }
+
+    #[test]
+    fn v25_focus_draw_limits_groups_separates_stages_and_ranks_by_total() {
+        let mut m = DRAW | DISPATCH;
+        dispatch_tag(&mut m, Some(FOCUS_CS));
+        let mut s = FocusTimes::default();
+        let mut mesh = [m, DISPATCH, DRAW];
+        focus_draw(&mut mesh, Some(0), None, None);
+        for _ in 0..2 { s.record(&mesh, &[1, 2, 3, 10]); }
+        let mut vertex = [m, DISPATCH, DRAW];
+        focus_draw(&mut vertex, None, Some(0), Some(0));
+        s.record(&vertex, &[1, 2, 3, 13]);
+        for id in 1..=31 {
+            let mut marks = [m, DISPATCH, DRAW];
+            focus_draw(&mut marks, None, Some(id), None);
+            s.record(&marks, &[1, 2, 3, 4]);
+        }
+        let mut line = String::new();
+        std::mem::take(&mut s).report(&mut line, 1.0);
+        assert!(line.contains("v25_draw_groups=32 v25_draw_overflow_n=1 v25_draw_overflow_ms=1.0000"));
+        assert!(line.contains("v25_d1_first=ms000000000000_na v25_d1_n=2"));
+        assert!(line.contains("v25_d2_first=vs000000000000_ps000000000000"));
+        assert!(!line.contains("v25_d4_"));
+        assert_eq!(s.draws.used, 0);
     }
 
     #[test]
