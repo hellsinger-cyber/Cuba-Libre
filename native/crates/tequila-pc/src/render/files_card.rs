@@ -44,6 +44,20 @@ struct Growth {
     pending: Option<ID3D12Heap>,
 }
 
+
+// Short-lived reduction of optional copies when we just recreated a heap
+// of this class. Neither requested uploads nor migrations use this gate.
+// Return to the unmodified schedule immediately on pressure or stale data.
+fn v22_rebound_guard(recent: bool, headroom: i64, list_active: bool, steady: bool, free: u64, all: u64, heap: u64) -> bool {
+    recent && list_active && steady && headroom >= (384 << 20)
+        && free < (all / 8 + heap).min(all / 5)
+}
+
+fn guard_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::unless_off(std::env::var("CUBA_V22_REBOUND").ok().as_deref()))
+}
+
 fn has_margin(sample: Option<(u64, u64)>, remaining: i64, size: u64, tight: bool) -> bool {
     !tight && sample.is_some_and(|(room, used)| {
         let needed = (URGENT as u64).saturating_add(size);
@@ -695,6 +709,7 @@ pub(super) struct Counts {
     move_urgent: AtomicU64,
     rebounds: AtomicU64,
     calm_skips: AtomicU64,
+    v22_rebound_skips: AtomicU64,
     queue_busy: AtomicU64,
     heap_calls: AtomicU64,
     heap_us: AtomicU64,
@@ -1048,7 +1063,12 @@ impl Card {
         let mut moves = Vec::new();
         let paced = self.pacing();
         let mut book = lock(&self.heaps);
-        let calm = [0, 1].map(|kind| paced && book.calm(kind, Instant::now()));
+        let now = Instant::now();
+        let calm = [0, 1].map(|kind| paced && book.calm(kind, now));
+        let steady = short && self.pace_moves && guard_copies() && !card::tight()
+            && super::governor::hint().steady;
+        let active = steady && moving_window(URGENT, self.last_frame.load(Relaxed), self.began.elapsed().as_millis() as u64 + 1);
+        let recent = book.rebounded.map(|t| t.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2)));
         for (kind, heaps) in book.all.iter_mut().enumerate() {
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for h in heaps.iter_mut().flatten() {
@@ -1082,6 +1102,12 @@ impl Card {
             // again. Never delay the budget-driven turns above or skip R20 preflight.
             if calm[kind] && (closing != 0 || free < all / 8) {
                 self.counts.calm_skips.fetch_add(1, Relaxed);
+                continue;
+            }
+            // No pending or mandatory work is interrupted. When the allocator
+            // has just undone a compaction, avoid immediately repeating it.
+            if steady && v22_rebound_guard(recent[kind], self.headroom.load(Relaxed), active, steady, free, all, HEAP[kind]) {
+                self.counts.v22_rebound_skips.fetch_add(1, Relaxed);
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
@@ -1513,7 +1539,7 @@ impl Card {
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; {} allocation queries reused; R14 heaps reopened={} r14_exact_holes={} r14_exact_mib={}; \
              r20_preflight={} r20_fit={} r20_reject={} r20_fallback={} r20_alternate={}; \
              r21_pace={} move_limited={} move_urgent={} rebounds={} calm_skips={} queue_busy={}; \
-             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={}",
+             v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1540,7 +1566,7 @@ impl Card {
             u8::from(self.pace_moves), n(&c.move_limited), n(&c.move_urgent), n(&c.rebounds), n(&c.calm_skips), n(&c.queue_busy),
             u8::from(self.residency.is_some()), n(&c.heap_calls), n(&c.heap_us), n(&c.heap_max_us), n(&c.async_heaps), n(&c.async_fallbacks),
             u8::from(self.reuse_heaps), n(&c.spare_saves), n(&c.spare_hits),
-            n(&c.tighter_uploads), n(&c.pending_reused), n(&c.early_packs), n(&c.inner_exact), n(&c.small_packs),
+            n(&c.tighter_uploads), n(&c.pending_reused), n(&c.early_packs), n(&c.inner_exact), n(&c.small_packs), n(&c.v22_rebound_skips),
         )
     }
 }
@@ -1857,12 +1883,12 @@ impl Worker {
 
     /// Gives back what nobody has used for a while.
     fn tidy(card: &Card) {
-        Self::tidy_with(card, card.reuse_heaps && card.safe_room(0));
+        Self::tidy_with(card, card.reuse_heaps && !super::governor::hint().pressure && card.safe_room(0));
     }
 
     fn tidy_with(card: &Card, protect: bool) {
         let mut gone = Vec::new();
-        let short = card.short.load(Relaxed);
+        let short = card.short.load(Relaxed) || super::governor::hint().urgent;
         // Limit normal worker-side destruction only. A refusal always goes
         // through empties() or again(), which release all empty heaps immediately.
         let mut left = if short && card.pacing() { RELEASE_STEP } else { u64::MAX };
@@ -2241,6 +2267,22 @@ mod tests {
         assert!(!moving_window(URGENT - 1, 100, 100));
         assert!(moving_window(URGENT, 100, 349));
         assert!(!moving_window(URGENT, 100, 350));
+    }
+
+    #[test]
+    fn v22_rebounds_only_defer_optional_work_for_healthy_active_frames() {
+        let room = 384 << 20;
+        let guard = |recent, left, active, healthy, free| {
+            v22_rebound_guard(recent, left, active, healthy, free, 1024 << 20, 32 << 20)
+        };
+        assert!(guard(true, room, true, true, 120 << 20));
+        assert!(guard(true, room, true, true, 159 << 20));
+        assert!(!guard(true, room, true, true, 160 << 20));
+        assert!(!guard(false, room, true, true, 120 << 20));
+        assert!(!guard(true, room-1, true, true, 120 << 20));
+        assert!(!guard(true, room, false, true, 120 << 20));
+        assert!(!guard(true, room, true, false, 120 << 20));
+        assert!(!v22_rebound_guard(true, room, true, true, 24 << 20, 96 << 20, 32 << 20));
     }
 
     #[test]
