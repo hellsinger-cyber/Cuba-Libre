@@ -1,10 +1,8 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP, scratch};
 use super::super::records;
 use super::*;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
-const BENCH: u64 = 32 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -16,6 +14,8 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    ticket: scratch::Ticket,
+    splits: scratch::SplitHistory,
 }
 
 /// A structure the engine wants built.
@@ -52,6 +52,7 @@ struct Taken {
 struct Batch {
     /// Its builds may run apart ([`Recorder::goes_apart`]): all they read is on the bench.
     apart: bool,
+    small_first: bool,
     taken: Vec<Taken>,
     unpacking: Vec<Run>,
     last_unpack: [Option<(usize, u64)>; 2],
@@ -590,8 +591,10 @@ impl Recorder {
                 }
             }
             let r = self.shared();
+            let apart = self.goes_apart();
             let mut batch = Batch {
-                apart: self.goes_apart(), extended: extended_unpacks(), keep_displaced: keep_displaced(),
+                small_first: self.bench.is_none() && !apart && jobs.len() <= 4 && scratch::enabled(),
+                apart, extended: extended_unpacks(), keep_displaced: keep_displaced(),
                 spare: spare_unpacks(), corner_prefixes: corner_prefixes(), ..Default::default()
             };
             for job in jobs {
@@ -745,6 +748,7 @@ impl Recorder {
         let taken = |g: &Geometry, i: usize| if apart && g.unpacked()[i] == 0 { g.bytes()[i].next_multiple_of(256) } else { 0 };
         let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
         let needs = notes + 512 + descriptions + taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        all.scratch.requested(needs, notes);
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
@@ -817,6 +821,9 @@ impl Recorder {
         if job.size_to != 0 {
             build.size = Some((self.bench(8), job.size_to));
         }
+        if let Some(b) = &self.bench {
+            all.scratch.used(b.used);
+        }
         batch.builds.push(build);
 
         let c = &all.counts;
@@ -868,22 +875,40 @@ impl Recorder {
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
+        let small_first = batch.small_first && self.bench.is_none();
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
-        if full || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to) {
+        let same_target = || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to);
+        // Only a capacity split that would not happen with the old floor
+        // counts. Do not introduce any sharing between recorders or queues.
+        let upgrade = full && self.bench.as_ref().is_some_and(|b| b.bytes == scratch::SMALL)
+            && !same_target() && self.bench.as_mut().is_some_and(|b| {
+                b.splits.consider(b.bytes, b.used, bytes, super::super::card::short() || super::super::governor::hint().pressure, &self.r.rays.scratch)
+            });
+        if full || same_target() {
             // SAFETY: the caller's.
             unsafe {
                 self.finish(batch);
                 self.build_here(false);
             }
         }
-        if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
+        if upgrade || self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
-            let buffer = rays::own_buffer(&r.device, bytes)?;
+            let bytes = scratch::capacity(small_first, bytes);
+            let buffer = match rays::own_buffer(&r.device, bytes) {
+                Ok(buffer) => buffer,
+                Err(why) if upgrade => {
+                    // The preceding flush freed the existing range for this job.
+                    tracing::warn!("Cuba Libre 2.2: retaining private DXR bench after optional growth failed: {why}");
+                    return Ok(());
+                }
+                Err(why) => return Err(why),
+            };
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
+            let ticket = r.rays.scratch.allocated(self.compute_queue, bytes);
+            let next = Bench { buffer, va, bytes, used: 0, ticket, splits: Default::default() };
+            if let Some(old) = self.bench.replace(next) {
+                r.rays.no_longer(old.buffer, old.ticket);
             }
         }
         Ok(())
@@ -1156,3 +1181,15 @@ pub(super) fn beside_on() -> bool {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
+
+#[cfg(test)]
+impl Recorder {
+    /// Exercise both classes on a real command list without creating a game device.
+    pub(super) fn v22_test_reserve(&mut self, request: u64) -> u64 {
+        assert!(self.open.is_some() && self.apart.is_empty());
+        let mut batch = Batch { small_first: true, ..Default::default() };
+        // SAFETY: a live test list and an empty batch with no outstanding builds.
+        unsafe { self.make_room(&mut batch, request, 0) }.expect("DXR workspace");
+        self.bench.as_ref().unwrap().bytes
+    }
+}

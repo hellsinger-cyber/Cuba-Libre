@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::{Interface, w};
 
+#[path = "dxr_scratch.rs"]
+pub(super) mod scratch;
+
 use super::card::Radeon;
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
@@ -353,7 +356,8 @@ pub(crate) struct Rays {
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     frame: AtomicU64,
-    old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    old: Mutex<Vec<(u64, ID3D12Resource, scratch::Ticket)>>,
+    pub(super) scratch: Arc<scratch::Stats>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -492,6 +496,7 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            scratch: Arc::default(),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -767,15 +772,15 @@ impl Rays {
     }
 
     /// A buffer the lists recorded so far still use.
-    pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
+    pub(super) fn no_longer(&self, buffer: ID3D12Resource, ticket: scratch::Ticket) {
+        self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer, ticket.retire()));
     }
 
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.structures.frame(now);
         self.pool.frame(now);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
+        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _, _)| since + super::field::FRAMES > now);
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
@@ -818,7 +823,7 @@ impl Rays {
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; R8 shared unpacks={} scratch_bytes_avoided={}; \
              R14 nonadjacent_unpacks={} nonadjacent_scratch_bytes_avoided={}; R15 displaced_unpacks={} displaced_scratch_bytes_avoided={}; \
-             R17 corner_prefix_unpacks={} prefix_scratch_bytes_avoided={}; v18_spare_unpacks={} v18_spare_scratch_bytes_avoided={}",
+             R17 corner_prefix_unpacks={} prefix_scratch_bytes_avoided={}; v18_spare_unpacks={} v18_spare_scratch_bytes_avoided={}; {}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -851,7 +856,8 @@ impl Rays {
             n(&c.prefix_unpacks),
             n(&c.prefix_bytes),
             n(&c.spare_unpacks),
-            n(&c.spare_bytes)
+            n(&c.spare_bytes),
+            self.scratch.line()
         )
     }
 }

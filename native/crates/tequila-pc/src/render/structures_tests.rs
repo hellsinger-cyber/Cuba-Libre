@@ -629,3 +629,31 @@ fn v18_dxr_repeated_geometry_keeps_five_hits_across_a_double_collision() {
     s.d.quiet();
     println!("v18 DXR A/B/C/D/A: {}", s.d.r.rays.line());
 }
+
+#[test]
+fn v22_real_dxr_scratch_growth_keeps_the_first_build_alive() {
+    let mut scene = Scene::new().expect("DXR device and ray query");
+    let plain = HIGH + 0x100;
+    let g = scene.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = scene.record(ALLOW_UPDATE | 4, &[g], 0);
+    let vertices: Vec<_> = corners(0.0, 5.0).into_iter().flatten().map(f32::to_bits).collect();
+    scene.d.write(plain, &vertices);
+    // SAFETY: dedicated test context, inline builds in a single direct list.
+    assert!(unsafe { scene.d.rec.begin() });
+    assert_eq!(scene.d.rec.v22_test_reserve(1 << 20), 16 << 20);
+    scene.d.rec.compute_queue = true;
+    // SAFETY: live geometry and valid addresses owned by the test.
+    unsafe { scene.d.rec.build(&[a], &[at], &[0]) };
+    // Grow after recording the BLAS, before submitting it or recording the TLAS.
+    assert_eq!(scene.d.rec.v22_test_reserve(17 << 20), 32 << 20);
+    let stats = scene.d.r.rays.scratch.line();
+    assert!(stats.contains("v22_scratch_live_mib=48 peak_mib=48 retired_mib=16"), "{stats}");
+    scene.top(&[(2.0, 4, at)]);
+    scene.d.rec.compute_queue = false;
+    let mut expected = [MISS; 8];
+    expected[1] = hit(40000, 5.0, 1, 0.0);
+    assert_eq!(scene.hits(), expected);
+    scene.d.rec.segment();
+    scene.d.quiet();
+    println!("DXR scratch GPU readback verified across growth, {stats}");
+}
