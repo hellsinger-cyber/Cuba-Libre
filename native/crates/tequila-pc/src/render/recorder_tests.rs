@@ -1803,7 +1803,7 @@ fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
             shift_index: i as u8, slot: TABLE_A, entry, shape: 11,
         })).collect(),
     };
-    let runs = [make(&[0, 1, 2]), make(&[0, 1]), make(&[1, 2]), make(&[0, 2])];
+    let runs = [make(&[0, 1, 2]), make(&[0, 1]), make(&[1, 2]), make(&[0, 2]), make(&[2, 0])];
     // SAFETY: this test owns the context and every persistent raw view.
     // The target keys are used only for the shape check, never dereferenced.
     unsafe { assert!(d.rec.begin()) };
@@ -1825,7 +1825,12 @@ fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
     let first = results[0].0;
     assert_eq!(results[1].0 == first, enabled);
     assert_eq!(results[2].0 == first + 1, enabled);
-    assert!(results[3].0 >= first + 3);
+    // The pair 7,8 is already contiguous in the source heap. Reversing
+    // it forces a real miss that must occupy its own two ring slots.
+    assert_eq!(results[3].0, 7);
+    assert_eq!(d.rec.tally.runs_in_place, 1);
+    assert_eq!(results[4].1, shifts[2] | shifts[0] << 2);
+    assert_eq!(results[4].0, first + if enabled { 3 } else { 7 });
     assert_eq!(d.rec.tally.draw_slice_hits, if enabled { 2 } else { 0 });
     assert_eq!(d.rec.tally.draw_slice_slots, if enabled { 4 } else { 0 });
     assert_eq!(d.rec.tally.runs, if enabled { 2 } else { 4 });
