@@ -121,6 +121,17 @@ fn variant_set(light: bool, with_paint: bool, with_skin: bool) -> u128 {
     u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
 }
 
+// The offline audit creates its own device without installing the global
+// renderer. Only use this identity after comparing the actual D3D12 header.
+#[cfg(test)]
+pub(in crate::render) fn audit_identity(vendor: u32) -> u128 {
+    if vendor == super::super::driver_profile::NVIDIA && super::super::dlss_inputs::says("LARP_PC_NATIVE_SHADERS") {
+        variant_set(lighting(), paint(), skin())
+    } else {
+        0
+    }
+}
+
 pub(super) fn identity() -> u128 {
     static DIGEST: OnceLock<u128> = OnceLock::new();
     if !enabled() { return 0; }

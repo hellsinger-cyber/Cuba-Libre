@@ -641,7 +641,15 @@ fn audit_play_inventory(check_all_supported: bool) {
             let key = [&identity[..], &id.to_le_bytes()[..]].concat();
             Ready::new(&folder, &program, &key, &files).has_seed(&head)
         };
-        let current = found(super::super::pack::r7_identity());
+        // The audit process does not set the game's global Card. Validate
+        // the actual adapter, driver and runtime before using its variant key.
+        let gpu = Gpu::get().expect("D3D12 device for the offline cache audit");
+        let actual = compiled::card(&gpu.device).expect("current adapter and runtime");
+        assert_eq!(head, actual, "disk inventory does not match the test device");
+        let vendor = u32::from_le_bytes(actual[8..12].try_into().unwrap());
+        let target = super::super::pack::r7::audit_identity(vendor);
+        let current = found(target);
+        println!("v2.5 standalone adapter vendor={vendor:04x} native_variants={}", target != 0);
         let previous = super::super::pack::r7::previous_seeds().any(found);
         println!("v1.2 matching full inventory: current={current} previous={previous} legacy={legacy}");
         assert!(current || previous || legacy, "no matching inventory and Windows place for play");
