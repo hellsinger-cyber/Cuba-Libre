@@ -40,6 +40,8 @@ pub(super) struct Turns {
     pages: Vec<u32>,
     used: AtomicU32,
     written: AtomicU32,
+    // Recorded only by the pool scan. No work on the per-draw lookup path.
+    menu_write: AtomicU32,
 }
 
 impl Turns {
@@ -119,6 +121,15 @@ const MAP_LIMIT: u64 = 320 << 20;
 const MAP_RESERVE: u64 = 320 << 20;
 const MAP_RECOVERY: u32 = 16;
 const MAP_IDLE: u32 = 3;
+// In the v2.6.0 trace, the input layer left the map 2–3.4 s before
+// gameplay resumed. At 30 Hz a scan spans at least 12 frames. Follow the
+// handoff briefly, only for targets witnessed in this very visit.
+const MAP_HANDOFF: u32 = 8;
+
+fn map_handoff() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CUBA_V27_MAP").is_ok_and(|v| v.trim() == "0"))
+}
 
 fn map_policy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -163,13 +174,21 @@ impl Visit {
             && written > self.open && written <= used && used < self.close
             && now.saturating_sub(used) >= MAP_IDLE
     }
+
+    fn handoff(self, now: u32, used: u32, written: u32, witnessed: u32) -> bool {
+        self.open != 0 && self.close > self.open && now.saturating_sub(self.close) <= MAP_RECOVERY
+            && witnessed > self.open && witnessed < self.close && witnessed <= written && written <= used
+            && used >= self.close && used - self.close <= MAP_HANDOFF
+            && now.saturating_sub(used) >= MAP_IDLE
+    }
 }
 
 pub(super) struct Pick {
     pub(super) index: usize,
     // Early candidates must still have the exact same last use under
     // the object table write lock. Normal retirements keep their old test.
-    early_use: Option<u32>,
+    early_use: Option<(u32, u32)>,
+    pub(super) handoff: bool,
 }
 
 impl Pick {
@@ -179,7 +198,7 @@ impl Pick {
 
     pub(super) fn valid(&self, books: &Books, turns: &Turns, left: Left, small: bool) -> bool {
         match self.early_use {
-            Some(used) => turns.used.load(Relaxed) == used,
+            Some((used, written)) => turns.used.load(Relaxed) == used && turns.written.load(Relaxed) == written,
             None => books.still_for(turns, left, small),
         }
     }
@@ -192,6 +211,7 @@ struct Found {
     bytes: u64,
     resting: u64,
     deferred: u64,
+    handoff_blocked: u64,
 }
 
 struct Looked {
@@ -291,13 +311,19 @@ impl Books {
             let phase = if visit.close == 0 { "open" } else { "return" };
             let age = now - visit.close.max(visit.open);
             let memory = card::memory().map(card::memory_line).unwrap_or_default();
-            let held = lock(&self.looked).found.deferred >> 20;
-            tracing::info!("Cuba Libre 2.1.1 map {phase}+{age}: deferred={held} MiB, pressure={left:?}, {memory}, {}", self.line());
+            let found = lock(&self.looked).found;
+            let held = found.deferred >> 20;
+            tracing::info!("Cuba Libre 2.1.1 map {phase}+{age}: deferred={held} MiB, pressure={left:?}, {memory}, {} v27_map={} v27_map_no_alias_bytes={}", self.line(), u8::from(map_handoff()), found.handoff_blocked);
         }
         picked
     }
 
     fn select<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool, visit: Visit, protect: bool) -> Vec<Pick> {
+        let track = small && visit.open != 0 && map_handoff();
+        self.select_pool(all, left, small, visit, protect, track)
+    }
+
+    fn select_pool<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool, visit: Visit, protect: bool, track: bool) -> Vec<Pick> {
         let grace = first_rest(small, left);
         let now = self.now.fetch_add(1, Relaxed);
         let all: Vec<_> = all.collect();
@@ -305,13 +331,16 @@ impl Books {
         let mut last = vec![0u32; memory::pool_pages_most() + 1];
         for (_, turns, _) in &all {
             let written = turns.written.load(Relaxed);
+            if track && visit.close == 0 && written > visit.open && written <= now {
+                Turns::note(&turns.menu_write, written);
+            }
             for &page in &turns.pages {
                 last[page as usize] = last[page as usize].max(written);
             }
         }
         let came = lock(&self.came);
         let mut found = Found { count: all.len(), ..Default::default() };
-        let mut may: Vec<(u32, u64, usize, Option<u32>)> = Vec::new();
+        let mut may = Vec::new();
         for (n, (object, turns, bytes)) in all.iter().enumerate() {
             found.bytes += bytes;
             let used = turns.used.load(Relaxed);
@@ -319,23 +348,26 @@ impl Books {
             let back = came.get(object).map_or(0, |c| c.back);
             let idle = if back == 0 { grace } else { needed(back) };
             let normal = now.saturating_sub(used) >= idle;
-            let early = !normal && left != Left::Enough && (back == 0 || left == Left::Little)
-                && visit.reclaim(now, used, turns.written.load(Relaxed));
+            let written = turns.written.load(Relaxed);
+            let can_hurry = !normal && left != Left::Enough && (back == 0 || left == Left::Little);
+            let handoff = track && can_hurry && visit.handoff(now, used, written, turns.menu_write.load(Relaxed));
+            let early = handoff || (can_hurry && visit.reclaim(now, used, written));
             if !normal && !early {
                 continue;
             }
             let after = if early { visit.close } else { 0 };
             if !turns.pages.iter().any(|&page| {
                 let latest = last[page as usize];
-                latest > used.saturating_add(1) && latest > after
+                latest > used.saturating_add(1) && latest > after && (!handoff || latest <= now)
             }) {
+                if handoff { found.handoff_blocked += bytes; }
                 continue;
             }
             found.resting += bytes;
             if protect && back == 0 && visit.recent(used) && *bytes <= MAP_LIMIT - found.deferred {
                 found.deferred += bytes;
             } else if left == Left::Little || back == 0 {
-                may.push((back, *bytes, n, early.then_some(used)));
+                may.push((back, *bytes, n, early.then_some((used, written))));
             }
         }
         drop(came);
@@ -346,12 +378,24 @@ impl Books {
         // Those that came back least often first, and of them the largest.
         may.sort_unstable_by_key(|&(back, bytes, n, _)| (back, std::cmp::Reverse(bytes), n));
         let mut sum = 0;
-        let fits = |&(_, bytes, _, _): &(u32, u64, usize, Option<u32>)| {
+        let fits = |&(_, bytes, _, _): &(u32, u64, usize, Option<(u32, u32)>)| {
             let fits = sum == 0 || sum + bytes <= MOST_BYTES;
             sum += if fits { bytes } else { 0 };
             fits
         };
-        may.into_iter().filter(fits).take(MOST).map(|(_, _, index, early_use)| Pick { index, early_use }).collect()
+        let picks: Vec<_> = may.into_iter().filter(fits).take(MOST).map(|(_, _, index, early_use)| Pick {
+            index, early_use, handoff: track && visit.close != 0 && early_use.is_some_and(|(u, _)| u >= visit.close),
+        }).collect();
+        if track && visit.close != 0 {
+            // Selection only. textures::let_rest verifies identity and turns
+            // under the write lock and reports actual retirement separately.
+            let picked: u64 = picks.iter().filter(|p| p.handoff)
+                .map(|p| all[p.index].2).sum();
+            if picked != 0 {
+                tracing::info!("Cuba Libre 2.7 map handoff v27_map_selected_bytes={picked} v27_map_scan={}", now.saturating_sub(visit.close));
+            }
+        }
+        picks
     }
 
     /// Whether one that was to go in the last look was not used since. (Asked while nobody can come for it.)

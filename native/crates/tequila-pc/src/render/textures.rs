@@ -1168,6 +1168,7 @@ impl Textures {
         }
         let mut went = Vec::new();
         let mut early_bytes = 0u64;
+        let mut handoff_bytes = 0u64;
         {
             let mut books = self.by_object.write().unwrap_or_else(|e| e.into_inner());
             for pick in these {
@@ -1176,6 +1177,7 @@ impl Textures {
                 if books.get(object).is_some_and(|b| b.id == t.id) && pick.valid(&self.rest, &t.turns, left, small) {
                     if pick.early() {
                         early_bytes += t.held_bytes();
+                        if pick.handoff { handoff_bytes += t.held_bytes(); }
                     }
                     went.extend(books.remove(object));
                     self.rest.went(*object, t.held_bytes());
@@ -1184,7 +1186,7 @@ impl Textures {
         }
         drop(all);
         if early_bytes != 0 {
-            tracing::info!("Cuba Libre 2.1.1 map recovery: {} KiB queued for normal retirement", early_bytes >> 10);
+            tracing::info!("Cuba Libre 2.1.1 map recovery: {} KiB queued for normal retirement v27_map_queued_bytes={handoff_bytes}", early_bytes >> 10);
         }
         if let Some(tell) = self.rests.get() {
             tell(&went.iter().map(|t| t.id).collect());

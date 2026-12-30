@@ -1,6 +1,67 @@
 // Compiled in rest::tests. The units are actual pool scans, not displayed
 // frames. These tests exercise the production selector, without a live game.
 #[test]
+fn v27_map_last_menu_pass_survives_until_an_ordered_writer_and_rechecks_both_stamps() {
+    let b = Books::default();
+    let [ui, world, new, separate] = [1, 1, 1, 2].map(|p| Turns::of(vec![p]));
+    let all = [(1, &ui, 64*MIB), (2, &world, MIB), (3, &new, MIB), (4, &separate, 32*MIB)];
+    let open = Visit { open: 10, ..Default::default() };
+    let closed = Visit { close: 20, ..open };
+    b.now.store(19, Relaxed);
+    ui.written(19);
+    separate.written(19);
+    assert!(b.select_pool(all.iter().copied(), Enough, true, open, false, true).is_empty());
+    // The final menu pass crosses the input switch. The new world target
+    // has no record of an earlier write inside this visit.
+    for t in [&ui, &new, &separate] { t.written(23); }
+    b.now.store(26, Relaxed);
+    world.written(24);
+    assert!(b.select_pool(all.iter().copied(), Little, true, closed, false, true).is_empty());
+    assert_eq!(lock(&b.looked).found.handoff_blocked, 96*MIB);
+    world.written(27);
+    assert!(b.select_pool(all.iter().copied(), Little, true, closed, false, false).is_empty());
+    assert!(b.select_pool(all.iter().copied(), Enough, true, closed, false, true).is_empty());
+    let picks = b.select_pool(all.iter().copied(), Short, true, closed, false, true);
+    assert_eq!(picks.len(), 1);
+    assert_eq!(picks[0].index, 0);
+    assert!(picks[0].handoff);
+    assert!(picks[0].early() && picks[0].valid(&b, &ui, Short, true));
+    ui.used(b.now());
+    assert!(!picks[0].valid(&b, &ui, Short, true));
+    ui.used.store(23, Relaxed);
+    ui.written.store(24, Relaxed);
+    assert!(!picks[0].valid(&b, &ui, Short, true));
+}
+
+#[test]
+fn v27_map_handoff_excludes_older_visits_and_bounds_recreation() {
+    let visit = Visit { open: 14, close: 20, since: None };
+    assert!(!visit.handoff(23, 20, 20, 13));
+    assert!(!visit.handoff(23, 20, 20, 14));
+    assert!(!visit.handoff(23, 20, 20, 20));
+    assert!(!visit.handoff(22, 20, 19, 19));
+    assert!(visit.handoff(23, 20, 19, 19));
+    assert!(visit.handoff(31, 28, 28, 19));
+    assert!(!visit.handoff(32, 29, 29, 19));
+    assert!(!visit.handoff(37, 28, 28, 19));
+    let b = Books::default();
+    let [a, c, world] = [1, 1, 1].map(|p| Turns::of(vec![p]));
+    let all = [(1, &a, 95*MIB), (2, &c, 95*MIB), (3, &world, MIB)];
+    for &(id, t, bytes) in &all[..2] {
+        b.went(id, bytes);
+        b.made(id, bytes);
+        t.menu_write.store(19, Relaxed);
+        t.written(20);
+    }
+    world.written(23);
+    b.now.store(23, Relaxed);
+    assert!(b.select_pool(all.iter().copied(), Short, true, visit, false, true).is_empty());
+    let picks = b.select_pool(all.iter().copied(), Little, true, visit, false, true);
+    assert_eq!(picks.len(), 1);
+    assert!(picks[0].early());
+}
+
+#[test]
 fn v211_short_visit_and_reopen_stay_bounded() {
     let at = Instant::now();
     let mut visit = Visit::default();
@@ -96,6 +157,7 @@ fn v211_recovery_requires_overwrite_and_rechecks_after_racing_use() {
     assert_eq!(picks.len(), 1);
     let p = &picks[0];
     assert!(p.early() && p.index == 0 && p.valid(&books, &ui, Short, true));
+    assert!(!p.handoff);
     ui.used(books.now());
     assert!(!p.valid(&books, &ui, Short, true));
 }
