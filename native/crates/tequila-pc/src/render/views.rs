@@ -553,7 +553,7 @@ impl Views {
         } else {
             tracing::info!("Cuba Libre v1.1: local RT light views enabled={rt_lights}, original quality limits retained");
         }
-        let copies = space.near(COPIES)?;
+        let copies = space.near_constant_backup(COPIES)?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
