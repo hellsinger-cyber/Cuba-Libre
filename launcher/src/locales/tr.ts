@@ -4,7 +4,7 @@ export default {
   "Keeps fine ripples and reduces smearing when a reflection moves. Applies at launch.": "Suyun ince dalgalarını korur ve hareketli yansımalardaki bulanıklığı azaltır. Oyun açıldığında uygulanır.",
   "Rain Fidelity": "Yağmur kalitesi",
   "Boosts rain during showers and fades the boost as skies clear. Daylight edges also softens spray speckles. Applies at launch.": "Sağanakta yağmuru belirginleştirir, hava açıldıkça etkiyi azaltır. Daylight edges ile su sıçramalarındaki pütürleri de yumuşatır. Oyun açıldığında uygulanır.",
-  "Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Ultra Quality and HDR RCAS at 1080p or 1440p.": "Basamaklı kenarlarda ve küçük beneklerde ek keskinliği azaltır. 1080p veya 1440p için Smooth veya High, DLSS Ultra Quality ve HDR RCAS gerekir.",
+  "Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Quality or Ultra Quality, and HDR RCAS at 1080p or 1440p.": "Basamaklı kenarlarda ve küçük beneklerde ek keskinliği azaltır. 1080p veya 1440p için Smooth veya High, DLSS Quality veya Ultra Quality ve HDR RCAS gerekir.",
   "Launcher and core builds differ. Shader preparation may fail.": "Başlatıcı ve çekirdek farklı derlemelerden. Shader hazırlığı başarısız olabilir.",
   "No matching bundled vodka.exe found.": "Pakette eşleşen bir vodka.exe bulunamadı.",
   "Use bundled vodka.exe": "Paketteki vodka.exe dosyasını kullan",

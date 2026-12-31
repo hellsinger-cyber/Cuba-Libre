@@ -387,7 +387,7 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
-  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v3.0.0 uses the Native PC renderer.' }
+  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v3.1.0 uses the Native PC renderer.' }
   // (First: with the native engine nothing else brings such a row to life.)
   if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
 
@@ -1591,7 +1591,7 @@ function renderQuickGraphicsInner(): string {
   const mfg = fg === '3x' || fg === '4x' ? nativeMfg() : undefined
 
   const lighting = native && (config.launch.privateLight ?? 'smooth') !== 'r15'
-  const dayEligible = lighting && up === 'dlss' && settingValue('upscaler_mode') === 'ultra quality' &&
+  const dayEligible = lighting && up === 'dlss' && ['quality', 'ultra quality'].includes(settingValue('upscaler_mode')) &&
     ['1920x1080', '2560x1440'].includes(config.launch.resolution)
   const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections', label: string, hint: string, ready: boolean) => {
     const on = config.launch[key] ?? (key !== 'distanceShadows')
@@ -1689,7 +1689,7 @@ function renderQuickGraphicsInner(): string {
         'Smooth protects dark edges and highlights. High also raises eligible lighting and shadow defaults. Applies at launch.',
         renderSegmentedHtml('option', 'privateLight', config.launch.privateLight ?? 'smooth', [
           { value: 'r15', label: 'Original', title: 'Original lighting without the Smooth or High adjustments' },
-          { value: 'smooth', label: 'Smooth', title: 'Guarded HDR sharpening for compatible DLSS Ultra Quality modes' },
+          { value: 'smooth', label: 'Smooth', title: 'Guarded HDR sharpening for DLSS Quality and Ultra Quality with Daylight edges' },
           { value: 'high', label: 'High', title: 'Also raise default lighting, local and soft shadows. May cost GPU time and VRAM.' },
         ], !native),
       )}
@@ -1706,7 +1706,7 @@ function renderQuickGraphicsInner(): string {
       ${visualSwitch('paintReflections', 'Car paint reflections',
         'Spreads reflection samples over eight frames on dry car paint. Native NVIDIA hardware RT. Applies at launch.', native)}
       ${visualSwitch('daylightEdges', 'Daylight edges',
-        'Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Ultra Quality and HDR RCAS at 1080p or 1440p.', dayEligible)}
+        'Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Quality or Ultra Quality, and HDR RCAS at 1080p or 1440p.', dayEligible)}
       ${visualSwitch('distanceShadows', 'Sun shadow distance (test)',
         'Tightens mid-distance filtering with Smooth or High. May harden shadow edges. Applies at launch.', lighting)}
       <div class="quick-item">
@@ -5954,7 +5954,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v3.0.0 · Stability</span>
+                    <span class="cuba-edition" data-no-i18n>v3.1.0 · Stability</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
