@@ -790,11 +790,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S defaults to Quality, Series X to Quality. DLSS Quality+ uses 1360x768 at 1920x1080. Series S DLAA is experimental up to 2560x1440.",
         target: Target::UpscalerScale,
         choices: TitleChoices::Fixed(&[
             c("native", 1.0),
             c("ultra quality", 0.77),
+            c("quality+", 0.71),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -1380,6 +1381,7 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+        assert!(mode.choices.iter().any(|c| c.text == "quality+" && c.value == 0.71));
         assert!(mode.choices.iter().any(|c| c.text == "performance" && c.value == 0.5));
     }
 

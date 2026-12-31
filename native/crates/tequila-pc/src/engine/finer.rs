@@ -8,7 +8,7 @@
 //! And from 28 m/s on (about 100 km/h) it holds back every texture that would get finer: things of less than 7 m stay at their coarsest, the rest
 //! at the second or third count of levels. The comparison for that ([`SPEED`]) reads a number of ours, too: the engine's own, or one nobody reaches.
 //! (What else goes by that speed, the order things are loaded in among it, reads the engine's as before.)
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 
 /// `vmovss xmm0, [1.0]` in what the engine does once a frame for its scales, the only place that takes this 1 for the textures.
 const SCALE: usize = 0xB1_8F8C;
@@ -23,15 +23,35 @@ const NOBODY_S: f32 = 1.0e9;
 /// One level finer has twice the texels in each direction. (More would ask four times and more of the memory of cards that draw little for want of it.)
 const MOST: f32 = 2.0;
 
-static WANTED: AtomicBool = AtomicBool::new(false);
+const DEFAULT: u8 = 0;
+const ORIGINAL: u8 = 1;
+const FINER: u8 = 2;
+static WANTED: AtomicU8 = AtomicU8::new(DEFAULT);
+static GATE: AtomicU8 = AtomicU8::new(0);
+
+/// Granted cutoff class, never the player's actual speed. 0 = title, 1/2 = adaptive,
+/// 3 = explicit Sharper textures. Report in the normal once-per-second trace.
+pub(crate) fn active_gate() -> u8 {
+    GATE.load(Relaxed)
+}
 /// The number in the 1's place, the one in the speed's, and the engine's speed, as addresses (0: the code is another).
 static OURS: AtomicUsize = AtomicUsize::new(0);
 static FROM: AtomicUsize = AtomicUsize::new(0);
 static ITS: AtomicUsize = AtomicUsize::new(0);
 
 /// From the next frame on.
-pub fn want(on: bool) {
-    WANTED.store(on, Relaxed);
+pub fn want(on: Option<bool>) {
+    WANTED.store(match on { Some(true) => FINER, Some(false) => ORIGINAL, None => DEFAULT }, Relaxed);
+}
+
+// Use the existing speed input only. Never lower the engine's own threshold,
+// never change other speed-dependent streaming priorities, and retain the
+// exact original float bits if the value cannot be interpreted safely.
+fn speed_gate(original: u32, mode: u8, level: u8) -> (u32, u8) {
+    if mode == FINER { return (NOBODY_S.to_bits(), 3); }
+    let speed = f32::from_bits(original);
+    let at = match level { 1 => 44.0_f32, 2 => 56.0, _ => return (original, 0) };
+    if mode == DEFAULT && speed > 0.0 && speed < at { (at.to_bits(), level) } else { (original, 0) }
 }
 
 /// The number for so large a part of the screen's width that is drawn.
@@ -41,7 +61,8 @@ fn scale(part: Option<f32>) -> f32 {
 
 /// Once a frame, on the thread that looks after the engine's settings.
 pub(crate) fn frame() {
-    let on = WANTED.load(Relaxed);
+    let mode = WANTED.load(Relaxed);
+    let on = mode == FINER;
     let [ours, from, its] = [&OURS, &FROM, &ITS].map(|a| a.load(Acquire));
     if ours == 0 || from == 0 || its == 0 {
         return;
@@ -50,12 +71,21 @@ pub(crate) fn frame() {
     let [ours, from, its] = [ours, from, its].map(|at| unsafe { &*(at as *const AtomicU32) });
     let new = scale(on.then(crate::render::upscaler::streaming_part));
     let was = f32::from_bits(ours.swap(new.to_bits(), Relaxed));
-    from.store(if on { NOBODY_S.to_bits() } else { its.load(Relaxed) }, Relaxed);
+    static ROAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let automatic = mode == DEFAULT && *ROAD.get_or_init(|| {
+        let enabled = !std::env::var("CUBA_V33_ROAD").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0"|"off"|"no"|"false"));
+        tracing::info!("Cuba Libre 3.3 automatic texture speed cutoff enabled={enabled}");
+        enabled
+    });
+    let level = if automatic { crate::render::road_level() } else { 0 };
+    let (threshold, gate) = speed_gate(its.load(Relaxed), mode, level);
+    from.store(threshold, Relaxed);
+    GATE.store(gate, Relaxed);
     static WAS: AtomicBool = AtomicBool::new(false);
     if WAS.swap(on, Relaxed) != on || was != new {
         tracing::info!(
             "the engine: textures are loaded for a picture {new:.2} times as wide as the one it draws, and {} at speed",
-            if on { "not held back" } else { "held back" }
+            if on { "not held back" } else if automatic { "adaptive" } else { "held back" }
         );
     }
 }
@@ -103,6 +133,21 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v33_speed_override_respects_existing_values_and_explicit_choices() {
+        let normal = 28_f32.to_bits();
+        assert_eq!(speed_gate(normal, DEFAULT, 0), (normal, 0));
+        assert_eq!(speed_gate(normal, DEFAULT, 1), (44_f32.to_bits(), 1));
+        assert_eq!(speed_gate(normal, DEFAULT, 2), (56_f32.to_bits(), 2));
+        for level in 0..=3 {
+            for v in [0_f32, -1.0, 60.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(speed_gate(v.to_bits(), DEFAULT, level), (v.to_bits(), 0));
+            }
+            assert_eq!(speed_gate(normal, ORIGINAL, level), (normal, 0));
+            assert_eq!(speed_gate(normal, FINER, level), (NOBODY_S.to_bits(), 3));
+        }
+    }
 
     #[test]
     fn as_much_finer_as_the_screen_is_larger_and_never_more_than_a_level() {

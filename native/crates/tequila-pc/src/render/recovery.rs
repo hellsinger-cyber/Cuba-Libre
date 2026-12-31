@@ -75,6 +75,7 @@ impl Slice {
             let _ = write!(line, " sum_{name}_us={}", t[kind as usize] / 1000);
         }
         super::governor::trace(&mut line);
+        if let Some(clock) = super::clock::running() { clock.trace(&mut line); }
         super::files_card::trace(&mut line);
         super::hooks::trace_resources(&mut line);
         tracing::info!("Cuba Libre 2.7{line}");

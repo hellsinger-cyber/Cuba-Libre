@@ -545,6 +545,10 @@ pub(crate) struct Counts {
     pub(crate) with_others: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
+    pub(crate) v32_piece_calls: AtomicU64,
+    pub(crate) v32_piece_bytes: AtomicU64,
+    pub(crate) v32_piece_us: AtomicU64,
+    pub(crate) v32_piece_failed: AtomicU64,
     /// Granules with a second address now, and constants that got none.
     pub(crate) second: AtomicU64,
     pub(crate) no_second: AtomicU64,
@@ -1182,8 +1186,16 @@ impl Space {
             Some(pieces::Piece { from, to, heap: Some(heap) }) => {
                 // (It was opened when it was new, and let go until somebody wants to see it.)
                 let its = heap.cast::<ID3D12Pageable>().map_err(err("a heap that comes and goes"))?;
+                let began = Instant::now();
                 // SAFETY: a heap over memory that stays.
-                unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
+                let made = unsafe { device.MakeResident(&[Some(its)]) };
+                // Explicit requests for imported heaps, including failures.
+                // WDDM may page other allocations in or out independently.
+                self.counts.v32_piece_calls.fetch_add(1, Relaxed);
+                self.counts.v32_piece_bytes.fetch_add((to - from) as u64, Relaxed);
+                self.counts.v32_piece_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                if made.is_err() { self.counts.v32_piece_failed.fetch_add(1, Relaxed); }
+                made.map_err(err("memory of the title's in reach of the card"))?;
                 (from as u64, to as u64, Ok(heap))
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).

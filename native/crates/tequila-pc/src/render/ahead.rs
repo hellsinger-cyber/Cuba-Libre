@@ -113,7 +113,7 @@ pub(super) fn prioritize(before: &mut [Wanted], room: usize, order: &str) -> usi
 // each). A mesh/pixel pair is not sufficient: two have three render variants.
 // The first stage id only avoids serializing the rest of the catalog on startup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21, Cuba24, Cuba25, Cuba29 }
+pub(super) enum WarmSet { R11, R12, R13, R14, R16, R18, R19, R21, Cuba11, Cuba16, Cuba18, Cuba20, Cuba21, Cuba24, Cuba25, Cuba29, Cuba34 }
 
 impl WarmSet {
     pub(super) fn targets(self) -> &'static [(u64, Name)] {
@@ -133,7 +133,8 @@ impl WarmSet {
             Self::Cuba21 => &SLOW[..105],
             Self::Cuba24 => &SLOW[..121],
             Self::Cuba25 => &SLOW[..137],
-            Self::Cuba29 => &SLOW,
+            Self::Cuba29 => &SLOW[..139],
+            Self::Cuba34 => &SLOW,
         }
     }
 
@@ -141,15 +142,15 @@ impl WarmSet {
     // A hit in local history must not pre-empt one found later in the catalog.
     fn within(self, room: usize) -> &'static [(u64, Name)] {
         match self {
-            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 | Self::Cuba29 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
-            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 | Self::Cuba29 => &SLOW[..room.min(self.targets().len())],
+            Self::Cuba11 | Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 | Self::Cuba29 | Self::Cuba34 if room < Self::Cuba11.targets().len() => Self::R21.targets(),
+            Self::Cuba16 | Self::Cuba18 | Self::Cuba20 | Self::Cuba21 | Self::Cuba24 | Self::Cuba25 | Self::Cuba29 | Self::Cuba34 => &SLOW[..room.min(self.targets().len())],
             _ => self.targets(),
         }
     }
 }
 
 const QUAD_DRAW: (u64, Name) = (0x9f8bed86647076d8, 0x710cf35003464fae3c10864b715ac653);
-const SLOW: [(u64, Name); 139] = [
+const SLOW: [(u64, Name); 145] = [
     (0x177fdca597643074, 0xf4d8d837caacd5075a46e418e552e8bd),
     (0xc31b9984b7fa1ab1, 0xb72c12bba2c4e0a5fd4357c66debff09),
     (0x8ad7dd4e65fd5d29, 0xb96b8929c9778be9c574da9aeddc7aec),
@@ -324,7 +325,20 @@ const SLOW: [(u64, Name); 139] = [
     // v2.8.0, 2026-12-30. Two on-demand disk hits, exact non-quad states.
     (0xf851519164999225, 0xc78708549fdc1337d5f20bd2aa2546ba), // XeSS 2x, 1441 ms
     (0xb1a6d299fd26d0e6, 0x0f5610cc4c0d60e5ca84a50a19b8b78c), // DLSS 3x, 70 ms
+    // v3.3.0, 2026-12-31. 1080p Ultra Quality on-demand disk hits >= 100 ms.
+    // Prioritize the DLSS 3x run, then the same render size with XeSS 2x.
+    (0x03a6902021445c34, 0xdb8feab400a11a2736368216e04c8edd), // DLSS 3x, 114 ms
+    (0xd2d2ccc61da788e8, 0xb37bd4512982214e5dce82a1bcedc2eb), // DLSS 3x, 784 ms
+    (0x32933dffdd6491af, 0xd1e46079d30298180a571bbd0e6c9437), // DLSS 3x, 248 ms
+    (0x74c16f4cb570317f, 0xd822b4f411e169ba34e247e50d36d876), // XeSS 2x, 375 ms
+    (0x790fa672b8b39657, 0x065e73987e0c1f22ddd560ddd5e790f3), // XeSS 2x, 441 ms
+    (0x303fb5f0bcdd4ced, 0x7e9a8483f8b52c34c4bd1c6206d2b34e), // XeSS 2x, 1252 ms
 ];
+
+pub(super) fn v34_selected(protected: &[Wanted]) -> usize {
+    let extra = &WarmSet::Cuba34.targets()[WarmSet::Cuba29.targets().len()..];
+    protected.iter().filter(|(p, q)| !*q && slow_slot(p, extra).is_some()).count()
+}
 
 pub(super) fn v29_selected(protected: &[Wanted]) -> usize {
     let extra = &WarmSet::Cuba29.targets()[WarmSet::Cuba25.targets().len()..];
@@ -430,6 +444,75 @@ pub(super) fn frequent_tail(
         if added == 8 { break }
     }
     (batch, added)
+}
+
+// v3.4 on-demand driver restores, 2026-12-31. The mesh is a cheap prefilter.
+// The full draw ID includes the complete state and the quad mask. Several
+// variants of the last mesh/pixel pair occur in the same local history.
+const V35_WAITS: [(u64, bool, Name); 6] = [
+    (0x7ab8fb691d6a231a, false, 0x32a0926ed7dbc98637da40c574d105f7), // 1440p Ultra Quality, 249 ms
+    (0x05bd41d23d7920fc, false, 0xb42374bf9ddb492c58063482bdff3c90), // 1440p Ultra Quality, 98 ms
+    (0x65e8ab099ad346d3, false, 0xdc4c7ce9a55293f88e132978eaa4cf56), // 1440p Ultra Quality, 82 ms
+    (0x1e9242f0b74efe7d, false, 0x9025b942e6281b30baa6e0061013ebb4), // 1080p Native, 139 ms
+    (0x1e9242f0b74efe7d, true, 0x1a2422df137c32c14ceda9d8655b3a07), // 1080p Native, 138 ms
+    (0x89779a5d4ac26faa, false, 0xe67db1fd01c7f33f2b2c5eb161198819), // 1080p Native, 107 ms
+];
+
+/// Preserve the protected prefix and all local descriptions. Do not fetch
+/// missing descriptions from another catalog or promote uncached variants.
+pub(super) fn v35_promote(
+    local: &mut [Wanted], mut cached: impl FnMut(&Pipeline, bool) -> bool,
+) -> usize {
+    let mut front = 0;
+    for (mesh, quad, id) in V35_WAITS {
+        if let Some(i) = local[front..].iter().position(|(p, q)| {
+            *q == quad && p.mesh == Some(mesh) && name_of(p, quad) == id && cached(p, quad)
+        }) {
+            local[front..=front + i].rotate_right(1);
+            front += 1;
+        }
+    }
+    front
+}
+
+// v3.6, frame 18198: one 989 ms draw wait among four newly seen
+// descriptions. Do not warm the other three just because they were new.
+// The existing disk probe resolves the adapter-specific recipe independently
+// of the draw ID. Never synthesize an entry or start a second restore.
+pub(super) const V37_DRAW: Name = 0x28689539bf92b82128491fa6bb3c5bab;
+
+/// Return the old one-based rank (zero if absent) and count admitted.
+/// Only reorder history after the earlier version's protected prefix.
+pub(super) fn v37_promote(
+    local: &mut [Wanted], prefix: usize, room: usize, cached: impl FnOnce(&Pipeline, bool) -> bool,
+) -> (usize, usize) {
+    if prefix >= room.min(local.len()) { return (0, 0) }
+    let Some(offset) = local[prefix..].iter().position(|(p, q)| {
+        !*q && p.mesh == Some(0xf46f46aac4e16157) && p.pixel == Some(0x407b96a376ce4acb)
+            && name_of(p, *q) == V37_DRAW
+    }) else { return (0, 0) };
+    let i = prefix + offset;
+    if !cached(&local[i].0, local[i].1) { return (i + 1, 0) }
+    local[prefix..=i].rotate_right(1);
+    (i + 1, 1)
+}
+
+/// The ordered local history is unique. The old frequent tail substituted up
+/// to eight locals, so include those displaced entries before the overflow.
+/// Never broaden the OFTEN list or change the history passed to preparation.
+pub(super) fn v35_extension(
+    local: &[Wanted], tail: &[Wanted], limit: usize, mut cached: impl FnMut(&Pipeline, bool) -> bool,
+) -> (Vec<Wanted>, usize) {
+    let (original, overflow) = local.split_at(tail.len());
+    let used: HashSet<_> = tail.iter().map(|(p, q)| name_of(p, *q)).collect();
+    let displaced = original.iter().filter(|(p, q)| !used.contains(&name_of(p, *q)));
+    let mut missed = 0;
+    let extra = displaced.chain(overflow).take(limit).filter(|(p, q)| {
+        let hit = cached(p, *q);
+        if !hit { missed += 1; }
+        hit
+    }).cloned().collect();
+    (extra, missed)
 }
 
 #[cfg(test)]
@@ -722,6 +805,107 @@ mod tests {
         assert_eq!(all.len(), 88);
         assert_eq!(all[87], (0xe438d56caeed2092, 0xd4ac0e33bd944acf5f58f1a6a864b885));
         assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+    }
+
+    #[test]
+    fn v37_partial_or_masked_identity_never_probes_disk() {
+        let mut p = of(&pair(1, 2));
+        p.vertex = None;
+        p.mesh = Some(0xf46f46aac4e16157);
+        p.pixel = Some(0x407b96a376ce4acb);
+        let mut history = vec![(Pipeline::compute(9, 0), false), (p.clone(), true), (p, false)];
+        let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let original = ids(&history);
+        for (prefix, room) in [(0, 1), (1, 1), (1, 3), (3, 5)] {
+            assert_eq!(v37_promote(&mut history, prefix, room, |_, _| panic!("unmatched state")), (0, 0));
+            assert_eq!(ids(&history), original);
+        }
+    }
+
+    #[test]
+    fn v35_extend_only_cached_displaced_and_overflow_states() {
+        let draw = |h| (Pipeline::compute(h, 0), false);
+        let history: Vec<_> = (1..=7).map(draw).collect();
+        let tail = [draw(1), draw(8), draw(3), draw(9)];
+        let mut probes = Vec::new();
+        let (extra, missed) = v35_extension(&history, &tail, 4, |p, _| {
+            probes.push(p.compute.unwrap());
+            p.compute != Some(4)
+        });
+        assert_eq!(probes, [2, 4, 5, 6]);
+        assert_eq!(missed, 1);
+        assert_eq!(extra.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>(), [2, 5, 6]);
+        assert!(v35_extension(&history, &tail, 0, |_, _| panic!()).0.is_empty());
+    }
+
+    #[test]
+    fn v35_mesh_and_mask_alone_do_not_earn_priority() {
+        let mut local = Vec::new();
+        for (mesh, quad, _) in V35_WAITS {
+            let mut p = of(&pair(1, 2));
+            p.vertex = None;
+            p.mesh = Some(mesh);
+            local.push((p, quad));
+        }
+        let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let original = ids(&local);
+        assert_eq!(v35_promote(&mut local, |_, _| panic!("unmatched state")), 0);
+        assert_eq!(ids(&local), original);
+    }
+
+    #[test]
+    #[ignore = "read-only check of the v3.4 local history under TEQUILA_TEST_R7"]
+    fn v35_real_history_variants() {
+        let root = std::path::PathBuf::from(std::env::var_os("TEQUILA_TEST_R7").unwrap());
+        let mut local = read_history(&root.join("Profile/cache/pipelines/pc"));
+        let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let original = ids(&local);
+        assert_eq!(v35_promote(&mut local, |_, _| false), 0);
+        assert_eq!(ids(&local), original);
+        let hits = v35_promote(&mut local, |_, _| true);
+        let expected = V35_WAITS.map(|(_, _, id)| id);
+        println!("v35_history={} matched={hits} prior={:?}", original.len(),
+            expected.map(|id| original.iter().position(|&n| n == id).map(|i| i + 1)));
+        assert_eq!(ids(&local[..hits]), expected);
+        assert_eq!(ids(&local[hits..]), original.into_iter().filter(|n| !expected.contains(n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn v34_six_draws_use_only_slots_after_the_previous_139() {
+        let old = WarmSet::Cuba29.targets();
+        let all = WarmSet::Cuba34.targets();
+        assert_eq!(old.len(), 139);
+        assert_eq!(all.len(), old.len() + 6);
+        assert_eq!(&all[..old.len()], old);
+        assert_eq!(all.iter().map(|&(_, id)| id).collect::<HashSet<_>>().len(), all.len());
+        for room in 0..=old.len() {
+            assert_eq!(WarmSet::Cuba34.within(room), WarmSet::Cuba29.within(room));
+        }
+        for room in old.len()..=all.len() {
+            assert_eq!(WarmSet::Cuba34.within(room), &all[..room]);
+        }
+        assert_eq!(WarmSet::Cuba34.within(6144), all);
+    }
+
+    #[test]
+    fn v34_same_programs_different_state_do_not_probe_disk() {
+        for (mesh, pixel) in [
+            (0x03a6902021445c34, 0x61ffe2ea2b3f5dc9),
+            (0xd2d2ccc61da788e8, 0xdba0fdf678e23878),
+            (0x32933dffdd6491af, 0xc285e7ce025594ed),
+            (0x74c16f4cb570317f, 0x18ab551e9fb6568d),
+            (0x790fa672b8b39657, 0x2a37a441e400548e),
+            (0x303fb5f0bcdd4ced, 0x30196e65bb85355c),
+        ] {
+            let mut p = of(&pair(1, pixel));
+            p.vertex = None;
+            p.mesh = Some(mesh);
+            let mut local = vec![(p.clone(), false), (p.clone(), true)];
+            let before = local.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+            assert_eq!(protect(&mut local, 6144, &[p], WarmSet::Cuba34, |_, _| panic!("unmatched state")), (0, 0));
+            assert_eq!(v34_selected(&local), 0);
+            assert_eq!(local.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>(), before);
+        }
     }
 
     #[test]

@@ -19,10 +19,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'Cuba Libre engine',
-    shortLabel: 'Cuba Libre engine',
+    label: 'Cuba Libre Native runtime',
+    shortLabel: 'Native runtime',
     ext: 'exe',
-    help: 'Bundled engine in the Play folder',
+    help: 'Bundled with Cuba Libre in the Play folder',
   },
   {
     key: 'dataDir',
@@ -59,7 +59,7 @@ export type LaunchOptions = Omit<BaseLaunchOptions, 'mipBias'> & {
   prepareMode: 'fast' | 'balanced' | 'full'
 }
 
-export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'bias' | 'dll'
+export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'bias' | 'dll' | 'status'
 
 export interface LaunchFieldMeta {
   key: keyof LaunchOptions
@@ -67,8 +67,6 @@ export interface LaunchFieldMeta {
   description: string
   control: LaunchControlType
   choices?: [string, string][]
-  /** A switch between two words instead of false and true: what off and on are saved as. */
-  words?: [string, string]
   /** More paragraphs below the description. */
   notes?: string[]
   placeholder?: string
@@ -79,9 +77,7 @@ export interface LaunchFieldMeta {
 
 const pairChoices = (...values: string[]): [string, string][] => values.map(v => [v, v])
 
-/** Options only the classic engine reads (docs/notes/native-launcher-options.md). While the native one is chosen their
- *  rows are greyed out and say this instead. A launcher test (`options_noted_as_classic_only_are_not_read_by_native`)
- *  fails once native reads one of the launch options here. */
+/** Keep legacy profile values for import/export. Only show settings Native reads. */
 const noNativeEffect = 'No effect with the native engine.'
 export const nativeNotes: Record<string, string> = {
   lazyPipelines: noNativeEffect,
@@ -89,7 +85,7 @@ export const nativeNotes: Record<string, string> = {
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,
   shaderReplace: noNativeEffect,
-  prepareMode: 'Classic only. Native builds its own pipelines with Prepare Shaders or before play.',
+  prepareMode: noNativeEffect,
   // settings.ini
   rr_mode: noNativeEffect,
 }
@@ -99,8 +95,7 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'engine',
     label: 'Native PC renderer',
     description: 'Cuba Libre builds a local Native program from your game files on first use.',
-    control: 'toggle',
-    words: ['classic', 'native'],
+    control: 'status',
   },
   {
     key: 'texturePolicy',
@@ -167,7 +162,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'trophies',
     label: 'Record trophies',
-    description: 'Keeps the game\'s trophies on this PC and tells you when you unlock one, in the classic and the native version. From the next start.',
+    description: 'Stores trophies on this PC and shows a notice when you unlock one. Applies at the next launch.',
     control: 'toggle',
   },
   // The notice of an unlocked one. (The place is a click on the little screen of the Trophies page.)
@@ -690,7 +685,7 @@ export const friendlyDescriptions: Record<string, string> = {
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
-  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
+  upscaler_mode: 'Quality+ uses 1360×768 on Series S with DLSS at 1080p. Native / DLAA renders at full resolution and uses the most VRAM.',
   neural_rendering: 'Experimental DLSS 5 lighting and detail. Requires native Windows, a current driver and an active upscaler. Install the signed RTX 50 or unsigned openNR RTX 20/30/40 package in Runtimes. Uses more VRAM and reduces FPS.',
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',

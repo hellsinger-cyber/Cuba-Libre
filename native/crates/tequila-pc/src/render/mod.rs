@@ -31,6 +31,7 @@ mod capture;
 mod card;
 mod cardawake;
 mod governor;
+pub(crate) use governor::road_level;
 mod residency;
 pub(crate) mod clock;
 pub(crate) mod compared;

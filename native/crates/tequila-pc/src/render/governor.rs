@@ -1,7 +1,7 @@
 //! Cuba Libre v2.2.0. Based on Tequila Native v1.0.0's governor and
 //! LarpSandwich Native (MochaMishu, GPL-3.0-or-later).
 //! WDDM supplements the existing DXGI policy for idle storage and local placement.
-//! Never change the game budget, resident effects, visible mips or upload targets.
+//! Observe existing budgets and supply conservative hints, never force a mip or bypass upload limits.
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use super::residency::{self, Local};
@@ -12,6 +12,12 @@ const EVERY: Duration = Duration::from_millis(100);
 const FRESH: Duration = Duration::from_millis(350);
 const RETRY: Duration = Duration::from_secs(30);
 const CALM: Duration = Duration::from_millis(750);
+// Observe the existing local budget only. These gates do not reserve bytes.
+const CLUSTER_DEMOTED: u64 = 96 * MIB;
+const RECOVERY_HIGH: u64 = 256 * MIB;
+const RECOVERY_LOW: u64 = 192 * MIB;
+const RECOVERY_ROOM: u64 = 256 * MIB;
+const RECOVERY_WINDOW: Duration = Duration::from_millis(1500);
 // One margin, equal to the existing texture relocation threshold. Never
 // subtract this again from the idle mip allowance or the player's cap.
 const LOW: u64 = 512 * MIB;
@@ -76,8 +82,39 @@ struct Window {
     idle_starts: u32,
 }
 
+// Only affect the engine's default speed cutoff. The user can still explicitly
+// disable the override or choose unrestricted detail with Sharper textures.
+// Neither the scale of a texture nor the number of upgrades per frame changes.
+#[derive(Default)]
+struct Road {
+    since: [Option<Instant>; 2],
+    level: u8,
+}
+
+impl Road {
+    fn sample(&mut self, now: Instant, free: u64, safe: bool) {
+        if !safe || free < IDLE_LOW {
+            *self = Self::default();
+            return;
+        }
+        let mut next = 0;
+        for (i, threshold) in [IDLE_HIGH, IDLE_HIGH + 128 * MIB].into_iter().enumerate() {
+            let held = usize::from(self.level) > i;
+            if held && free >= threshold - 128 * MIB {
+                next = i as u8 + 1;
+            } else if free < threshold {
+                self.since[i] = None;
+            } else if now.saturating_duration_since(*self.since[i].get_or_insert(now)) >= CALM {
+                next = i as u8 + 1;
+            }
+        }
+        self.level = next;
+    }
+}
+
 #[derive(Default)]
 struct Watch {
+    road: Road,
     last: Option<Look>,
     next: Option<Instant>,
     calm: Option<Instant>,
@@ -85,9 +122,15 @@ struct Watch {
     idle_enabled: bool,
     scene_enabled: bool,
     pack_enabled: bool,
+    prefit_enabled: bool,
     rebound_enabled: bool,
     retire_enabled: bool,
     lead_enabled: bool,
+    cluster_enabled: bool,
+    recovery_enabled: bool,
+    cluster: bool,
+    recovery_armed: bool,
+    recovery_start: Option<Instant>,
     retire_lead: bool,
     sustained_demotion: bool,
     confirmed_low: bool,
@@ -108,14 +151,21 @@ pub(super) struct Hint {
     pub(super) scene_cap: Option<u64>,
     pub(super) mid_trim: bool,
     pub(super) pack_local: bool,
+    pub(super) prefit: bool,
     pub(super) rebound_window: bool,
     pub(super) retire_early: bool,
     pub(super) retire_lead: bool,
+    pub(super) cluster: bool,
+    pub(super) recovering: bool,
 }
 
 impl Watch {
     fn forget(&mut self) {
+        self.road = Road::default();
         self.last = None;
+        self.cluster = false;
+        self.recovery_armed = false;
+        self.recovery_start = None;
         self.confirmed_low = false;
         self.confirmed_demotion = false;
         self.retire_lead = false;
@@ -139,6 +189,30 @@ impl Watch {
         // Three consecutive fresh readings. A gap resets the pair as well.
         self.sustained_demotion = self.retire_enabled && self.confirmed_demotion && demoted;
         self.confirmed_demotion = demoted;
+        // Only a pair of the same kind qualifies for the extra refit search.
+        // Mixing one low margin and one demotion would react to a single spike.
+        self.cluster = self.cluster_enabled && last.is_some_and(|p| {
+            (p.local.demoted >= CLUSTER_DEMOTED && l.local.demoted >= CLUSTER_DEMOTED)
+                || (p.free < RECOVERY_ROOM && l.free < RECOVERY_ROOM)
+        });
+        if self.recovery_enabled && self.rebound_enabled {
+            if last.is_none() {
+                self.recovery_armed = false;
+                self.recovery_start = None;
+            }
+            // Arm even at zero margin. Only the falling edge may start a
+            // window, and only with real margin. Consume it once, so a dip
+            // back below the margin cannot restart the timer on its own.
+            if l.local.demoted >= RECOVERY_HIGH {
+                self.recovery_start = None;
+                self.recovery_armed = last.is_some_and(|p| p.local.demoted >= RECOVERY_HIGH);
+            } else if self.recovery_armed && l.local.demoted <= RECOVERY_LOW {
+                self.recovery_armed = false;
+                self.recovery_start = (l.free >= RECOVERY_ROOM).then_some(l.at);
+            } else if l.free < RECOVERY_ROOM {
+                self.recovery_start = None;
+            }
+        }
         // The interior -> street burst can start while WDDM still reports no
         // demotions. Use the existing pressure recovery boundary as a lead
         // signal for the copy worker only. Require a fresh pair below it and
@@ -163,8 +237,13 @@ impl Watch {
         self.window.idle_samples += u32::from(self.idle_guard);
     }
 
+    fn road_level(&self, now: Instant) -> u8 {
+        if self.last.is_some_and(|l| now.saturating_duration_since(l.at) <= FRESH) { self.road.level } else { 0 }
+    }
+
     fn hint(&self, now: Instant) -> Hint {
         let Some(l) = self.last.filter(|l| now.saturating_duration_since(l.at) <= FRESH) else { return Hint::default() };
+        let pack_local = self.pack_enabled && (self.confirmed_low || self.confirmed_demotion);
         Hint {
             pressure: self.pressure,
             idle_guard: self.idle_guard,
@@ -177,7 +256,13 @@ impl Watch {
             mid_trim: self.confirmed_demotion,
             // Use existing fresh pairs to protect large contiguous spans before
             // the DXGI hard limit. No second reserve or extra driver sample.
-            pack_local: self.pack_enabled && (self.confirmed_low || self.confirmed_demotion),
+            pack_local,
+            // Use existing counters only. A placement hint never changes a budget.
+            prefit: self.prefit_enabled && !pack_local && !self.pressure && !self.idle_guard
+                && l.local.requested > 0 && l.local.demoted == 0
+                && (IDLE_HIGH..=1280 * MIB).contains(&l.free),
+            cluster: pack_local && self.cluster,
+            recovering: self.recovery_start.is_some_and(|t| now.saturating_duration_since(t) < RECOVERY_WINDOW),
             // Two fresh demotion samples, with room for prompt reclamation
             // if the budget tightens. This is a gate, never a reservation.
             rebound_window: self.rebound_enabled && self.confirmed_demotion && l.free >= 256 * MIB,
@@ -210,6 +295,7 @@ impl Watch {
         };
         if self.last.is_none_or(|old| now.saturating_duration_since(old.at) > FRESH) {
             self.calm = None;
+            self.road = Road::default();
         }
         if l.free < LOW || l.local.demoted >= 8 * MIB {
             self.pressure = true;
@@ -221,6 +307,10 @@ impl Watch {
             self.calm = None;
         }
         if self.idle_enabled { self.idle_update(l); }
+        // Same sampler, with separate hysteresis. No action on other adapters,
+        // under existing pressure guards, or for a missing/residual allocation sample.
+        self.road.sample(now, l.free, self.idle_enabled && ((7 << 30)..(9 << 30)).contains(&capacity)
+            && !self.pressure && !self.idle_guard && l.local.demoted == 0 && l.local.requested > 0);
         self.last = Some(l);
         self.window.valid += 1;
         self.window.pressure += u32::from(self.pressure);
@@ -243,12 +333,17 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
             && super::card::small_vram() && super::dlss_inputs::says("CUBA_V25_IDLE");
         let scene_enabled = idle_enabled && super::dlss_inputs::says("CUBA_V26_PRESSURE");
         let pack_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V27_PRESSURE");
+        let prefit_enabled = pack_enabled && ((7 << 30)..(9 << 30)).contains(&c.memory)
+            && super::dlss_inputs::says("CUBA_V34_FIT");
         let rebound_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V28_PRESSURE");
         let retire_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V29_PRESSURE");
         let lead_enabled = retire_enabled && super::dlss_inputs::says("CUBA_V30_PRESSURE");
-        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={} v29_pressure={} v30_pressure={}",
-            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled), u8::from(retire_enabled), u8::from(lead_enabled));
-        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, rebound_enabled, retire_enabled, lead_enabled, ..Watch::default() }))
+        let cluster_enabled = pack_enabled && super::dlss_inputs::says("CUBA_V32_CLUSTER");
+        let recovery_enabled = rebound_enabled && super::dlss_inputs::says("CUBA_V32_RECOVERY");
+        tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={} v29_pressure={} v30_pressure={} v32_cluster_enabled={} v32_recovery_enabled={} v34_fit_enabled={}",
+            u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled), u8::from(retire_enabled), u8::from(lead_enabled),
+            u8::from(cluster_enabled), u8::from(recovery_enabled), u8::from(prefit_enabled));
+        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, prefit_enabled, rebound_enabled, retire_enabled, lead_enabled, cluster_enabled, recovery_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -265,6 +360,17 @@ pub(super) fn hint() -> Hint {
         w.hint(Instant::now())
     } else {
         Hint::default()
+    }
+}
+
+// Fallback for inactive, unsupported, stale and temporarily unavailable data.
+pub(crate) fn road_level() -> u8 {
+    if !super::card::short() && let Some((Mode::Active, watch)) = WATCH.get()
+        && let Ok(w) = watch.try_lock()
+    {
+        w.road_level(Instant::now())
+    } else {
+        0
     }
 }
 
@@ -289,6 +395,9 @@ fn write_trace(line: &mut String, now: Instant, l: Look, hint: Hint) {
         u8::from(hint.pack_local), u8::from(hint.mid_trim), u8::from(hint.urgent));
     let _ = write!(line, " v28_rebound_window={} v29_retire={} v30_lead={}",
         u8::from(hint.rebound_window), u8::from(hint.retire_early), u8::from(hint.retire_lead));
+    let _ = write!(line, " v32_cluster={} v32_recovering={}", u8::from(hint.cluster), u8::from(hint.recovering));
+    let _ = write!(line, " v34_fit_window={}", u8::from(hint.prefit));
+    let _ = write!(line, " v33_speed_gate={}", crate::engine::finer::active_gate());
     // Keep exact byte totals even for counters smaller than a KiB. Priority
     // indicates a WDDM bucket, not which individual resources were evicted.
     let [p0, p1, p2, p3, p4] = l.local.demoted_by_priority;
@@ -317,6 +426,156 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, demoted_by_priority: [0, 0, d*MIB, 0, 0], all: a*MIB }
+    }
+
+    #[test]
+    fn v33_road_needs_stable_room_and_exits_before_pressure() {
+        let start = Instant::now();
+        let mut w = v32_watch();
+        let mut sample = |i: u64, free, demoted| {
+            let ms = i * 100;
+            v32_sample(&mut w, start, ms, free, demoted);
+            w.road_level(start + Duration::from_millis(ms))
+        };
+        for i in 0..8 { assert_eq!(sample(i, 896, 0), 0); }
+        assert_eq!(sample(8, 896, 0), 1);
+        assert_eq!(sample(9, 768, 0), 1);
+        for i in 10..18 { assert_eq!(sample(i, 1024, 0), 1); }
+        assert_eq!(sample(18, 1024, 0), 2);
+        assert_eq!(sample(19, 896, 0), 2);
+        assert_eq!(sample(20, 895, 0), 1);
+        assert_eq!(sample(21, 767, 0), 0);
+        for i in 22..=30 { sample(i, 1100, 0); }
+        assert_eq!(sample(31, 1100, 0), 2);
+        assert_eq!(sample(32, 1100, 1), 0);
+        assert_eq!(sample(33, 1100, 0), 0);
+    }
+
+    #[test]
+    fn v33_road_never_inherits_a_stale_sample_or_missing_budget() {
+        let start = Instant::now();
+        let mut w = v32_watch();
+        for i in 0..=8 { v32_sample(&mut w, start, i * 100, 1024, 0); }
+        assert_eq!(w.road_level(start + Duration::from_millis(800)), 2);
+        assert_eq!(w.road_level(start + Duration::from_millis(1151)), 0);
+        v32_sample(&mut w, start, 1200, 1024, 0);
+        assert_eq!(w.road_level(start + Duration::from_millis(1200)), 0);
+        for i in 13..=20 { v32_sample(&mut w, start, i * 100, 1024, 0); }
+        assert_eq!(w.road_level(start + Duration::from_secs(2)), 2);
+        w.update(start + Duration::from_millis(2100), 8192*MIB, None, || panic!("missing budget"));
+        assert_eq!(w.road_level(start + Duration::from_millis(2100)), 0);
+        for (capacity, enabled) in [(6144, true), (10240, true), (8192, false)] {
+            let mut other = Watch { idle_enabled: enabled, ..Watch::default() };
+            for i in 0..=10 {
+                other.update(start + Duration::from_millis(i*100), capacity*MIB, Some([3000*MIB, 5200*MIB]),
+                    || Ok(Some(local(3000, 0, 3200))));
+            }
+            assert_eq!(other.road_level(start + Duration::from_secs(1)), 0);
+        }
+    }
+
+    fn v32_watch() -> Watch {
+        Watch { idle_enabled: true, scene_enabled: true, pack_enabled: true, rebound_enabled: true,
+            cluster_enabled: true, recovery_enabled: true, ..Watch::default() }
+    }
+
+    fn v32_sample(w: &mut Watch, start: Instant, ms: u64, room: u64, demoted: u64) -> Hint {
+        let at = start + Duration::from_millis(ms);
+        w.update(at, 8192*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000, demoted, 6500))));
+        w.hint(at)
+    }
+
+    #[test]
+    fn v34_fit_requires_fresh_local_room_and_never_changes_budgets() {
+        let start = Instant::now();
+        for (room, demoted, allow) in [(895, 0, false), (896, 0, true), (1100, 0, true),
+            (1280, 0, true), (1281, 0, false), (1100, 1, false)] {
+            let mut w = Watch { prefit_enabled: true, ..v32_watch() };
+            let old = v32_sample(&mut v32_watch(), start, 0, room, demoted);
+            assert!(!old.prefit);
+            let got = v32_sample(&mut w, start, 0, room, demoted);
+            assert_eq!(got, Hint { prefit: allow, ..old });
+            assert!(!w.hint(start + FRESH + EVERY).prefit);
+            w.pressure = true;
+            assert!(!w.hint(start).prefit);
+            w.pressure = false;
+            w.idle_guard = true;
+            assert!(!w.hint(start).prefit);
+        }
+    }
+
+    #[test]
+    fn v32_cluster_needs_a_matching_fresh_pair_and_existing_packing() {
+        let start = Instant::now();
+        let mut current = v32_watch();
+        let mut prior = Watch { cluster_enabled: false, recovery_enabled: false, ..v32_watch() };
+        for (ms, room, demoted, cluster) in [
+            (0, 256, 96, false), (100, 255, 95, false), (200, 255, 0, true),
+            (300, 256, 0, false), (400, 512, 96, false), (500, 512, 96, true),
+            (900, 512, 96, false), (1000, 512, 128, true),
+        ] {
+            let got = v32_sample(&mut current, start, ms, room, demoted);
+            let old = v32_sample(&mut prior, start, ms, room, demoted);
+            assert_eq!(got, Hint { cluster, ..old });
+            assert!(!old.cluster);
+        }
+        let mut off = Watch { pack_enabled: false, ..v32_watch() };
+        v32_sample(&mut off, start, 0, 32, 96);
+        assert!(!v32_sample(&mut off, start, 100, 32, 96).cluster);
+    }
+
+    #[test]
+    fn v32_recovery_is_a_bounded_falling_edge_with_room() {
+        let start = Instant::now();
+        let mut current = v32_watch();
+        let mut off = Watch { recovery_enabled: false, ..v32_watch() };
+        for (ms, room, demoted, recovering) in [
+            (0, 0, 256, false), (100, 400, 128, false), // one spike
+            (200, 0, 256, false), (300, 32, 352, false),
+            (400, 300, 193, false), (500, 256, 192, true),
+            (800, 400, 0, true), (1100, 400, 0, true), (1400, 400, 0, true),
+            (1700, 400, 0, true), (1900, 400, 0, true), (2000, 400, 0, false),
+            (2100, 400, 128, false), (2200, 0, 256, false), (2300, 0, 256, false),
+            (2400, 256, 128, true), (2500, 255, 64, false), (2600, 512, 0, false),
+            (2700, 256, 256, false), (2800, 256, 256, false), (2900, 512, 0, true),
+            (3000, 512, 256, false), (3100, 512, 128, false),
+            (3200, 0, 256, false), (3300, 0, 256, false),
+            (3400, 255, 128, false), (3500, 512, 128, false),
+        ] {
+            let got = v32_sample(&mut current, start, ms, room, demoted);
+            let old = v32_sample(&mut off, start, ms, room, demoted);
+            assert_eq!(got, Hint { recovering, ..old }, "at {ms} ms");
+            assert!(!old.recovering);
+            if ms == 500 {
+                let mut line = String::new();
+                let l = current.last.unwrap();
+                write_trace(&mut line, l.at, l, got);
+                assert!(line.contains(" v32_cluster=1 v32_recovering=1"));
+            }
+        }
+    }
+
+    #[test]
+    fn v32_stale_missing_and_disabled_samples_cannot_carry_recovery() {
+        let start = Instant::now();
+        for (gap, missing, rebound) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let mut w = Watch { rebound_enabled: rebound, ..v32_watch() };
+            v32_sample(&mut w, start, 0, 300, 256);
+            v32_sample(&mut w, start, 100, 300, 256);
+            if missing { w.update(start + EVERY * 2, 8192*MIB, None, || panic!("no budget")); }
+            assert!(!v32_sample(&mut w, start, if gap { 500 } else { 300 }, 300, 128).recovering);
+        }
+        let mut w = v32_watch();
+        v32_sample(&mut w, start, 0, 300, 256);
+        v32_sample(&mut w, start, 100, 300, 256);
+        assert!(v32_sample(&mut w, start, 200, 300, 128).recovering);
+        assert_eq!(w.hint(start + EVERY * 6), Hint::default());
+        let next = v32_sample(&mut w, start, 600, 300, 128);
+        assert!(!next.cluster && !next.recovering);
+        assert!(v32_sample(&mut w, start, 700, 300, 128).cluster);
+        w.update(start + EVERY * 8, 8192*MIB, Some([6000*MIB, 6500*MIB]), || Ok(None));
+        assert_eq!(w.hint(start + EVERY * 8), Hint::default());
+        assert!(!v32_sample(&mut w, start, 900, 300, 128).cluster);
     }
 
     #[test]
@@ -567,7 +826,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, rebound_window: false, retire_early: false, retire_lead: false });
+        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, prefit: false, rebound_window: false, retire_early: false, retire_lead: false, cluster: false, recovering: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));

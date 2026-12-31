@@ -50,6 +50,7 @@ pub(crate) struct Program {
     /// As drawn as a rule, and the form that leaves out pixels of each four ([`super::engine::quad_pixels`]).
     whole: Arc<Made>,
     quad: OnceLock<Arc<Made>>,
+    hair: OnceLock<Arc<Made>>,
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
     /// Which of the passes a player can leave out it is of ([`light::part_of`]).
@@ -320,7 +321,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), hair: OnceLock::new(), samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -336,6 +337,19 @@ impl Programs {
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
         if light::left_out(p.light) {
             return None;
+        }
+        // Only the two matching stages may change. The stock PSO remains
+        // live during compilation, on a driver refusal or after switching away.
+        if !quad && p.of.form == 0
+            && (p.of.vertex == Some(super::pack::STRANDS) || p.of.pixel == Some(super::pack::HAIR_BLUR))
+            && self.pipelines.has_hair_pair() && super::upscaler::who() == super::upscaler::Who::Dlss
+        {
+            let alternative = || Pipeline { form: super::pack::FINE_HAIR, ..p.of.clone() };
+            let fine = p.hair.get_or_init(|| self.pipelines.prepare_priority(&alternative(), false));
+            if self.pipelines.want(fine) { return Some(fine); }
+            if fine.failed().is_none() {
+                drop(self.pipelines.prepare_priority(&alternative(), false));
+            }
         }
         let with_mask = || {
             self.note(&p.of, true, &p.words);

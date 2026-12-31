@@ -1,97 +1,92 @@
-![Cuba Libre cover art — a turquoise coupe on the seafront at sunset](docs/cuba-libre/cover.png)
+# Cuba Libre &nbsp;·&nbsp; v3.7.0 Stability
 
-# Cuba Libre v3.1.0 · Stability
+**Windows x64 &nbsp; / &nbsp; Native D3D12 &nbsp; / &nbsp; Independent Tequila fork**
 
-**Independent Tequila fork · Windows x64 · Native D3D12 · Private playtest**
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM, Windows 11 and a 2560×1440 G-SYNC monitor**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+>
+> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
 
-Cuba Libre is built around a practical goal: a clearer, calmer image with hardware ray tracing on affordable NVIDIA hardware, without trading away the details that make the world feel alive. Developed and tested locally on a desktop **RTX 3050 8 GB, Intel Core i5-10400F and 32 GB RAM**, with a focus on 1080p and 1440p.
+[![Cuba Libre v3.7.0 opening screen with the sunset over the waterfront](docs/cuba-libre/intro.png)](docs/cuba-libre/intro.png)
 
-[Install on Windows](INSTALL.md) · [What's new](#whats-new-in-v310) · [Measured results](#1440p-field-notes) · [Compare with Tequila](#what-changed-from-tequila) · [Build guide](BUILD.md) · [Credits](ATTRIBUTION.md)
+[Download v3.7.0](https://github.com/hellsinger-cyber/Cuba-Libre/releases/tag/v3.7.0) &nbsp;·&nbsp; [Install on Windows](INSTALL.md) &nbsp;·&nbsp; [Graphics settings](#graphics-settings) &nbsp;·&nbsp; [Changes from Tequila](#what-changed-from-tequila) &nbsp;·&nbsp; [Build from source](BUILD.md) &nbsp;·&nbsp; [Changelog](CHANGELOG.md)
 
-## RTX 3050 showcase
+Cuba Libre is a portable Windows launcher and Native renderer for your own compatible copy of *Grand Theft Auto VI*. It brings lighting, shadow, weather and reflection controls together in Quick Settings. Each installation keeps its own saves, settings, logs and driver cache.
 
-| Technical validation, v3.1.0 | Result |
-| --- | ---: |
-| Renderer test groups | 65 passed |
-| Selected cached NVIDIA pipelines | 147/147 accepted |
-| Isolated texture allocation scenario | 64 → 32 MiB |
-| 1440p dry HDR detail filter (median GPU time) | 0.375 → 0.273 ms (27% lower) |
-| 1440p wet HDR detail filter (median GPU time) | 0.375 → 0.284 ms |
-| Replacement shaders retained from v3.0.0 | 486 |
+## What changed in 3.7.0
 
-These are separate, controlled technical checks on the reference PC, not whole-game FPS or proof of a performance gain over Tequila. The texture trial deliberately constructed a reusable allocation gap, and the filter trial measures one GPU stage. The first independent gameplay test of v3.1.0 is still pending. See [validation notes](docs/cuba-libre/v3.1.0-validation.md).
+A mission exposed two separate issues. One frame spent nearly a second waiting for a pipeline. Later, an entire sequence became harder to render. This release treats them separately.
 
-## What's new in v3.1.0
+| Area | Change |
+| --- | --- |
+| Pipeline preparation | One previously delayed graphics pipeline moves forward when its exact variant is already cached. The warm-up budget stays the same. |
+| Draw commands | The renderer skips redundant stencil updates when the value sent to D3D12 stays the same. |
+| Diagnostics | At 1080p Quality+, sampled work is split into direct, indirect and mixed draw runs. The log also records changes to the shadow levels applied by the engine. |
 
-- **Stability under VRAM pressure:** bounded searches for reusable, released texture space, less repeated optional relocation after pressure, and exact-layout sharing of eligible block-compressed mip tails. Required uploads, mip quality, fences and memory limits remain protected.
-- **Daylight and Rain Fidelity at Quality:** the existing guarded detail filters now apply to DLSS Quality at 1080p or 1440p as well as Ultra Quality, with the original path available as a fallback.
-- **Finer temporal detail:** the selected community RC1 noise sequence extends from 8 to 64 steps on recognized eligible constant writes, without adding a rendering pass. This is intended to calm fine hair, leaves and soft-shadow transitions; in-game motion comparisons are still needed.
-- **Native correctness:** selected compute/graphics copy ordering and Ray Reconstruction surface lifetime fixes from Ememas07's RC1. RR is not forced on. NVIDIA mesh packing was intentionally left off following flicker reports in RC2.
-- **Preserved visual controls:** native/DLAA Series S modes, Smooth and High lighting, water and rain filters, car-paint reflection sampling, skin and road detail, local RT light correction and experimental sun-shadow distance.
+**Validation** · The RTX 3050 accepted all four cache entries added in the reference session. The standalone XeSS test covered 1360×768 input and 1920×1080 output. These checks cover compatibility. **Gameplay performance for 3.7.0 is unmeasured.** The version keeps the existing shader programs, RT options and cache format.
 
-## Launcher and setup
+## Get started
 
-The portable launcher keeps each installation's profile separate. Settings, logs and saves are local. The release includes the runtime and matching source ZIP with SHA-256 checksums, **not game files or Richard's personal profile, saves, driver cache or credentials**.
+1. Download `Cuba-Libre-v3.7.0-Windows-x64.zip` from the release assets and extract it to a new writable folder on an SSD. Keep the directory structure intact.
+2. Open **Cuba Libre.exe**, choose your own game folder, then run **PC Setup**. D3D12 Agility, SDL3 and XeSS are included. Install optional DLSS components in **Runtimes** if you use DLSS.
+3. Choose a profile, press **Play** and let local preparation finish. The first run may take a while. A new path or driver can trigger another cache check.
 
-| First launch (earlier interface preview) | Play tab (earlier interface preview) |
+The archive contains no game files, personal profile, saves or compiled driver cache. For an existing installation, see [Saves and updates](INSTALL.md#saves-and-updates).
+
+| First launch | Ready to play |
 | :---: | :---: |
-| [![Game folder selection](docs/cuba-libre/setup.png)](docs/cuba-libre/setup.png) | [![Play tab showing the Series S profile and graphics controls](docs/cuba-libre/home.png)](docs/cuba-libre/home.png) |
+| [![Choosing a game folder](docs/cuba-libre/setup.png)](docs/cuba-libre/setup.png) | [![Play screen showing Series S, Quality+ and XeSS 2×](docs/cuba-libre/home.png)](docs/cuba-libre/home.png) |
 
-[Opening screen](docs/cuba-libre/intro.png) · [Garage illustration](docs/cuba-libre/garage.png)
+*The screenshots show the compiled 3.7.0 launcher interface with example data. Select an image for a full-size view.*
 
-1. Verify and extract the Windows archive to a separate writable folder on an SSD.
-2. Open **Cuba Libre.exe** and select your own complete, legally obtained compatible game installation.
-3. Check **PC Setup** and **Runtimes**, then let initial local Native preparation finish.
-4. Start with Series S, 1440p, DLSS Quality, hardware RT and Smooth; compare first without frame generation, then with XeSS 2×. Choose 1080p if needed.
+## Graphics settings
 
-**D3D12, SDL3 and XeSS are included.** DLSS components are optional, installed separately through Runtimes. The Windows ZIP is unsigned. Do not copy personal profiles or caches between PCs. [Full installation guide](INSTALL.md)
+The reference profile uses **Series S**, **1920×1080**, **DLSS Quality+**, **XeSS 2×**, **hardware RT**, **Smooth** lighting and **0.3** sharpening. The upscaler and frame generator are independent choices.
+
+| Mode at 1080p | Internal resolution | What to expect |
+| --- | ---: | --- |
+| DLSS Quality | 1280×720 | Lower input pixel count |
+| DLSS Quality+ | 1360×768 | About 13.3% more input pixels than Quality |
+| Native / DLAA | 1920×1080 | One-to-one rendering on supported configurations |
+
+Quality+ is specific to 1080p. For 1440p, select a supported mode such as Quality in the launcher. Use **F9** to compare rendered FPS with the estimated output including generated frames. Try the same route with frame generation off before comparing modes.
+
+[![Quick Settings in Cuba Libre 3.7.0, including Smooth lighting, water, car paint, hair and shadow controls](docs/cuba-libre/quick-settings.png)](docs/cuba-libre/quick-settings.png)
 
 ## What changed from Tequila
 
-This comparison is against [Tequila v0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), where the private branch began; later upstream versions may differ. Native D3D12, RT, upscaling and frame generation originate upstream. No matched current Tequila versus Cuba Libre FPS claim is made.
+This comparison uses [Tequila 0.7.2 at commit 207a096c](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330), the original branch point. Later upstream versions may offer some of these features. Tequila provides the underlying Native renderer, hardware RT, upscaling and frame generation.
 
-| Area | Cuba Libre v3.1.0 |
-| --- | --- |
-| Series S and DLAA | Exposes the existing 1:1 RTX path at seven supported output resolutions. |
-| Lighting and shadows | Original, Smooth and High presets; optional local RT light and mid-distance sun-shadow controls. |
-| Detail, rain and water | Guarded daylight/rain sharpening; temporal water reflection weighting and fine ripple preservation; dry-car paint sampling; carefully scoped skin detail. |
-| VRAM and streaming | Bounded texture reuse, mip-tail sharing and pressure-aware cleanup; optional traffic of texture moves does not block urgent uploads. |
-| Diagnostics | F9 separates rendered and generated FPS; session telemetry includes WDDM demotion, draw attribution and pipeline waits. |
-| Installation | Original Cuba Libre branding, a separate per-install profile, manual updates, F9/F10 panels. |
+| Area | Tequila at the branch point | Cuba Libre 3.7.0 |
+| --- | --- | --- |
+| Series S | The launcher restricted Native / DLAA. | Offers 1:1 DLAA on supported RTX configurations and adds Quality+ at 1080p. |
+| Lighting | Individual quality settings | Original, Smooth and High presets with additional daylight and shadow controls |
+| Water, rain and paint | Upstream material and weather effects | Optional water history filtering, rain fade and multi-frame sampling on dry vehicle paint |
+| Memory and preparation | Standard residency and pipeline preparation | Adaptive texture reuse, protected cache priorities and per-session diagnostics |
+| Installation | Original launcher and profile management | Separate portable profiles, explicit save import, a custom launcher and in-game panels |
+
+## Earlier gameplay
+
+Five branded 1080p60 gameplay recordings from **earlier Cuba Libre builds** are available as separate [release downloads](https://github.com/hellsinger-cyber/Cuba-Libre/releases/tag/v3.7.0). The STABLE recording is from v3.3.0. These videos do not demonstrate v3.7.0 performance; 60 fps is the video export rate, not measured rendered FPS.
 
 ## Reference PC
 
 | Component | Development system |
 | --- | --- |
-| GPU | NVIDIA GeForce RTX 3050 desktop, 8 GB VRAM |
-| CPU | Intel Core i5-10400F, 6 cores / 12 threads |
-| RAM / OS | 32 GB RAM · Windows 11 x64 |
+| GPU | NVIDIA GeForce RTX 3050 desktop · 8 GB |
+| CPU | Intel Core i5-10400F · 6 cores / 12 threads |
+| Memory | 32 GB |
 | Display | 2560×1440 · G-SYNC |
-| Target playtest | Series S · 1440p output (1712×960 internal DLSS Quality) · hardware RT · Smooth · XeSS 2× |
+| OS | Windows 11 x64 |
 
-### 1440p field notes
-
-The following are **historical** gameplay measurements on the reference PC, not v3.1.0 results. Different routes, settings and durations mean that they are not a controlled comparison.
-
-| Build / mode | Rendered FPS | 1% low (real) | Estimated output FPS |
-| --- | ---: | ---: | ---: |
-| v1.5.0 · DLSS Ultra Quality, XeSS 2× | 15.97 | 9.40 | ~32.7 |
-| v2.9.0 · DLSS Quality, XeSS 2×, 6m 27s drive | 19.02 | 9.24 | ~39.0 |
-| v2.9.0 · pre-slowdown part of that drive | 23.1 | 16.4 | ~47.4 |
-| v3.0.0 · DLSS Quality, XeSS 2×, 135.85s sample | 15.88 | 8.86 | ~32.6 |
-
-The v2.9.0 pre-slowdown window demonstrates why the project targets sustained real FPS rather than a brief peak. The v3.0.0 run declined from 20.48 real FPS during the first 30 seconds to 10.58 during the last 30 seconds; GPU-memory demotion reached 416 MiB. v3.1.0 targets this issue, but its actual in-game improvement remains to be measured.
-
-Earlier user observations include clearer birds and distant details, calmer car lights, shadows and water. These are development observations, not proof of graphical parity with a console or superiority over every fork. Output FPS values are renderer estimates; the monitor was not independently measured.
-
-### First playtest
-
-Compare the same route, weather, settings and warmed caches. Open the map indoors, select a mission, leave the building, then drive through busy traffic for at least six minutes. Note **real FPS**, 1% lows, estimated output FPS, sustained dips, VRAM and any visual regressions (hair, trees, vehicle edges, soft shadows and water). Do not measure the initial preparation.
-
-## Profiles, updates and compatibility
-
-Each installation creates its own Profile. Back it up with the game and launcher closed. [Import saves manually](INSTALL.md#saves-and-updates) if desired. Compatible existing caches can reduce preparation on the same PC, but driver/path changes may still require checks. A new tester must prepare their own local data. Earlier builds remain available; do not overwrite them. No FPS or stability guarantee.
+This is the reference machine for development. Check the [installation requirements](INSTALL.md#before-you-start) for compatibility. Frame times vary with traffic, weather, the scene and the state of the local cache.
 
 ## Credits and source
 
-Cuba Libre is independent of Rockstar Games, Take-Two Interactive, Microsoft and upstream maintainers. Thanks to recompdev, Xmarc, the VODKA team, Darner, Beddie, Ememas07 and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. Source and third-party notices accompany the runtime. [Licence](LICENSE) · [Attribution](ATTRIBUTION.md) · [Third-party notices](THIRD-PARTY-NOTICES.md) · [Development changelog](CHANGELOG.md).
+Cuba Libre builds on Tequila Private R21. Thanks to **recompdev**, **Xmarc**, the **VODKA** team, **Darner** and the [upstream contributors](ATTRIBUTION.md). Tequila Engine Optimizations retains its original credit. This fork is independent of Rockstar Games, Take-Two Interactive, Microsoft and the upstream maintainers.
+
+The matching source archive is `Cuba-Libre-v3.7.0-source.zip`. Some internal files keep their upstream names for compatibility. Start the application with **Cuba Libre.exe**.
+
+[GPL-3.0-or-later](LICENSE) &nbsp;·&nbsp; [Third-party notices](THIRD-PARTY-NOTICES.md) &nbsp;·&nbsp; [Build guide](BUILD.md)

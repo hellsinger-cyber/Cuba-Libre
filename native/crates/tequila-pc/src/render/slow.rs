@@ -246,6 +246,138 @@ struct Long {
 pub(super) struct Slow {
     before: Sums,
     longest: Vec<Long>,
+    hitch: HitchRate,
+}
+
+// Cuba Libre 3.5. Use the same completed host spans as the older long-frame
+// report. On::Screen finishes AFTER frames::shown(), can include generated
+// pictures and isn't Present. Use only the synchronous present path itself.
+const WAIT_NAMES: [&str; 5] = ["gpu_fence", "present_path", "texture", "pipeline", "window"];
+const COMPLETED: [&str; KINDS] = [
+    "pipeline", "texture", "texture_make", "mapping", "heap", "buffers", "pages", "submit",
+    "gpu_fence", "screen_scope", "memory", "driver", "compile", "disk_stood", "report", "targets", "window",
+];
+
+#[derive(Default)]
+struct HitchRate {
+    last: Option<(Instant, Duration)>,
+    skipped: u64,
+}
+
+impl HitchRate {
+    fn admit(&mut self, now: Instant, took: Duration) -> Option<u64> {
+        // A much worse spike can break through the ordinary cooldown once it
+        // has lasted at least 100 ms. The original reports remain unfiltered.
+        if self.last.is_some_and(|(last, prior)| {
+            let gap = now.saturating_duration_since(last);
+            gap < Duration::from_millis(500) && (gap < Duration::from_millis(100) || took < prior.saturating_mul(2))
+        }) {
+            self.skipped = self.skipped.saturating_add(1);
+            return None;
+        }
+        self.last = Some((now, took));
+        Some(std::mem::take(&mut self.skipped))
+    }
+}
+
+type Interval = (Instant, Instant);
+
+#[derive(Default)]
+struct Evidence {
+    solo: [Duration; WAIT_NAMES.len()],
+    shared: Duration,
+    untracked: Duration,
+}
+
+impl Evidence {
+    // covered() already sorted the bounded per-kind lists. Sweep their
+    // endpoints on the stack, clipping to this exact real-frame interval.
+    // No ordering of workers or dependency between coincident waits is assumed.
+    fn measure(start: Instant, end: Instant, mut spans: [&[Interval]; WAIT_NAMES.len()]) -> Self {
+        let mut result = Self::default();
+        let mut until = [start; WAIT_NAMES.len()];
+        let mut cursor = start;
+        while cursor < end {
+            let mut next = end;
+            let mut active = 0;
+            let mut only = 0;
+            for (i, pending) in spans.iter_mut().enumerate() {
+                while let Some((&(from, to), rest)) = pending.split_first() {
+                    if from > cursor {
+                        next = next.min(from);
+                        break;
+                    }
+                    until[i] = until[i].max(to);
+                    *pending = rest;
+                }
+                if until[i] > cursor {
+                    active += 1;
+                    only = i;
+                    next = next.min(until[i]);
+                }
+            }
+            let part = next - cursor;
+            match active {
+                0 => result.untracked += part,
+                1 => result.solo[only] += part,
+                _ => result.shared += part,
+            }
+            cursor = next;
+        }
+        result
+    }
+
+    fn signal(&self, excess: Duration, limited: bool) -> &'static str {
+        // A visible host wait is evidence, never proof of a GPU bottleneck.
+        // Require a material lead over both other waits and ambiguous overlap.
+        let mut lead = Duration::ZERO;
+        let mut second = self.shared;
+        let mut name = "unknown";
+        for (&time, label) in self.solo.iter().zip(WAIT_NAMES) {
+            if time > lead {
+                second = second.max(lead);
+                lead = time;
+                name = label;
+            } else {
+                second = second.max(time);
+            }
+        }
+        if limited || lead < HELD || lead < excess / 2 || lead <= second.saturating_add(second / 4) {
+            "unknown"
+        } else {
+            name
+        }
+    }
+}
+
+pub(super) struct Hitch {
+    real: u64,
+    took: Duration,
+    usual: Duration,
+    longest: (&'static str, Duration),
+    host: Option<u64>,
+    waits: Evidence,
+    limited: bool,
+    skipped: u64,
+}
+
+impl Hitch {
+    // Print outside the rate lock. Only solo + shared + untracked partition
+    // frame_us. Completed worker maxima and host_us are separate context.
+    pub(super) fn report(self) {
+        let [gpu, present, texture, pipeline, window] = self.waits.solo.map(|d| d.as_micros());
+        let excess = self.took.saturating_sub(self.usual);
+        tracing::info!(
+            "Cuba Libre 3.5 v35_hitch=1 real={} frame_us={} usual_us={} instant_real_fps={:.2} excess_us={} \
+             longest_completed={} longest_completed_us={} wait_signal={} gpu_fence_solo_us={gpu} present_solo_us={present} \
+             texture_solo_us={texture} pipeline_solo_us={pipeline} window_solo_us={window} shared_us={} untracked_us={} \
+             present_known={} present_path_us={} spans_limited={} skipped={}",
+            self.real, self.took.as_micros(), self.usual.as_micros(), 1.0 / self.took.as_secs_f64(), excess.as_micros(),
+            self.longest.0, self.longest.1.as_micros(), self.waits.signal(excess, self.limited),
+            self.waits.shared.as_micros(), self.waits.untracked.as_micros(), u8::from(self.host.is_some()),
+            self.host.unwrap_or(0), u8::from(self.limited), self.skipped
+        );
+    }
 }
 
 /// From when on a frame is one a player feels, when one usually takes `usual`.
@@ -268,8 +400,15 @@ fn told_from(asked: Option<&str>) -> Option<Duration> {
 }
 
 impl Slow {
-    /// A frame is over. If a player felt it: what it went to, in a line.
-    pub(super) fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
+    #[cfg(test)]
+    fn frame(&mut self, number: u64, took: Duration, usual: Duration) -> Option<String> {
+        self.frame_at(number, took, usual, Instant::now(), None, false).0
+    }
+
+    /// Keep the established long-frame line intact. Capture extra evidence
+    /// only for reported world hitches, with no additional ordinary-frame lock.
+    pub(super) fn frame_at(&mut self, number: u64, took: Duration, usual: Duration, end: Instant,
+        present: Option<(Instant, u64)>, world: bool) -> (Option<String>, Option<Hitch>) {
         let longest = LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
         let mut when = WHEN.each_ref().map(|w| std::mem::take(&mut *w.lock().unwrap_or_else(PoisonError::into_inner)));
         let now = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
@@ -279,7 +418,7 @@ impl Slow {
         }
         self.before = now;
         if !is_long(took, usual) {
-            return None;
+            return (None, None);
         }
         let at = self.longest.partition_point(|l| l.took >= took);
         if at < TOLD {
@@ -288,10 +427,24 @@ impl Slow {
         }
         static TOLD_FROM: OnceLock<Option<Duration>> = OnceLock::new();
         let from = *TOLD_FROM.get_or_init(|| told_from(std::env::var("LARP_HITCH_MS").ok().as_deref()));
-        from.is_some_and(|from| took > from).then(|| {
-            let together = when.each_mut().map(|w| covered(w));
-            went_to(number, took, usual, &longest, &together, &of)
-        })
+        if !from.is_some_and(|from| took > from) { return (None, None); }
+        let together = when.each_mut().map(|w| covered(w));
+        let line = went_to(number, took, usual, &longest, &together, &of);
+        static HITCH: OnceLock<bool> = OnceLock::new();
+        if !world || !*HITCH.get_or_init(|| super::dlss_inputs::says("CUBA_V35_HITCH")) {
+            return (Some(line), None);
+        }
+        let Some(skipped) = self.hitch.admit(end, took) else { return (Some(line), None) };
+        let host = present.and_then(|(at, us)| at.checked_add(Duration::from_micros(us)).map(|to| (at, to)));
+        let spans = [
+            when[On::Card as usize].as_slice(), host.as_slice(), when[On::Textures as usize].as_slice(),
+            when[On::Programs as usize].as_slice(), when[On::Window as usize].as_slice(),
+        ];
+        let limited = spans.iter().any(|s| s.len() >= REMEMBERED);
+        let waits = Evidence::measure(end.checked_sub(took).unwrap_or(end), end, spans);
+        let peak = COMPLETED.into_iter().zip(longest).filter(|(_, t)| !t.is_zero())
+            .max_by_key(|&(_, t)| t).unwrap_or(("none", Duration::ZERO));
+        (Some(line), Some(Hitch { real: number, took, usual, longest: peak, host: present.map(|(_, us)| us), waits, limited, skipped }))
     }
 
     /// The longest since the last call, one a line.
@@ -392,6 +545,55 @@ fn ms(time: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v35_hitch_clips_nested_and_parallel_waits_once() {
+        let ms = Duration::from_millis;
+        let zero = Instant::now();
+        let span = |a, b| (zero + ms(a), zero + ms(b));
+        let waits = Evidence::measure(zero + ms(10), zero + ms(110), [
+            &[span(1, 45), span(12, 20), span(25, 55)], &[span(45, 70)],
+            &[span(65, 75)], &[span(67, 68), span(85, 130)], &[span(0, 9), span(120, 130)],
+        ]);
+        assert_eq!(waits.solo, [35, 10, 5, 25, 0].map(ms));
+        assert_eq!((waits.shared, waits.untracked), (ms(15), ms(10)));
+        assert_eq!(waits.solo.iter().sum::<Duration>() + waits.shared + waits.untracked, ms(100));
+        assert_eq!(waits.signal(ms(55), false), "gpu_fence");
+        assert_eq!(waits.signal(ms(55), true), "unknown");
+        assert_eq!(waits.signal(ms(90), false), "unknown");
+    }
+
+    #[test]
+    fn v35_hitch_conflicting_or_missing_signals_are_unknown() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let end = start + ms(100);
+        let both = [(start, end)];
+        let waits = Evidence::measure(start, end, [&both, &both, &[], &[], &[]]);
+        assert_eq!(waits.shared, ms(100));
+        assert_eq!(waits.signal(ms(60), false), "unknown");
+        let waits = Evidence::measure(start, end, [&[]; 5]);
+        assert_eq!(waits.untracked, ms(100));
+        assert_eq!(waits.signal(ms(60), false), "unknown");
+        for (i, label) in WAIT_NAMES.iter().enumerate() {
+            let mut intervals: [&[Interval]; 5] = [&[]; 5];
+            intervals[i] = &both;
+            assert_eq!(Evidence::measure(start, end, intervals).signal(ms(60), false), *label);
+        }
+    }
+
+    #[test]
+    fn v35_hitch_backoff_counts_suppressed_details_and_allows_larger_spikes() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut rate = HitchRate::default();
+        assert_eq!(rate.admit(t, ms(90)), Some(0));
+        assert_eq!(rate.admit(t + ms(80), ms(180)), None);
+        assert_eq!(rate.admit(t + ms(200), ms(110)), None);
+        assert_eq!(rate.admit(t + ms(400), ms(180)), Some(2));
+        assert_eq!(rate.admit(t + ms(800), ms(180)), None);
+        assert_eq!(rate.admit(t + ms(900), ms(120)), Some(1));
+    }
 
     #[test]
     fn the_player_says_from_when_on_a_frame_is_told_of() {

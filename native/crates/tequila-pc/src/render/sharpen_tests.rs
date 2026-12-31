@@ -393,6 +393,20 @@ fn v12_daylight_only_for_supported_ultra_quality_and_preserves_old_routes() {
 }
 
 #[test]
+fn v36_quality_plus_daylight_uses_the_same_guarded_output_path() {
+    let (render, output) = ([1360, 768], [1920, 1080]);
+    let route = fidelity_route(render, output, 2, true, true, true);
+    assert_eq!(route, Route::QualityPlusDay);
+    assert_eq!(original_route(route, output), Route::Ordinary);
+    assert_eq!(fidelity_route(render, output, 2, false, true, true), Route::Ordinary);
+    assert_eq!(fidelity_route(render, output, 2, true, false, true), Route::Ordinary);
+    assert_eq!(fidelity_route(render, output, 2, true, true, false), Route::Ordinary);
+    assert_eq!(fidelity_route(render, output, 1, true, true, true), Route::Ordinary);
+    assert_eq!(fidelity_route(render, [2560, 1440], 2, true, true, true), Route::Ordinary);
+    assert_eq!(fidelity_route([1360, 752], output, 2, true, true, true), Route::Ordinary);
+}
+
+#[test]
 fn v31_quality_daylight_preserves_opt_out_fallback_and_other_modes() {
     for (input, output, ultra) in [
         ([1280, 720], [1920, 1080], [1472, 832]),

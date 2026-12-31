@@ -60,6 +60,9 @@ pub const TITLES: u8 = 82;
 /// Ours in the terms of the title's own, which has the usual form ([`theirs::instead`]), and the same for the packed form.
 pub const NATIVE: u8 = 83;
 const NATIVE_PACKED: u8 = 84;
+pub(super) const FINE_HAIR: u8 = 85;
+pub(super) const STRANDS: u64 = 0x1df9_1ec8_1a67_8fd0;
+pub(super) const HAIR_BLUR: u64 = 0x3c0e_9845_3749_9224;
 
 /// The file in memory, for as long as anything of it is in use.
 struct Map {
@@ -160,6 +163,7 @@ pub struct Pack {
     programs: Vec<Entry>,
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
+    hair: Option<[Program; 2]>,
 }
 
 impl Pack {
@@ -180,13 +184,23 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None })
+        let mut pack = Self { map: Arc::new(map), programs, others: None, hair: None };
+        if std::env::var("LARP_FINER_HAIR").as_deref() == Ok("1")
+            && super::card::get().is_some_and(|c| c.vendor == 0x10de)
+            && std::env::var_os("LARP_PC_RENDER_SWAP").is_none()
+        {
+            pack.hair = Map::of(&path.with_file_name("render.v35-hair.pack")).ok()
+                .and_then(|m| pack.v35_read_hair(Arc::new(m)));
+            tracing::info!(v35_hair_pair=pack.hair_pair(), "Cuba Libre 3.5: optional DLSS hair pair");
+        }
+        Ok(pack)
     }
 
     /// Programs of a folder run in the place of the pack's, for tests: the code of `<hash>.<stage>.dxil`, with the bindings of the one it
     /// stands in for.
     pub(crate) fn with_others(self, folder: Option<PathBuf>) -> Self {
-        Self { others: folder, ..self }
+        let hair = if folder.is_none() { self.hair } else { None };
+        Self { others: folder, hair, ..self }
     }
 
     fn other(&self, hash: u64, stage: Stage, form: &str) -> Option<Code> {
@@ -194,6 +208,49 @@ impl Pack {
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
         Some(Code(Source::Mapped { at: 0, len: map.len, map: Arc::new(map) }))
+    }
+
+    // Sidecar only. No replacement in the standard index or preparation list.
+    // Header, two fixed-order records (hash, lengths, base digest, bindings,
+    // translated DXIL), then a digest of everything preceding it.
+    fn v35_read_hair(&self, bytes: Arc<Map>) -> Option<[Program; 2]> {
+        let data = bytes.bytes();
+        let (body, checksum) = data.split_at_checked(data.len().checked_sub(32)?)?;
+        if checksum != blake3::hash(body).as_bytes() { return None; }
+        let mut rest = body.strip_prefix(b"CLHAIR35")?;
+        let mut read = |hash: u64, stage| -> Option<Program> {
+            if theirs::wanted(hash) || self.native(hash, stage, NATIVE).is_some() { return None; }
+            let entry = self.entry((hash, stage, USUAL))?;
+            let (head, payload) = rest.split_at_checked(48)?;
+            if head[..8] != hash.to_le_bytes() { return None; }
+            let n = u32::from_le_bytes(head[8..12].try_into().ok()?) as usize;
+            let len = u32::from_le_bytes(head[12..16].try_into().ok()?) as usize;
+            let (bindings, payload) = payload.split_at_checked(n)?;
+            let (code, next) = payload.split_at_checked(len)?;
+            let base = self.code(entry);
+            if n != entry.bindings || bindings != &self.map.bytes()[entry.at..entry.at + n]
+                || &head[16..48] != blake3::hash(&base).as_bytes()
+                || code == &*base || !code.starts_with(b"DXBC")
+                || u32::from_le_bytes(code.get(24..28)?.try_into().ok()?) as usize != len
+            { return None; }
+            rest = next;
+            let at = body.len() - rest.len() - len;
+            let code = Code(Source::Mapped { map: bytes.clone(), at, len });
+            Some(Program { code, bindings: self.bindings(entry).ok()? })
+        };
+        let pair = [read(STRANDS, Stage::Vertex)?, read(HAIR_BLUR, Stage::Pixel)?];
+        rest.is_empty().then_some(pair)
+    }
+
+    pub(super) fn hair_pair(&self) -> bool { self.hair.is_some() }
+
+    pub(super) fn fine_program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
+        let i = match (hash, stage) {
+            (STRANDS, Stage::Vertex) => 0,
+            (HAIR_BLUR, Stage::Pixel) => 1,
+            _ => return self.program(hash, stage),
+        };
+        self.hair.as_ref().map(|pair| pair[i].clone()).ok_or_else(|| "no matching fine hair pair".to_owned())
     }
 
     /// Whether it has a finished program `hash` of `stage`.
@@ -401,6 +458,48 @@ pub(crate) mod tests {
         // (Mapped, it cannot go: the next run of the test writes over it.)
         let _ = std::fs::remove_file(&path);
         pack
+    }
+
+    #[test]
+    fn v35_hair_requires_matching_stock_pair_and_bindings() {
+        let vs = Data::of(VERTEX).written();
+        let ps = Data::of(PIXEL).written();
+        let base = pack("v35-stock", &[
+            (STRANDS, 1, 0, vs.clone(), vec![1]),
+            (HAIR_BLUR, 2, 0, ps.clone(), vec![2]),
+        ]);
+        let load = |label: &str, data: &[u8]| {
+            let path = std::env::temp_dir().join(format!("v35-hair-{label}-{}.tmp", std::process::id()));
+            std::fs::write(&path, data).unwrap();
+            let pair = base.v35_read_hair(Arc::new(Map::of(&path).unwrap()));
+            let _ = std::fs::remove_file(path);
+            pair
+        };
+        let seal = |mut body: Vec<u8>| {
+            let check = blake3::hash(&body);
+            body.extend(check.as_bytes());
+            body
+        };
+        let mut b = b"CLHAIR35".to_vec();
+        for (hash, bind, old) in [(STRANDS, vs, 1u8), (HAIR_BLUR, ps, 2)] {
+            b.extend(hash.to_le_bytes());
+            b.extend((bind.len() as u32).to_le_bytes());
+            b.extend(32u32.to_le_bytes());
+            b.extend(blake3::hash(&[old]).as_bytes());
+            b.extend(bind);
+            let mut dxil = [0; 32];
+            dxil[..4].copy_from_slice(b"DXBC");
+            dxil[24] = 32;
+            b.extend(dxil);
+            if hash == STRANDS { assert!(load("one", &seal(b.clone())).is_none()); }
+        }
+        let pair = load("both", &seal(b.clone())).expect("matching pair");
+        assert_eq!(pair[0].code.len(), 32);
+        b[56] ^= 1;
+        assert!(load("binding", &seal(b.clone())).is_none());
+        b[56] ^= 1;
+        b[24] ^= 1;
+        assert!(load("base", &seal(b)).is_none());
     }
 
     #[test]

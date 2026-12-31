@@ -107,6 +107,58 @@ fn skin_program(on: bool, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]
         .then_some(SKIN.code)
 }
 
+// Cuba Libre 3.5.0. Beer-XOF and Tequila v1.1.0, GPL-3.0-or-later.
+// This is an optional temporal resolve, independent of the existing R20 gather.
+const INDIRECT_ID: u64 = 0x34fb_51b8_a031_2e82;
+const INDIRECT_CODE: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil");
+
+fn steady_light() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_STEADY_INDIRECT_LIGHT").as_deref() == Ok("1"))
+}
+
+fn indirect_program(on: bool, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    if !on || usual.len() != 16048 || bindings.len() != 1159 { return None; }
+    (blake3::hash(usual).to_hex().as_str() == "1212159065fbff5fbd7598dda8773cfa940153340a4ef8fac8cc4eb46f813a35"
+        && blake3::hash(bindings).to_hex().as_str() == "b4e042e2fa5f19105930358c5e4361ed453e229c51ff18c96186dcc514d5e33e")
+        .then_some(INDIRECT_CODE)
+}
+
+fn v35_set(base: u128, requested: bool) -> u128 {
+    if !requested { return base; }
+    let mut h = blake3::Hasher::new();
+    h.update(&base.to_le_bytes()).update(&INDIRECT_ID.to_le_bytes()).update(INDIRECT_CODE);
+    u128::from_le_bytes(h.finalize().as_bytes()[..16].try_into().unwrap())
+}
+
+#[test]
+fn v35_light_keeps_stock_identity_when_off() {
+    let stock = variant_set(true, true, true);
+    assert_eq!(v35_set(stock, false), stock);
+    assert_ne!(v35_set(stock, true), stock);
+    assert!(indirect_program(true, b"", b"").is_none());
+}
+
+#[test]
+#[ignore = "requires a matching user pack"]
+fn v35_light_checks_actual_source_and_bindings() {
+    use super::{Pack, Stage, USUAL};
+    let path = std::env::var_os("TEQUILA_TEST_PACK").expect("pack fixture");
+    let pack = Pack::open(std::path::Path::new(&path)).unwrap();
+    let e = pack.entry((INDIRECT_ID, Stage::Compute, USUAL)).unwrap();
+    let usual = pack.code(e);
+    let bind = &pack.map.bytes()[e.at..e.at + e.bindings];
+    assert_eq!(indirect_program(true, &usual, bind), Some(INDIRECT_CODE));
+    assert!(indirect_program(false, &usual, bind).is_none());
+    let mut bad = bind.to_vec();
+    bad[0] ^= 1;
+    assert!(indirect_program(true, &usual, &bad).is_none());
+    let mut other = usual.to_vec();
+    other[120] ^= 1;
+    assert!(indirect_program(true, &other, bind).is_none());
+    assert!(crate::render::renewed::v35_light_interface(&usual, INDIRECT_CODE));
+}
+
 fn variant_set(light: bool, with_paint: bool, with_skin: bool) -> u128 {
     let mut h = blake3::Hasher::new();
     for v in VARIANTS {
@@ -126,7 +178,7 @@ fn variant_set(light: bool, with_paint: bool, with_skin: bool) -> u128 {
 #[cfg(test)]
 pub(in crate::render) fn audit_identity(vendor: u32) -> u128 {
     if vendor == super::super::driver_profile::NVIDIA && super::super::dlss_inputs::says("LARP_PC_NATIVE_SHADERS") {
-        variant_set(lighting(), paint(), skin())
+        v35_set(variant_set(lighting(), paint(), skin()), steady_light())
     } else {
         0
     }
@@ -135,7 +187,7 @@ pub(in crate::render) fn audit_identity(vendor: u32) -> u128 {
 pub(super) fn identity() -> u128 {
     static DIGEST: OnceLock<u128> = OnceLock::new();
     if !enabled() { return 0; }
-    *DIGEST.get_or_init(|| variant_set(lighting(), paint(), skin()))
+    *DIGEST.get_or_init(|| v35_set(variant_set(lighting(), paint(), skin()), steady_light()))
 }
 
 // The previous digest is only eligible to locate an inventory, never to skip validation.
@@ -144,7 +196,8 @@ pub(in crate::render) fn previous_seeds() -> impl Iterator<Item = u128> {
     // inventory. Individual PSOs remain keyed by their actual bytecode.
     let light = lighting();
     let on = enabled();
-    [(on && skin()).then(|| variant_set(light, paint(), false)),
+    [(on && steady_light()).then(|| variant_set(light, paint(), skin())),
+     (on && skin()).then(|| variant_set(light, paint(), false)),
      (on && paint()).then(|| variant_set(light, false, false)),
      (on && light).then(|| variant_set(false, false, false))].into_iter().flatten()
 }
@@ -194,6 +247,12 @@ fn compatible(v: &Variant, usual: &[u8], bindings: &[u8]) -> bool {
 }
 
 pub(super) fn select(hash: u64, usual: &[u8], bindings: &[u8]) -> Option<&'static [u8]> {
+    if hash == INDIRECT_ID && enabled() && steady_light() {
+        let picked = indirect_program(true, usual, bindings);
+        static REPORTED: OnceLock<()> = OnceLock::new();
+        REPORTED.get_or_init(|| tracing::info!(v35_steady_light=picked.is_some(), "Cuba Libre 3.5: indirect light"));
+        return picked;
+    }
     if hash == SKIN.hash {
         let on = enabled() && skin();
         let program = skin_program(on, usual, bindings);

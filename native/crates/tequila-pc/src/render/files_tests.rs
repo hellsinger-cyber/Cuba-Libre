@@ -238,6 +238,60 @@ fn r19_mip_first_reuse_is_not_a_downgrade_and_only_mip_zero_is_full_recovery() {
 }
 
 #[test]
+fn v33_short_mip_partition_uses_both_the_descriptor_and_latest_target() {
+    let d = MipDetail::default();
+    let idle = MipDemand { target: 3, open: false, flying: false };
+    d.short(idle, 0, 3, 10); // all available levels, exactly those the title chose
+    d.short(idle, 0, 2, 10); // still has a finer mip during a downgrade
+    d.short(MipDemand { target: 10, ..idle }, 0, 4, 10);
+    for (open, flying) in [(false, false), (true, false), (false, true), (true, true)] {
+        let demand = MipDemand { open, flying, ..idle };
+        d.short(demand, 0, 4, 10); // descriptor gap four, effective gap one
+        d.short(demand, 4, 5, 10); // descriptor wants less than the streaming target
+        d.short(demand, 0, 5, 10);
+    }
+    let line = d.to_string();
+    assert!(line.starts_with("v33_mip_chosen=1 v33_mip_finer_ready=1 v33_mip_invalid_target=1"));
+    for state in ["idle", "open", "flying", "both"] {
+        assert!(line.contains(&format!(" v33_mip_gap1_{state}=2")));
+        assert!(line.contains(&format!(" v33_mip_gap2plus_{state}=1")));
+    }
+}
+
+#[test]
+fn v33_streamed_mip_snapshot_follows_requested_issued_and_published_levels() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 1024, 1024, 1, 11, 98), 2);
+    let handle = f.hand_out(&file.range(Kind::InPlace, 4, None));
+    b.read(handle, 0, &file.tiled[..file.layout.bytes_from(4) as usize], true);
+    f.issued(handle);
+    assert!(matches!(f.seen(handle, None), Seen::Coming));
+    f.settle();
+    let check = |coming| {
+        assert!(matches!(f.seen(handle, None), Seen::Here { what: Some(_), coming: c, .. } if c == coming));
+    };
+    check(false);
+    f.set_levels(handle, 1);
+    check(false);
+    let (from, to) = file.levels(1, 4, 0);
+    b.read(handle, from, &file.tiled[from as usize..to as usize], true);
+    f.issued(handle);
+    check(true);
+    f.settle();
+    assert!(f.now(handle, None, Duration::ZERO).is_some());
+    assert!(f.now(handle, Some(&view_from(1)), Duration::ZERO).is_some());
+    let counts = &f.counts;
+    assert_eq!(counts.view_mips.each_ref().map(|n| n.load(Relaxed)), [0, 1, 1, 3]);
+    let line = f.line();
+    assert!(line.contains("v33_mip_chosen=2 v33_mip_finer_ready=0 v33_mip_invalid_target=0"));
+    assert!(line.contains("v33_mip_gap2plus_idle=0 v33_mip_gap2plus_open=1 v33_mip_gap2plus_flying=1 v33_mip_gap2plus_both=0"));
+    b.holds(handle, &file, 1);
+    f.release(handle);
+    b.quiet();
+}
+
+#[test]
 fn r19_mip_view_compares_file_levels_even_for_partial_resources() {
     assert_eq!(view_mip_bin(0, 0, 0), 0);
     assert_eq!(view_mip_bin(3, 2, 1), 1); // the view itself asked for mip 3

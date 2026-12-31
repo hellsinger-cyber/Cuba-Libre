@@ -100,6 +100,10 @@ pub(super) fn trace_resources(line: &mut String) {
         c.draw_table_empty.load(Relaxed), c.draw_table_retained.load(Relaxed), c.draw_target_walks_saved.load(Relaxed));
     let _ = write!(line, " sum_v29_slice_checks={} sum_v29_slice_hits={} sum_v29_slice_slots={}",
         c.draw_slice_checks.load(Relaxed), c.draw_slice_hits.load(Relaxed), c.draw_slice_slots.load(Relaxed));
+    let space = &s.r.space.counts;
+    let _ = write!(line, " sum_v32_piece_calls={} sum_v32_piece_bytes={} sum_v32_piece_us={} sum_v32_piece_failed={}",
+        space.v32_piece_calls.load(Relaxed), space.v32_piece_bytes.load(Relaxed),
+        space.v32_piece_us.load(Relaxed), space.v32_piece_failed.load(Relaxed));
     s.r.textures.trace_retirement(line);
 }
 

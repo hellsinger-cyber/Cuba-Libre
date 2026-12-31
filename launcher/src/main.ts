@@ -109,6 +109,16 @@ import './picker/picker.css'
 import { createTrophiesPage } from './trophies/trophies'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
+
+/** Profiles imported from older launchers can carry a different renderer. */
+function nativeLaunch(launch: LaunchOptions): LaunchOptions {
+  return { ...launch, engine: 'native' }
+}
+
+function nativeConfig(profile: Config): Config {
+  return { ...profile, launch: nativeLaunch(profile.launch) }
+}
+
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
 type VodkaImportReport = Omit<BaseImportReport, 'config'> & { config: Config }
 type TequilaImportReport = Omit<BaseTequilaImportReport, 'config'> & { config: Config }
@@ -138,6 +148,7 @@ const TITLE_CASE: Values = {
   hardware: 'Hardware',
   native: 'Native / DLAA (Experimental)',
   quality: 'Quality',
+  'quality+': 'Quality+',
   balanced: 'Balanced',
   performance: 'Perf',
   'ultra quality': 'Ultra Quality (Experimental)',
@@ -225,7 +236,7 @@ let outsideGame = false
 /** Only a development build has a benchmark beside its launcher. */
 let benchmarkAvailable = false
 let benchmarkResult: string | null = null
-/** Where the native engine would find MFGUnlocker.dll. Not looked for while the classic one is chosen. */
+/** Where Native would find MFGUnlocker.dll. */
 let mfgStatus: MfgStatus | undefined
 let mfgRequest = 0
 
@@ -308,9 +319,9 @@ const nativeMfgTexts: Record<NativeMfg, string> = {
   off: 'MFG-Unlocker is off: with the native engine, an RTX 40 stays at 2×.',
 }
 
-/** That, or nothing where it is no question: the classic engine makes them without the file, an RTX 50 does by itself. */
+/** An RTX 50 handles multi-frame generation directly. */
 function nativeMfg(): NativeMfg | undefined {
-  if (config.launch.engine !== 'native' || !mfgStatus) return undefined
+  if (!mfgStatus) return undefined
   if (!isNvidiaGpu() || /RTX\s*50\d\d/i.test(hardware?.gpu ?? '')) return undefined
   if (['fsr', 'xess'].includes(settingValue('frame_generator'))) return undefined
   if (!mfgStatus.found) return 'missing'
@@ -341,6 +352,8 @@ function isBusyProcess(): boolean {
 }
 
 function settingValue(key: string): string {
+  // Backups can contain a mode intended for a different display.
+  if (key === 'upscaler_mode' && unsupportedQualityPlus()) return 'quality'
   return pendingSettingWrites[key] ?? values[key] ?? 'default'
 }
 
@@ -387,9 +400,7 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
-  if (key === 'engine') return { disabled: true, offHint: 'Cuba Libre v3.1.0 uses the Native PC renderer.' }
-  // (First: with the native engine nothing else brings such a row to life.)
-  if (config.launch.engine === 'native' && nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
+  if (nativeNotes[key]) return { disabled: true, offHint: nativeNotes[key] }
 
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -603,7 +614,7 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push('try Frame Generation Off')
     const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
-    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality+' || mode === 'quality') {
       tips.push('lower Upscaler Mode to Balanced or Performance')
     }
     if (config.launch.console === 'series-x') {
@@ -766,7 +777,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   }
 
   // Save a changed upscaler and its compatible mode atomically.
-  if (key === 'upscaler' && unsupportedNative()) {
+  if (key === 'upscaler' && unsupportedQualityPlus()) {
+    values.upscaler_mode = pendingSettingWrites.upscaler_mode = 'quality'
+    label = 'Quality+ unavailable, switched to Quality · Upscaler'
+  } else if (key === 'upscaler' && unsupportedNative()) {
     values.upscaler_mode = pendingSettingWrites.upscaler_mode = 'quality'
     label = 'DLAA unavailable, switched to Quality · Upscaler'
   }
@@ -927,9 +941,7 @@ function playingSince(): string {
 
 /** What the runner says of a native Play (src-tauri/src/process.rs). */
 const NATIVE_STARTING = 'Starting the native version'
-const NATIVE_FELL_BACK = 'The native version did not start: playing the classic one'
 
-const PREPARE_SHADERS_HINT = 'Translate and cache the game\'s shaders ahead of play'
 const PREPARE_NATIVE_SHADERS_HINT = 'Full pipeline preparation. For normal starts, Play reuses the compatible cache.'
 
 function getPageTitleHtml(): string {
@@ -1131,7 +1143,7 @@ function updateChrome(): void {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
     if (btn.dataset.process === 'shaders') {
       btn.disabled ||= !ready
-      btn.title = config.launch.engine === 'native' ? PREPARE_NATIVE_SHADERS_HINT : PREPARE_SHADERS_HINT
+      btn.title = PREPARE_NATIVE_SHADERS_HINT
     }
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
@@ -1268,25 +1280,38 @@ const seriesSDlaaSizes = new Set([
 
 function allowsNative(): boolean {
   if (config.launch.console !== 'series-s') return true
-  return config.launch.engine === 'native' && /\bRTX/i.test(hardware?.gpu ?? '') &&
+  return /\bRTX/i.test(hardware?.gpu ?? '') &&
     settingValue('upscaler') === 'dlss' && seriesSDlaaSizes.has(config.launch.resolution)
 }
 
+// Match Native's aligned 1360×768 DLSS input. XeSS as a frame generator is independent.
+function allowsQualityPlus(): boolean {
+  return config.launch.console === 'series-s' && config.launch.resolution === '1920x1080' &&
+    settingValue('upscaler') === 'dlss'
+}
+
+function unsupportedQualityPlus(): boolean {
+  const raw = pendingSettingWrites.upscaler_mode ?? values.upscaler_mode
+  return raw === 'quality+' && !allowsQualityPlus()
+}
+
 function choicesFor(key: string, choices: string[]): string[] {
-  return key === 'upscaler_mode' && !allowsNative() ? choices.filter(c => c !== 'native') : choices
+  if (key !== 'upscaler_mode') return choices
+  return choices.filter(c => (c !== 'native' || allowsNative()) && (c !== 'quality+' || allowsQualityPlus()))
 }
 
 function unsupportedNative(): boolean {
   return settingValue('upscaler_mode') === 'native' && !allowsNative()
 }
 
-function dropNativeOnSeriesS(): void {
+function ensureCompatibleMode(): void {
+  if (unsupportedQualityPlus()) saveTitleSetting('upscaler_mode', 'quality', 'Quality+ requires Series S, 1080p and DLSS. Upscaler Mode')
   if (unsupportedNative()) saveTitleSetting('upscaler_mode', 'quality', 'DLAA unavailable at these settings. Upscaler Mode')
 }
 
 function renderUpscalerModeSelectHtml(id: string, disabled = false): string {
   const def = definitions.get('upscaler_mode')
-  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'])
+  const choices = choicesFor('upscaler_mode', def?.choices ?? ['native', 'ultra quality', 'quality+', 'quality', 'balanced', 'performance', 'ultra performance'])
   const current = settingValue('upscaler_mode')
   const opts: [string, string][] = [
     ['default', 'Auto'],
@@ -1367,10 +1392,7 @@ function updateShaderDrawer(): void {
     if (hasDeterminate) {
       msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
-      msgEl.textContent =
-        config.launch.engine === 'native'
-          ? 'Checking game files and graphics card…'
-          : 'Scanning game shader archives (~1–2 min on first pass)…'
+      msgEl.textContent = 'Checking game files and graphics card…'
     } else {
       msgEl.textContent = process.message
     }
@@ -1473,7 +1495,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Cuba Libre runtime</strong>
+            <strong>Cuba Libre Native runtime</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? 'Included with Cuba Libre' : 'Extract the complete Play folder beside Cuba Libre.exe.',
             )}</small>
@@ -1587,14 +1609,13 @@ function renderQuickGraphicsInner(): string {
   const fg = settingValue('frame_generation')
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
-  const native = config.launch.engine === 'native'
   const mfg = fg === '3x' || fg === '4x' ? nativeMfg() : undefined
 
-  const lighting = native && (config.launch.privateLight ?? 'smooth') !== 'r15'
-  const dayEligible = lighting && up === 'dlss' && ['quality', 'ultra quality'].includes(settingValue('upscaler_mode')) &&
+  const lighting = (config.launch.privateLight ?? 'smooth') !== 'r15'
+  const dayEligible = lighting && up === 'dlss' && ['quality', 'quality+', 'ultra quality'].includes(settingValue('upscaler_mode')) &&
     ['1920x1080', '2560x1440'].includes(config.launch.resolution)
-  const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections', label: string, hint: string, ready: boolean) => {
-    const on = config.launch[key] ?? (key !== 'distanceShadows')
+  const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections' | 'finerHair' | 'steadyIndirect', label: string, hint: string, ready: boolean) => {
+    const on = config.launch[key] ?? !['distanceShadows', 'finerHair', 'steadyIndirect'].includes(key)
     return `
       <div class="quick-item">
         <div class="quick-copy">
@@ -1622,17 +1643,13 @@ function renderQuickGraphicsInner(): string {
 
   return `
     <div class="quick-grid">
-      <div class="quick-item native-switch" data-engine="${native ? 'native' : 'classic'}">
+      <div class="quick-item native-switch" data-engine="native">
         <div class="quick-copy">
-          <label class="quick-label" for="quick-engine">Experimental: Native PC renderer</label>
+          <label class="quick-label" for="quick-engine">PC renderer</label>
           <small class="quick-hint">A Windows program made from your own copy of the game. Its first start can take half an hour or more.</small>
         </div>
         <div class="quick-pair">
-          <label class="switch">
-            <input id="quick-engine" type="checkbox" disabled aria-disabled="true" data-option="engine"${native ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
-          <small class="quick-hint engine-state">${native ? 'Native' : 'Classic'}</small>
+          <output id="quick-engine" class="quick-hint engine-state" data-option="engine" data-no-i18n>Native</output>
         </div>
       </div>
       ${row(
@@ -1646,9 +1663,10 @@ function renderQuickGraphicsInner(): string {
       ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         'Upscaler',
-        config.launch.console === 'series-s' && up === 'dlss'
-          ? allowsNative() ? 'Native / DLAA renders at the selected resolution.' : 'For DLAA use Native PC, RTX and a supported size such as 1920×1080.'
-          : 'Draws at a lower resolution and upscales the picture.',
+        settingValue('upscaler_mode') === 'quality+' ? 'Quality+ renders at 1360×768 for 1920×1080 output.'
+          : config.launch.console === 'series-s' && up === 'dlss'
+            ? allowsNative() ? 'Native / DLAA renders at the selected resolution.' : 'DLAA requires RTX and a supported size such as 1920×1080.'
+            : 'Draws at a lower resolution and upscales the picture.',
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
@@ -1683,7 +1701,7 @@ function renderQuickGraphicsInner(): string {
         </div>
       </div>
       ${visualSwitch('rainFidelity', 'Rain Fidelity',
-        'Boosts rain during showers and fades the boost as skies clear. Daylight edges also softens spray speckles. Applies at launch.', native)}
+        'Boosts rain during showers and fades the boost as skies clear. Daylight edges also softens spray speckles. Applies at launch.', true)}
       ${row(
         'Light & shadows',
         'Smooth protects dark edges and highlights. High also raises eligible lighting and shadow defaults. Applies at launch.',
@@ -1691,7 +1709,7 @@ function renderQuickGraphicsInner(): string {
           { value: 'r15', label: 'Original', title: 'Original lighting without the Smooth or High adjustments' },
           { value: 'smooth', label: 'Smooth', title: 'Guarded HDR sharpening for DLSS Quality and Ultra Quality with Daylight edges' },
           { value: 'high', label: 'High', title: 'Also raise default lighting, local and soft shadows. May cost GPU time and VRAM.' },
-        ], !native),
+        ]),
       )}
       <div class="quick-item quick-item-engine">
         <div class="quick-copy">
@@ -1704,7 +1722,11 @@ function renderQuickGraphicsInner(): string {
         </div>
       </div>
       ${visualSwitch('paintReflections', 'Car paint reflections',
-        'Spreads reflection samples over eight frames on dry car paint. Native NVIDIA hardware RT. Applies at launch.', native)}
+        'Spreads reflection samples over eight frames on dry car paint. Native NVIDIA hardware RT. Applies at launch.', true)}
+      ${visualSwitch('finerHair', 'Finer hair (test)',
+        'Uses a separate pair of hair shaders with DLSS or DLAA on NVIDIA. The first launch may take longer.', up === 'dlss')}
+      ${visualSwitch('steadyIndirect', 'Steady indirect light (test)',
+        'Blends indirect light across more frames. Check moving objects for trails. Applies at launch.', true)}
       ${visualSwitch('daylightEdges', 'Daylight edges',
         'Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Quality or Ultra Quality, and HDR RCAS at 1080p or 1440p.', dayEligible)}
       ${visualSwitch('distanceShadows', 'Sun shadow distance (test)',
@@ -1980,6 +2002,18 @@ function cpuProfileNotes(): string {
 
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
+  if (field.control === 'status') {
+    return `
+      <div class="setting-row native-switch" data-row-key="engine" data-engine="native">
+        <div class="setting-info">
+          <label class="setting-label" for="${id}">${esc(field.label)}</label>
+          <p class="setting-desc">${esc(field.description)}</p>
+        </div>
+        <div class="setting-control-cell">
+          <output id="${id}" class="engine-state" data-option="engine" data-no-i18n>Native</output>
+        </div>
+      </div>`
+  }
   const val = config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
@@ -2056,7 +2090,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         value="${esc(val)}" placeholder="stable" aria-label="Mip bias mode or numeric offset">
       <datalist id="bias-modes">${field.choices?.map(([v]) => `<option value="${esc(v)}"></option>`).join('')}</datalist>`
   } else if (field.control === 'toggle') {
-    const on = field.words ? val === field.words[1] : !!val
+    const on = !!val
     controlHtml = `
       ${extraAction}
       <label class="switch">
@@ -2077,9 +2111,8 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       </div>`
   }
 
-  const engine = field.key === 'engine'
   return `
-    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}${engine ? ' native-switch' : ''}" data-row-key="${esc(field.key)}"${engine ? ` data-engine="${esc(val)}"` : ''}${dimTitle(dim)}>
+    <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}"${dimTitle(dim)}>
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
@@ -2136,6 +2169,7 @@ function renderPathSettingRow(key: keyof Paths): string {
 }
 
 function renderFieldByKey(key: string): string {
+  if (nativeNotes[key]) return ''
   if (key === 'aspectRatio') return renderAspectRatioRow()
   const def = definitions.get(key)
   if (def) return renderTitleSettingRow(def)
@@ -2933,6 +2967,7 @@ function drawSettingsTabContent(): void {
 
   const filterKeys = (keys: string[], groupLabel: string): string =>
     keys
+      .filter(key => !nativeNotes[key])
       .map(key => {
         const def = definitions.get(key)
         if (def && matches(groupLabel, key, def.label, def.description, ...def.choices)) {
@@ -2947,11 +2982,9 @@ function drawSettingsTabContent(): void {
       .join('')
 
   const engineHtml = filterKeys(advancedEngineFields, 'engine performance tuning')
-  const overridesHtml =
-    filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') +
-    (matches('shader replacements folder override', 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
+  const overridesHtml = filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker')
 
-  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
+  const advancedDefs = [...definitions.values()].filter(def => def.advanced && !nativeNotes[def.key])
   let untestedCount = 0
   const untestedGroupsHtml = advancedGroups
     .map(group => {
@@ -3683,9 +3716,8 @@ async function refreshReady(): Promise<void> {
   void refreshMfgStatus()
 }
 
-/** Looks for MFGUnlocker.dll where a start does. The classic engine does not need it. */
+/** Looks for MFGUnlocker.dll where a start does. */
 async function refreshMfgStatus(): Promise<void> {
-  if (config.launch.engine !== 'native') return
   const request = ++mfgRequest
   const next = await invoke<MfgStatus>('mfg_status', { config }).catch(() => undefined)
   if (!next || request !== mfgRequest || JSON.stringify(next) === JSON.stringify(mfgStatus)) return
@@ -3805,11 +3837,16 @@ async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
+    // Imported or restored settings may bypass the interactive change handlers.
+    if (kind === 'play' && unsupportedQualityPlus()) {
+      values.upscaler_mode = pendingSettingWrites.upscaler_mode = 'quality'
+      if (!await flushSettingWrites('Quality (1080p DLSS Quality+ unavailable)')) return
+    }
     if (kind === 'play' && unsupportedNative()) {
-      setNotice('Series S DLAA requires Native PC, RTX, DLSS and a supported resolution such as 1920×1080. Select Quality to use other settings.', true)
+      setNotice('Series S DLAA requires RTX, DLSS and a supported resolution such as 1920×1080. Select Quality to use other settings.', true)
       return
     }
-    await invoke<void>('start_process', { config, kind, changes: {}, benchmark })
+    await invoke<void>('start_process', { config: nativeConfig(config), kind, changes: {}, benchmark })
   } catch (error) {
     telemetry.startedAt = null
     setNotice(error, true)
@@ -3981,20 +4018,19 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  if (key === 'engine' || nativeNotes[key]) return
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
   Object.assign(config.launch, { [key]: value })
-  if (key === 'console' || key === 'resolution' || key === 'engine') dropNativeOnSeriesS()
+  if (key === 'console' || key === 'resolution') ensureCompatibleMode()
   // Each console has its preset: graphics quality back to the game's own for that
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'paintReflections' ? 'Car paint reflections' : key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : key === 'engine' ? 'Native PC renderer' : field?.label ?? key
+  const label = key === 'finerHair' ? 'Finer hair' : key === 'steadyIndirect' ? 'Steady indirect light' : key === 'paintReflections' ? 'Car paint reflections' : key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
-  const on = field?.words ? value === field.words[1] : value
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof on === 'boolean' ? (on ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
-  if (key === 'engine') void refreshMfgStatus()
   if (key.startsWith('troph') && tab === 'Trophies') trophiesPage.changed(key)
 }
 
@@ -4014,7 +4050,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
       return
     }
   } else if (target instanceof HTMLInputElement) {
-    if (target.type === 'checkbox') value = field?.words ? field.words[target.checked ? 1 : 0] : target.checked
+    if (target.type === 'checkbox') value = target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
   } else if (key === 'subrenderWorkers') {
     value = Number(target.value)
@@ -4107,7 +4143,7 @@ async function importSettings(): Promise<void> {
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
     const result = await invoke<ImportedSettings>('import_settings', { path: chosen, dataDir, config })
-    config.launch = result.config.launch
+    config.launch = nativeLaunch(result.config.launch)
     values = result.values
     hasSettingsBackup = true
     setNotice(`Imported ${result.settingsCount} graphics settings and ${result.launchCount} launch options. Your previous settings were backed up.`)
@@ -4179,6 +4215,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   const resetKeys = (keys: string[]) => {
     let launchChanged = false
     for (const key of keys) {
+      if (key === 'engine' || nativeNotes[key]) continue
       if (key === 'resolution') {
         config.launch.resolution = boot.defaultLaunch.resolution
         launchChanged = true
@@ -4368,7 +4405,7 @@ async function applySetupFix(id: string): Promise<boolean> {
           config.launch.console = preset.console
           await saveConfig('Console: Series S')
         }
-        dropNativeOnSeriesS()
+        ensureCompatibleMode()
         if (preset.texture !== 'default' && settingValue('texture_detail') !== preset.texture) {
           saveTitleSetting('texture_detail', preset.texture, 'Texture Detail')
           await flushSettingWrites('Recommended settings')
@@ -4436,7 +4473,7 @@ function renderSetupRow(check: SetupCheck): string {
 /** What the native version made from the game's files, how large it is, and a way to delete it. */
 function renderNative(): string {
   const n = nativeState
-  if (!n || (config.launch.engine !== 'native' && n.missing.length && !n.madeBytes && !n.pipelineBytes)) return ''
+  if (!n) return ''
   const status = n.running ? 'Game running' : n.made && !n.missing.length ? 'Ready' : 'Not made yet'
   const dot = n.running || (n.made && !n.missing.length) ? 'ok' : 'hollow'
   const nothing = !n.madeBytes && !n.pipelineBytes
@@ -4976,7 +5013,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       // PS5 Pro runs as Series X (its texture pool), as in VODKA and LMB.
       if (config.launch.console !== 'series-x') {
         config.launch.console = 'series-x'
-        dropNativeOnSeriesS()
+        ensureCompatibleMode()
         void saveConfig('Console: Series X').catch(() => undefined)
         refreshSettingsViewPreservingFocus()
       }
@@ -4993,10 +5030,8 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
+      // Installing a runtime must preserve the selected renderer profile.
       await installRuntimeIds(toInstall)
-      if (isNvidiaGpu()) {
-        applyBestPreset()
-      }
       break
     }
     case 'reload-settings':
@@ -5186,7 +5221,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
           sourceDir: tequilaPreview.sourceDir,
           options: tequilaOptions,
         })
-        config = report.config
+        config = nativeConfig(report.config)
         tequilaReport = report
         modsPage.reset()
         trophiesPage.reset()
@@ -5239,7 +5274,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
           sourceDir: vodkaPreview.sourceDir,
           options: vodkaOptions,
         })
-        config = report.config
+        config = nativeConfig(report.config)
         vodkaReport = report
         await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
         updateChrome()
@@ -5954,7 +5989,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v3.1.0 · Stability</span>
+                    <span class="cuba-edition" data-no-i18n>v3.7.0 · Stability</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
@@ -5973,7 +6008,7 @@ function mountShell(): void {
                   <button type="button" class="btn primary btn-launch teq-play-cta" id="topbar-launch" data-action="topbar-launch">
                     ${icons.play}<span>Play</span>
                   </button>
-                  <button type="button" class="btn teq-shaders-btn" data-process="shaders" title="${PREPARE_SHADERS_HINT}">
+                  <button type="button" class="btn teq-shaders-btn" data-process="shaders" title="${PREPARE_NATIVE_SHADERS_HINT}">
                     ${icons.shaders}<span>Prepare Shaders</span>
                   </button>
                 </div>
@@ -6042,7 +6077,7 @@ async function main(): Promise<void> {
     invoke<boolean>('game_running').catch(() => false),
     invoke<boolean>('benchmark_available').catch(() => false),
   ])
-  boot = started
+  boot = { ...started, config: nativeConfig(started.config), defaultLaunch: nativeLaunch(started.defaultLaunch) }
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
   outsideGame = running === true
@@ -6060,9 +6095,6 @@ async function main(): Promise<void> {
       if (process.active && !wasActive) resetLiveMetrics(process.kind)
       // (A first native start makes its files for a long time before there is a game.)
       else if (process.active && wasStarting && process.message !== NATIVE_STARTING) telemetry.startedAt = Date.now()
-      if (process.active && process.message.startsWith(NATIVE_FELL_BACK)) {
-        setNotice(process.message, true, [{ label: 'Open Logs Folder', action: 'open-logs' }])
-      }
       if (!process.active) {
         stopping = false
         nativeProgress = null

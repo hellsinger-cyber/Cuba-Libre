@@ -57,6 +57,8 @@ export interface LaunchOptions {
   rainFidelity: boolean
   daylightEdges: boolean
   paintReflections: boolean
+  finerHair: boolean
+  steadyIndirect: boolean
   distanceShadows: boolean
   privateLight: 'r15' | 'smooth' | 'high'
   dsTriggers: boolean

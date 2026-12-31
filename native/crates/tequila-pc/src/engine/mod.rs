@@ -48,6 +48,7 @@ pub mod shapes;
 mod small;
 mod spins;
 mod split;
+mod steady_reflections;
 mod sun_shadow_width;
 mod tables;
 mod textures;
@@ -135,6 +136,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        steady_reflections::install(crate::title::BUILD, base);
         phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;

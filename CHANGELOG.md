@@ -1,15 +1,41 @@
 # Cuba Libre changes
 
-## v3.1.0 Stability
+## v3.7.0 Stability · Native
 
-- Bounded reuse of free texture space under pressure, guarded optional relocation cooldown, exact-layout block-compressed tail sharing and improved memory demotion attribution.
-- Selected community RC1 temporal sequence, GPU copy ordering and RR surface lifetime corrections. Mesh packing remains excluded.
-- Daylight and Rain Fidelity now support DLSS Quality at 1080p and 1440p. Earlier visual controls retained.
-- 65 targeted renderer test groups passed; 147 selected cache items accepted. Game performance and visual comparison remain pending. See [validation](docs/cuba-libre/v3.1.0-validation.md).
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM and Windows 11**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+>
+> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
 
-## v3.0.0 Stability
+The local desktop profile keeps Series S, 1920×1080, DLSS Quality+ (1360×768), XeSS 2×, hardware RT and RCAS 0.3. All visual options carry over from v3.6.0.
 
-- Earlier response to memory pressure, guarded texture reuse adapted from Beddie, expanded GPU draw diagnostics. The reference drive still had a sustained slowdown; v3.1.0 targets it.
+* The renderer skips a stencil reference update when only the unused upper bits changed. The first state of a fresh command list is always emitted. `v37_stencil_saved` counts newly avoided calls.
+* One cached graphics pipeline associated with a long mission stall receives an earlier slot after existing priority entries. The exact draw, topology variant and cache entry must match. The existing warm-up budget is unchanged.
+* The existing GPU timestamp samples now distinguish direct and indirect work for six colour targets at 1360×768. The `v37_plus_` fields cover whole sampled runs and cannot identify the cost of a single shader. The settings log records changes to shadow levels separately. RT and raster shadow modes stay as configured.
+
+The three independent environment switches `CUBA_V37_STENCIL=0`, `CUBA_V37_PSO=0` and `CUBA_V37_MIX=0` disable stencil reuse, mission prioritization and the new GPU breakdown respectively. Use one at a time for diagnosis. No shader, cache format, pipeline key or frame generation mode changed. Real FPS and visual results require a gameplay comparison.
+
+## v3.6.0 Stability · Native
+
+The desktop test starts at 1920×1080 with Series S, DLSS Quality+, XeSS frame generation 2×, hardware ray tracing and RCAS 0.3. Quality+ draws at 1360×768. Standard Quality draws at 1280×720. The additional 13.3% input pixels may cost GPU time. Select Quality in the launcher and set Upscaler Sharpening to Auto (0.2) for the earlier image settings.
+
+* Quality+ uses the existing daylight and rain filters. Other output sizes or upscalers fall back to Quality. Native DLAA remains selectable.
+* In paired SDR presentations with XeSS 2×, the renderer can keep the exclusive HUD-free image valid through Present. Depth and motion still use immediate copies. Disable this extension with `CUBA_V36_XESS=0`.
+* On a small texture allocation miss during confirmed WDDM demotion the renderer checks recently released slots once before growing the heap. Set `CUBA_V36_SMALL_REFIT=0` to skip this check. Uploaded bytes are not a measure of VRAM saved.
+* Get a clean baseline before enabling mods. The Mods tab manages the Play/mods folder and load order. When a plugin loads, Native may leave out CPU scheduling optimizations for compatibility. Compare frame times after each change.
+
+Gameplay performance and visual quality still require a test drive.
+
+## v3.5.0 Stability · Native only
+
+The desktop test profile uses Series S, 2560×1440, DLSS Ultra Quality, XeSS frame generation 2× and hardware ray tracing. The separate laptop edition starts at 1920×1080 with the same rendering profile and automatic memory and worker budgets. Either resolution can be changed. The launcher still uses Play/tequila.exe as its Native host. It cannot run the Classic renderer.
+
+* Pipeline preparation keeps the existing protected set. It can prioritize six previously delayed draws and warm additional cached states only with sufficient free RAM, commit headroom, GPU budget and time. The 16 GB laptop skips the extra batch.
+* Long frames report overlapping waits separately from time with no identified cause. Displayed frame counts with frame generation are distinct from rendered FPS.
+* A guarded correction helps keep ray-traced objects in reflections near a distance threshold. The launcher also offers **Finer hair (test)** and **Steady indirect light (test)**. Both start off. Try one at a time and restart. The hair variant is generated separately from the player's files. The light shader requires a known source and bindings. The original pack stays in place.
+* This build has no measured gameplay speedup. Test a repeatable route at the same time of day and compare frame times and image quality.
 
 ## v2.9.0 Stability
 

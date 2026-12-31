@@ -602,6 +602,8 @@ impl Pipelines {
         self
     }
 
+    pub(super) fn has_hair_pair(&self) -> bool { self.shared.pack.hair_pair() }
+
     pub(crate) fn most(&self) -> usize {
         self.most
     }
@@ -1141,6 +1143,7 @@ impl Programs {
         let shader = |stage, hash| {
             let program = match p.form {
                 0 => pack.program(hash, stage),
+                super::pack::FINE_HAIR if p.graphics.is_some() && !quad => pack.fine_program(hash, stage),
                 // (Of a draw's programs only one is ours as a rule: the other is the title's in any case.)
                 super::pack::TITLES if p.graphics.is_some() => pack.second(hash, stage, super::pack::TITLES).unwrap_or_else(|| pack.program(hash, stage)),
                 form => pack.second(hash, stage, form).unwrap_or_else(|| Err(format!("no form {form} of {} program {hash:016x} in the pack", super::pack::name(stage)))),
@@ -3032,9 +3035,59 @@ pub(crate) mod tests {
         check_disk_variants(WarmSet::Cuba29);
     }
 
-    fn check_disk_variants(set: WarmSet) {
-        use crate::render::ahead::{self, OFTEN, Wanted, name_of};
-        use std::collections::HashSet;
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v34_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba34);
+    }
+
+    #[test]
+    #[ignore = "read-only check of the four v3.6 session entries with TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v37_real_cached_variants() {
+        use crate::render::ahead::{self, Wanted, name_of, V37_DRAW};
+        let (root, pipelines, matching) = read_only_test_pipelines();
+        let folder = root.join("Profile/cache/pipelines/pc");
+        let catalog = created::pipelines(&folder.join("created.bin")).unwrap();
+        let mut history = ahead::read_history(&folder);
+        let cached = |p: &Pipeline, quad| pipelines.cached_for_start(p, quad);
+        let mut disk: Vec<Name> = vec![
+            0xf6cf10cd1507d97a92360f370a1d4d91, 0x4352ea0e4ef9e6e8d161ecf201c3fe40,
+            0x553e5688126b5dd59ba8e25300df7001, 0x7d442f66fabad96093b12dc2058794eb,
+        ];
+        for draw in [
+            0x8c6bcbe7bb9eb5a3cbe70ea917d836d0, 0x2a3437f80395e70af9a0904418ad10a1,
+            0x5d0e8403b6a3738e539314d7407efe34, V37_DRAW,
+        ] {
+            let p = catalog.iter().find(|p| name_of(p, false) == draw).unwrap();
+            let id = pipelines.missing(p, false).unwrap().1;
+            println!("v37 draw={draw:032x} quad=false disk={id:032x}");
+            assert!(cached(p, false));
+            if draw == V37_DRAW { assert_eq!(id, 0x7d442f66fabad96093b12dc2058794eb); }
+            disk.swap_remove(disk.iter().position(|&n| n == id).unwrap());
+            assert!(!pipelines.shared.compiled.as_ref().unwrap().get(id).unwrap().is_empty());
+            if matching {
+                let t = pipelines.trial(p, false, None, None).unwrap();
+                assert!(t.state.is_some() && t.given.is_some() && t.name == id);
+                println!("v37 driver accepted archived state in {:?}", t.took);
+            }
+        }
+        let room = 6144;
+        ahead::prioritize(&mut history, room, include_str!("private_priority.txt"));
+        let (protected, _) = ahead::protect(&mut history, room, &catalog, WarmSet::Cuba34, cached);
+        let prefix = protected + ahead::v35_promote(&mut history[protected..], cached);
+        let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let mut original = ids(&history);
+        let i = original.iter().position(|&n| n == V37_DRAW).unwrap();
+        assert_eq!(ahead::v37_promote(&mut history, prefix, room, |_, _| false), (i + 1, 0));
+        assert_eq!(ids(&history), original);
+        assert_eq!(ahead::v37_promote(&mut history, prefix, room, cached), (i + 1, 1));
+        original[prefix..=i].rotate_right(1);
+        assert_eq!(ids(&history), original);
+        assert_eq!(original.iter().filter(|&&id| id == V37_DRAW).count(), 1);
+        println!("v37 rank {} -> {} protected={protected}", i + 1, prefix + 1);
+    }
+
+    fn read_only_test_pipelines() -> (std::path::PathBuf, Pipelines, bool) {
         let root = std::path::PathBuf::from(std::env::var_os("TEQUILA_TEST_R7").unwrap());
         let (read_only, head) = compiled::Compiled::r11_read_only(&root.join("Profile/cache/pipelines/pc"));
         let local = std::env::var_os("TEQUILA_TEST_R11_AGILITY").is_some();
@@ -3055,8 +3108,15 @@ pub(crate) mod tests {
         assert_eq!(&head[..32], &current[..32]);
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::with(&device, pack, 0, Some(read_only)).unwrap();
+        (root, pipelines, current == head)
+    }
+
+    fn check_disk_variants(set: WarmSet) {
+        use crate::render::ahead::{self, OFTEN, Wanted, name_of};
+        use std::collections::HashSet;
+        let (root, pipelines, matching) = read_only_test_pipelines();
         let mut catalog = crate::render::created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
-        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) {
+        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) {
             // The final state was first seen on this PC. Use the same supplementary
             // catalog as startup, including it when testing an aged out history.
             catalog.extend(crate::render::created::pipelines(&root.join("Profile/cache/pipelines/pc/created.bin")).unwrap());
@@ -3072,6 +3132,7 @@ pub(crate) mod tests {
             let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
             assert_eq!(ids(&wanted), targets.iter().map(|&(_, id)| id).collect::<Vec<_>>());
             let previous = match set {
+                WarmSet::Cuba34 => WarmSet::Cuba29,
                 WarmSet::Cuba29 => WarmSet::Cuba25,
                 WarmSet::Cuba25 => WarmSet::Cuba24,
                 WarmSet::Cuba24 => WarmSet::Cuba21,
@@ -3088,9 +3149,23 @@ pub(crate) mod tests {
                 WarmSet::R13 => WarmSet::R12,
                 _ => WarmSet::R11,
             };
-            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) {
+            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) {
                 let kept = previous.targets().len();
-                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba29 {
+                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba34 {
+                    assert_eq!(ahead::v24_selected(&wanted), 16);
+                    assert_eq!(ahead::v25_selected(&wanted), 16);
+                    assert_eq!(ahead::v29_selected(&wanted), 2);
+                    assert_eq!(ahead::v34_selected(&wanted[..kept]), 0);
+                    assert_eq!(ahead::v34_selected(&wanted), 6);
+                    &[
+                        (false, Some(0x61ffe2ea2b3f5dc9)),
+                        (false, Some(0xdba0fdf678e23878)),
+                        (false, Some(0xc285e7ce025594ed)),
+                        (false, Some(0x18ab551e9fb6568d)),
+                        (false, Some(0x2a37a441e400548e)),
+                        (false, Some(0x30196e65bb85355c)),
+                    ]
+                } else if set == WarmSet::Cuba29 {
                     assert_eq!(ahead::v24_selected(&wanted), 16);
                     assert_eq!(ahead::v25_selected(&wanted), 16);
                     assert_eq!(ahead::v29_selected(&wanted[..kept]), 0);
@@ -3303,7 +3378,7 @@ pub(crate) mod tests {
             // v1.9 PC. Count these against the unmodified history, too.
             let recorded = ids(&local).into_iter().collect::<HashSet<_>>();
             let missing_before = previous.targets().iter().filter(|(_, id)| !recorded.contains(id)).count();
-            if !matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) { assert_eq!(missing_before, 0); }
+            if !matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) { assert_eq!(missing_before, 0); }
             assert_eq!(ahead::protect(&mut old, room, &catalog, previous, cached), (previous.targets().len(), missing_before));
             let original = ids(&old);
             if set == WarmSet::Cuba16 {
@@ -3332,7 +3407,7 @@ pub(crate) mod tests {
             // the local history, not absent from the compiled disk cache.
             let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).map_or(0, |i| i + 1)).collect();
             let recovered = missing_before + prior.iter().filter(|&&slot| slot == 0).count();
-            if matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29) {
+            if matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) {
                 let kept = previous.targets().len();
                 let new = &targets[kept..];
                 let mut aged = old.clone();
@@ -3425,7 +3500,7 @@ pub(crate) mod tests {
             let stored = pipelines.shared.compiled.as_ref().unwrap();
             let blob = stored.get(id).expect("intact compiled PSO");
             assert!(!blob.is_empty());
-            if current == head {
+            if matching {
                 let t = pipelines.trial(of, *quad, None, None).unwrap();
                 assert!(t.state.is_some() && t.given.is_some() && t.name == id);
                 println!("{set:?} PSO {id:032x} driver accepted archived state in {:?}", t.took);

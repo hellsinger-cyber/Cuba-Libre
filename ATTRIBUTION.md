@@ -1,6 +1,6 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v3.7.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
@@ -75,3 +75,7 @@ Adapted from [Tequila Native v1.0.1-rc1](https://github.com/Ememas07/tequila/rel
 - [freshdyn0, PR 87](https://github.com/Ememas07/tequila/pull/87), after LarpSandwich Native. The temporal index for hair, foliage and soft shadow edges is extended on identified full writes in long_noise.rs.
 - [Compute readbacks](https://github.com/Ememas07/tequila/commit/e44208d6), originally 600fda25. Separate counters for compute and graphics queues, including both queue orders in recorder tests.
 - [RR surface lifetime](https://github.com/Ememas07/tequila/commit/92369937), adapted from Darner fdfb78aa by trustno1-coder. The retirement guard covers Cuba Libre's map handoff as well.
+
+## Native rendering in v3.5.0
+
+The optional hair translator, distance stability for RT reflections and indirect lighting are adapted from [Tequila v1.1.0](https://github.com/recompdev/tequila/tree/v1.1.0) under GPL-3.0-or-later. The indirect-light shader credits [Beer-XOF](https://git.gtahub.st/Beer-XOF/Beer) and the original contributors in its source. Cuba Libre adds local pack compatibility checks, a separate hair file, controls and tests.

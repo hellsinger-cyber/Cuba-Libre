@@ -52,7 +52,7 @@ pub(super) fn any() -> bool {
     OURS.into_iter().any(Who::there) || asked().who != Who::Own
 }
 
-/// An upscaler and how much of the output's width and height is drawn for it (bits of a float).
+/// An upscaler and its requested scale (float bits or the Quality+ tag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Choice {
     who: Who,
@@ -73,8 +73,41 @@ pub(crate) fn ask(which: Option<u32>) {
     ASKED.store(which.unwrap_or(NOTHING), Relaxed);
 }
 
-pub(crate) fn ask_part(part: Option<f64>) {
-    ASKED_PART.store((part.unwrap_or(f64::from(PART)).clamp(0.2, 1.0) as f32).to_bits(), Relaxed);
+// Scale 0 is outside the [0.2, 1.0] request range. Use it as the named
+// preset until the real provider and output are known at reset. A numeric
+// LARP_UPSCALER_SCALE override of 0.71 remains a free scale on all outputs.
+const QUALITY_PLUS: u32 = 0;
+const PLUS_PART: f32 = 0.71;
+
+fn scale_request(part: Option<f64>, from_menu: bool) -> u32 {
+    if from_menu && part == Some(0.71) {
+        QUALITY_PLUS
+    } else {
+        (part.unwrap_or(f64::from(PART)).clamp(0.2, 1.0) as f32).to_bits()
+    }
+}
+
+pub(crate) fn ask_part(part: Option<f64>, from_menu: bool) {
+    ASKED_PART.store(scale_request(part, from_menu), Relaxed);
+}
+
+pub(crate) fn quality_plus_supported(series_s: bool, dlss: bool, output: [u32; 2]) -> bool {
+    series_s && dlss && output == [1920, 1080]
+}
+
+impl Choice {
+    fn fraction(self) -> f32 {
+        if self.part == QUALITY_PLUS { PLUS_PART } else { f32::from_bits(self.part) }
+    }
+
+    fn for_output(self, series_s: bool, output: [i32; 2]) -> [i32; 2] {
+        let scale = if self.part == QUALITY_PLUS && !quality_plus_supported(series_s, self.who == Who::Dlss, output.map(|n| n as u32)) {
+            PART
+        } else {
+            self.fraction()
+        };
+        drawn(series_s, self.who, output, scale)
+    }
 }
 
 /// Who that number means: one that is not to be had leaves the engine's own.
@@ -95,14 +128,14 @@ fn asked() -> Choice {
 }
 
 /// Who does it if it goes as the player wishes.
-pub(super) fn wish() -> Who {
+pub(crate) fn wish() -> Who {
     asked().who
 }
 
 /// How much of the output's width is drawn if it goes as the player wishes; none: the engine's own upscaler has the say.
 pub(crate) fn part() -> Option<f32> {
     let wish = asked();
-    (wish.who != Who::Own).then(|| f32::from_bits(wish.part))
+    (wish.who != Who::Own).then(|| wish.fraction())
 }
 
 /// The same of what the engine was told last, which is what it draws ([`frame_begins`] has it told anew a moment after the player's wish): the size it
@@ -110,14 +143,14 @@ pub(crate) fn part() -> Option<f32> {
 pub(super) fn drawn_part() -> Option<f32> {
     let now = (*held(&TAKEN)).unwrap_or_else(asked);
     let told = Some(DRAWN.load(Relaxed)).filter(|&bits| bits != 0);
-    (now.who != Who::Own).then(|| f32::from_bits(told.unwrap_or(now.part)))
+    (now.who != Who::Own).then(|| told.map_or_else(|| now.fraction(), f32::from_bits))
 }
 
 /// Streaming also needs the render fraction when the title uses its own temporal upscaler.
 pub(crate) fn streaming_part() -> f32 {
     let Some(now) = *held(&TAKEN) else { return 1.0 };
     let drawn = DRAWN.load(Relaxed);
-    f32::from_bits(if drawn == 0 || now.who == Who::Own { now.part } else { drawn })
+    if drawn == 0 || now.who == Who::Own { now.fraction() } else { f32::from_bits(drawn) }
 }
 
 /// The part of the output's width the engine was told to draw, the bits of it (0: it has not asked since the last reset).
@@ -125,7 +158,10 @@ static DRAWN: AtomicU32 = AtomicU32::new(0);
 
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), f32::from_bits(self.part))
+        if self.part == QUALITY_PLUS {
+            return write!(f, "{}, Quality+ requested (Series S 1080p DLSS only, otherwise Quality)", self.who.name());
+        }
+        write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), self.fraction())
     }
 }
 
@@ -150,8 +186,8 @@ pub(crate) fn who() -> Who {
 
 /// Which one in the place of the engine's own it has, and the size it draws in for a picture so large (none: its own, or nobody has asked yet).
 pub(super) fn draws_for([width, height]: [u32; 2]) -> Option<(&'static str, [u32; 2])> {
-    let Choice { who, part } = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
-    Some((who.name(), drawn(who, [width, height].map(|n| n as i32), f32::from_bits(part)).map(|n| n as u32)))
+    let now = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
+    Some((now.who.name(), now.for_output(small(), [width, height].map(|n| n as i32)).map(|n| n as u32)))
 }
 
 /// How long a wish stands before a reset is asked for: the card holds all the old targets until it is through with them, and somebody who goes
@@ -236,8 +272,8 @@ fn for_console(small: bool, who: Who, output: [i32; 2], part: f32) -> f32 {
 }
 
 /// How large the engine draws for an output so large. (All of it from Tequila's `dlss.rs`, the most that is lit after larp-more-better v0.6.3.)
-fn drawn(who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
-    let part = for_console(small(), who, output, part);
+fn drawn(series_s: bool, who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
+    let part = for_console(series_s, who, output, part);
     // One part for both sides, so that the picture keeps its shape.
     let part = part.min((SQUARES * GRID) as f32 / output[0].max(output[1]).max(1) as f32);
     // (DLSS at the full size takes the output as it is, 1080 lines too.)
@@ -249,12 +285,11 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
     // SAFETY: the function whose place this took, called as it was.
     let engine: extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32 = unsafe { std::mem::transmute(SIZE.load(Acquire)) };
     let said = engine(fsr, width, height, of_width, of_height);
-    let Choice { who, part } = taken();
-    if who == Who::Own {
+    let now = taken();
+    if now.who == Who::Own {
         return said;
     }
-    let part = f32::from_bits(part);
-    let [w, h] = drawn(who, [of_width, of_height], part);
+    let [w, h] = now.for_output(small(), [of_width, of_height]);
     if of_width > 0 && w > 0 {
         DRAWN.store((w as f32 / of_width as f32).to_bits(), Relaxed);
     }
@@ -318,6 +353,7 @@ mod tests {
 
     #[test]
     fn sizes_are_in_full_squares_and_never_more_than_the_output_or_what_can_be_lit() {
+        let drawn = |who, size, part| drawn(false, who, size, part);
         let two_thirds = 2.0 / 3.0;
         assert_eq!([Who::Dlss, Who::Fsr].map(|who| drawn(who, [1920, 1080], 1.0)), [[1920, 1080], [1920, 1072]]);
         assert_eq!(drawn(Who::Dlss, [3840, 2160], two_thirds), [2560, 1440]);
@@ -332,6 +368,24 @@ mod tests {
         let dlss = |small, output, part| for_console(small, Who::Dlss, output, part);
         assert_eq!([dlss(true, [2560, 1440], 1.0), dlss(true, [3840, 2160], 1.0), dlss(true, [2560, 1440], 0.99), dlss(true, [2560, 1440], 0.77)], [1.0, PART, PART, 0.77]);
         assert_eq!([for_console(true, Who::Fsr, [2560, 1440], 1.0), dlss(false, [3840, 2160], 1.0)], [PART, 1.0]);
+    }
+
+    #[test]
+    fn v36_quality_plus_keeps_numeric_overrides_and_only_extends_1080p_series_s_dlss() {
+        let hd = [1920, 1080];
+        let qhd = [2560, 1440];
+        let plus = Choice { who: Who::Dlss, part: scale_request(Some(0.71), true) };
+        let custom = Choice { who: Who::Dlss, part: scale_request(Some(0.71), false) };
+        let default = Choice { who: Who::Dlss, part: scale_request(None, true) };
+        assert_eq!(plus.for_output(true, hd), [1360, 768]);
+        assert_eq!(plus.for_output(false, hd), [1280, 720]);
+        assert_eq!(plus.for_output(true, qhd), [1712, 960]);
+        assert_eq!(default.for_output(true, hd), [1280, 720]);
+        assert_ne!(plus, custom);
+        assert_eq!(custom.for_output(true, qhd), [1824, 1024]);
+        for who in [Who::Fsr, Who::Xess] {
+            assert_eq!(Choice { who, ..plus }.for_output(true, hd), [1280, 720]);
+        }
     }
 
     #[test]

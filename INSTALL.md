@@ -1,6 +1,13 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v3.1.0 Stability on Windows
+# Install Cuba Libre v3.7.0 Stability on Windows
+
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM and Windows 11**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+>
+> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -11,21 +18,18 @@
 - The launcher uses [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If the launcher reports missing Visual C++ libraries, install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 - You need the complete, compatible game installation you are entitled to use. The project does not provide the game, keys, saves or a prepared executable.
 
-## 1. Download and extract
+## 1. Extract the Windows release
 
-Download the private Windows x64 archive and SHA256SUMS.txt. Verify the SHA-256 with Get-FileHash -Algorithm SHA256, then extract the entire ZIP into a new writable directory on an SSD. Do not overwrite an existing Cuba Libre installation. The package is unsigned; preserve the supplied D3D12 folders. The package contains no game files or personal profile.
-
-For a clean build from source, use a separate writable output directory. It contains the following files.
+Download **Cuba-Libre-v3.7.0-Windows-x64.zip** from the release assets. Extract the entire archive to a new writable directory such as C:\Games\Cuba-Libre-v3.7.0. If you have an earlier version, leave it in place and back up your profile before importing any saves. The matching source archive is for developers.
 
 ```text
-Windows/
+Cuba-Libre-v3.7.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
-    tequila.exe             Internal compatibility engine
+    tequila.exe             Native host and preparation tool
     D3D12/                  Microsoft Agility runtime
     native/                 Native runtime and its D3D12 copy
-    shader-replace/         Replacement programs supplied with this build
     xess/                   Intel XeSS runtime
     SDL3.dll
 ```
@@ -43,7 +47,7 @@ Windows/
 
 ## 3. Choose graphics settings
 
-For a baseline, start with the detected console profile and frame generation off. For a v3.1.0 playtest on RTX, try Series S, 1440p DLSS Quality (1712x960 internally), hardware RT and Smooth; Daylight edges now supports Quality at 1080p and 1440p. Change one option at a time. Use F9 to compare real FPS and frame time on the same route. Choose XeSS 2× if desired. F10 opens the quick menu.
+For a baseline, start with the detected console profile and frame generation off. Change one option at a time. Use F9 to compare real FPS and frame time on the same route. Choose XeSS 2× if desired. F10 opens the quick menu.
 
 **DLSS** is an optional download. Open **Runtimes** and install the relevant NVIDIA component for the feature you select. Ray Reconstruction and frame generation may require additional components and compatible hardware. An uninstalled optional package is normal. Third-party add-ons, including MFG-Unlocker, are outside the base installation.
 
@@ -51,7 +55,7 @@ The Native engine stays enabled. On Series S, select a specific supported resolu
 
 With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 and 2560×1440. Choose a specific size instead of Auto.
 
-To reproduce the historical v1.5.0 reference profile, select **Series S**, **2560×1440**, hardware RT, DLSS **Ultra Quality**, **Smooth** lighting and **Fidelity** water. Enable **Daylight edges**, **Sun shadow distance (test)** and **RT light fix (experimental)**. Use XeSS 2× for the first frame generation comparison. DLSS Ultra Quality reconstructs 1440p from 1968×1104 here. [Read the test notes](README.md#1440p-field-notes) for the differences between rendered and generated frames.
+The v3.7.0 desktop comparison uses **Series S**, **1920×1080**, hardware RT, DLSS **Quality+**, **Smooth** lighting, **Fidelity** water, **XeSS 2×** and **0.3** sharpening. Choose **Quality+** under DLSS after setting the output resolution. This mode reconstructs 1080p from 1360×768. At 1440p, choose Quality or another supported mode. [Compare the modes](README.md#graphics-settings).
 
 ![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
 

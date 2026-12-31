@@ -43,8 +43,16 @@ fn retain_picture(allowed: bool, paired: bool, many: u32, size: [u32; 2], render
     // Motion and depth stay at render resolution with immediate copies.
     let verified = matches!((size, render),
         ([1920, 1080], [1920, 1080]) | ([2560, 1440], [1968, 1104]))
-        || (uq && size == [1920, 1080] && render == [1472, 832]);
+        || (uq && size == [1920, 1080] && render == [1472, 832])
+        || (uq && size == [1920, 1080] && render == [1360, 768] && quality_plus_retention());
     allowed && paired && many == 1 && verified
+}
+
+// Quality+ uses the same exclusive 1080p output as Ultra Quality. Keep
+// depth and motion immediate, and preserve the existing failure latch.
+fn quality_plus_retention() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| super::dlss_inputs::says("CUBA_V36_XESS"))
 }
 
 static RETAIN_FAILED: AtomicBool = AtomicBool::new(false);
@@ -682,6 +690,20 @@ mod tests {
         ] {
             assert!(!retain_picture(enabled, pair, many, size, render, false));
         }
+    }
+
+    #[test]
+    fn v36_quality_plus_only_retains_the_paired_sdr_picture() {
+        let hd = [1920, 1080];
+        let plus = [1360, 768];
+        assert_eq!(retain_picture(true, true, 1, hd, plus, true), quality_plus_retention());
+        assert!(!retain_picture(false, true, 1, hd, plus, true));
+        assert!(!retain_picture(true, false, 1, hd, plus, true));
+        assert!(!retain_picture(true, true, 2, hd, plus, true));
+        assert!(!retain_picture(true, true, 1, hd, plus, false));
+        assert!(!retain_picture(true, true, 1, hd, [1280, 720], true));
+        assert_eq!(validity(DEPTH, true), ONLY_NOW);
+        assert_eq!(validity(MOTION, true), ONLY_NOW);
     }
 
     #[test]

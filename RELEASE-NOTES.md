@@ -1,13 +1,30 @@
-# Cuba Libre v3.1.0 · Stability
+# Cuba Libre v3.7.0 · Stability
 
-Private Windows x64 playtest of an independent Tequila Native fork.
+Windows x64 · Native D3D12 · Test build
 
-**New:** bounded texture-memory reuse, reduced repeated optional relocation under sustained pressure, exact-layout compressed mip sharing, improved Daylight/Rain filters at DLSS Quality (1080p/1440p), and selected community RC1 noise, copy ordering and RR surface lifetime corrections. Earlier fidelity options stay available. NVIDIA mesh packing remains off.
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM and Windows 11**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+>
+> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
 
-**Verified on RTX 3050 8 GB / i5-10400F / 32 GB:** 65 targeted renderer test groups passed, 147/147 selected cache pipelines accepted, isolated allocation scenario 64 → 32 MiB, 1440p dry HDR filter median 0.375 → 0.273 ms. These are technical measurements, not gameplay FPS gains. v3.1.0 gameplay testing is pending. See the [validation notes](docs/cuba-libre/v3.1.0-validation.md).
+## What changed
 
-**Downloads:** Windows runtime ZIP, corresponding source ZIP, SHA256SUMS.txt. Extract to a new folder. Your own complete, legally obtained compatible game installation is required. No game files, personal profiles, saves or driver caches are included. The package is unsigned; initial Native preparation may be required. Read INSTALL.md and verify SHA-256 before running.
+- Earlier preparation for one previously delayed mission pipeline when the exact entry is cached.
+- Fewer redundant D3D12 stencil updates when only unused register bits change.
+- Separate 1080p Quality+ GPU timings for direct, indirect and mixed draw runs, plus a log of effective shadow levels.
 
-**Playtest target:** Series S, 1440p DLSS Quality, XeSS 2×, hardware RT, Smooth. Compare the same route before and after leaving an interior, with six minutes of busy traffic and warmed caches. Report real FPS, 1% lows, sustained dips and image-quality regressions.
+Shader programs, pipeline keys and the warm-up budget are unchanged. Existing hardware RT, Smooth and High lighting, water, rain, paint and Native DLAA options remain available.
 
-Credits and licensing: see ATTRIBUTION.md, THIRD-PARTY-NOTICES.md and LICENSE. Experimental, no guarantees.
+## Install
+
+Extract **Cuba-Libre-v3.7.0-Windows-x64.zip** to a new folder. Open **Cuba Libre.exe**, choose your own compatible game folder and check **PC Setup**. Keep the two D3D12 folders as supplied. Install optional DLSS components in **Runtimes** before selecting DLSS. Keep your previous profile and back it up before importing saves.
+
+For the desktop test, select Series S, 1920×1080, DLSS Quality+, XeSS 2×, hardware RT, Smooth lighting and sharpening 0.3. Quality+ renders at 1360×768. First launch can validate or prepare local files for your hardware.
+
+## Validation and limits
+
+The reference RTX 3050 accepted all four recent pipeline entries and a separate sample of 153 cached states. Standalone XeSS presentation tests passed. Actual mission frame times, sustained FPS, visual quality and recovery after heavy action still need gameplay validation.
+
+**Cuba-Libre-v3.7.0-source.zip** contains the matching project source. Use **SHA256SUMS.txt** to check both archives. No game files, personal profile, saves, settings or driver cache are supplied.

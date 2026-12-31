@@ -299,21 +299,39 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 WarmSet::Cuba24
             } else if std::env::var("CUBA_LIBRE_V29_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::Cuba25
-            } else {
+            } else if std::env::var("CUBA_V34_PSO").is_ok_and(|v| v.trim() == "0") {
                 WarmSet::Cuba29
+            } else {
+                WarmSet::Cuba34
             };
             let cached = |p: &super::desc::Pipeline, quad| r.programs.pipelines.cached_for_start(p, quad);
             let (protected, recovered) = if protect {
                 let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
                 super::ahead::protect(&mut before, room, all, set, cached)
             } else { (0, 0) };
+            let v35_enabled = recent && set == WarmSet::Cuba34 && before.len() >= room
+                && !std::env::var("CUBA_V35_PSO").is_ok_and(|v| v.trim() == "0");
+            let host = v35_enabled.then(v35_host).flatten();
+            let memory = if recent { card::memory_used() } else { None };
+            let v35_limit = v35_capacity(v35_enabled, r.programs.pipelines.most(), host, memory);
+            let v35_selected = if v35_limit > 0 {
+                super::ahead::v35_promote(&mut before[protected..], cached)
+            } else { 0 };
+            let v37_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_V37_PSO").is_ok_and(|v| v.trim() == "0");
+            let v37_prefix = protected + v35_selected;
+            let (v37_rank, v37_selected) = if v37_enabled {
+                super::ahead::v37_promote(&mut before, v37_prefix, room, cached)
+            } else { (0, 0) };
+            tracing::info!(v37_enabled, v37_rank, v37_selected, v37_prefix, "Cuba Libre 3.7: cached mission PSO");
             let selected = &before[..protected];
             let v24_selected = super::ahead::v24_selected(selected);
             let v25_selected = super::ahead::v25_selected(selected);
             let v29_selected = super::ahead::v29_selected(selected);
-            tracing::info!(first, protected, recovered, room, recent, ?set, v24_selected, v25_selected, v29_selected, "Cuba Libre 2.1: prioritized cached pipelines");
+            let v34_selected = super::ahead::v34_selected(selected);
+            tracing::info!(first, protected, recovered, room, recent, ?set, v24_selected, v25_selected, v29_selected, v34_selected, "Cuba Libre 2.1: prioritized cached pipelines");
             let tail = if recent {
-                super::ahead::tail_size(before.len(), room, card::memory_used())
+                super::ahead::tail_size(before.len(), room, memory)
             } else { 0 };
             let there = r.programs.ahead(&before[..before.len().min(room - tail)], 0);
             match driver::wake(&device) {
@@ -325,14 +343,23 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
             let others = often(OFTEN, all, &before);
             tracing::info!(ms = lookup.elapsed().as_millis() as u64, "pc-ahead: looked up frequent pipelines");
+            let mut extension = (Vec::new(), 0);
             let (now, common) = if tail == 0 {
                 let now = r.programs.ahead(&others, there);
                 (now, now - there)
             } else {
                 let (batch, common) = super::ahead::frequent_tail(&before[there..room], &others, set, |p| cached(p, false));
-                (r.programs.ahead(&batch, there), common)
+                let now = r.programs.ahead(&batch, there);
+                if v35_limit > 0 {
+                    extension = super::ahead::v35_extension(&before[there..], &batch, v35_limit, cached);
+                }
+                (now, common)
             };
-            let _ = scheduled.send(());
+            let (extra, v35_misses) = extension;
+            tracing::info!(v35_enabled, v35_limit, v35_selected, v35_misses, v35_hits=extra.len(),
+                v35_local=before.len(), v35_host_mib=?host.map(|a| a.map(|n| n >> 20)),
+                "Cuba Libre 3.5: cached history plan");
+            let _ = scheduled.send(extra);
             let local = now - common;
             tracing::info!("PC renderer: {local} pipelines of earlier runs are made ahead, and {common} of {} that are often drawn with", others.len());
             let new = descriptions.iter().find(|l| l.path == own).and_then(|l| l.get().ok()).map_or(0, |all| r.programs.keep(all));
@@ -355,6 +382,37 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     Ok(())
 }
 
+// Keep the regular three-quarter queue first. Additional restores are only
+// for a full local history and leave at least one eighth of PSO slots free.
+// Allow for firmware reservations on a 32 GiB PC. Commit is a separate
+// constraint, including when Windows has a small or disabled paging file.
+fn v35_host() -> Option<[u64; 3]> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: this API fills a caller-owned plain structure of the specified size.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some([m.ullTotalPhys, m.ullAvailPhys, m.ullAvailPageFile])
+    }
+}
+
+fn v35_capacity(enabled: bool, most: usize, host: Option<[u64; 3]>, vram: Option<[u64; 2]>) -> usize {
+    if enabled && most >= 8192
+        && host.is_some_and(|[total, free, commit]| total >= 30 << 30 && free >= 8 << 30 && commit >= 10 << 30)
+        && vram.is_some_and(|[used, budget]| budget.saturating_sub(used) >= 768 << 20)
+    { 768.min(most / 8) } else { 0 }
+}
+
+// Only feed the existing workers near the end of the initial queue. Leave
+// time for the last batch, and abandon the unsent tail on the first pressure
+// signal. No longer deadline or separate wait after the user picks Play Now.
+fn v35_batch(waiting: u64, remaining: Duration, capacity: usize) -> Result<usize, &'static str> {
+    if remaining < Duration::from_secs(6) { return Err("deadline margin"); }
+    if capacity == 0 { return Err("memory pressure"); }
+    if waiting > 128 { return Ok(0); }
+    Ok(32.min(capacity))
+}
+
 // Disk readiness and live D3D12 PSOs are different. Wait only for this process's
 // initial queue, before game code runs. No new cache key or second compile list.
 fn warm_exit(left: u64, elapsed: Duration, stalled: Duration, limit: Duration) -> Option<&'static str> {
@@ -364,28 +422,32 @@ fn warm_exit(left: u64, elapsed: Duration, stalled: Duration, limit: Duration) -
     else { None }
 }
 
-fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<()>) {
+fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<Vec<Wanted>>) {
     use crate::panels::waiting::{self, Wish};
     let limit = std::env::var("TEQUILA_R5_WARM_SECONDS").ok()
         .and_then(|v| v.parse::<u64>().ok()).unwrap_or(120).min(180);
     if limit == 0 || waiting::wish() != Wish::Wait { return; }
     let started = Instant::now();
-    if queued.recv_timeout(Duration::from_secs(limit.min(4))).is_err() {
+    let Ok(extra) = queued.recv_timeout(Duration::from_secs(limit.min(4))) else {
         tracing::warn!("Private R21: cache queue not published in time, continuing asynchronously");
         return;
-    }
+    };
     let first = pipelines.stats();
     if first.waiting == 0 { return; }
     let total = first.made + first.failed + first.waiting;
     if !waiting::warming() { return; }
     pipelines.hurry(true);
-    let mut previous = first.waiting;
+    let mut previous = first.made + first.failed;
+    let mut v35_queued = 0;
+    let mut v35_stop = None;
+    let planned = total + extra.len() as u64;
     let mut changed = Instant::now();
     let mut logged = Instant::now();
-    tracing::info!(total, left=previous, limit, "Private R21: restoring cached pipelines");
+    tracing::info!(total, left=first.waiting, limit, "Private R21: restoring cached pipelines");
     let reason = loop {
         let s = pipelines.stats();
-        if s.waiting < previous { changed = Instant::now(); previous = s.waiting; }
+        let finished = s.made + s.failed;
+        if finished > previous { changed = Instant::now(); previous = finished; }
         if let Some(reason) = warm_exit(s.waiting, started.elapsed(), changed.elapsed(), Duration::from_secs(limit)) {
             break reason;
         }
@@ -394,7 +456,21 @@ fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<()>) {
             Wish::End => { waiting::over(); crate::system::gone(0); }
             Wish::Wait => {}
         }
-        let fraction = total.saturating_sub(s.waiting) as f32 / total as f32;
+        if v35_stop.is_none() && v35_queued < extra.len() && s.waiting <= 128 {
+            let remaining = Duration::from_secs(limit).saturating_sub(started.elapsed());
+            let capacity = v35_capacity(true, pipelines.most(), v35_host(), card::memory_used());
+            match v35_batch(s.waiting, remaining, capacity) {
+                Ok(count) => {
+                    let end = (v35_queued + count).min(extra.len());
+                    for (p, quad) in &extra[v35_queued..end] {
+                        drop(pipelines.prepare(p, *quad));
+                    }
+                    v35_queued = end;
+                }
+                Err(reason) => v35_stop = Some(reason),
+            }
+        }
+        let fraction = finished as f32 / planned as f32;
         waiting::at(fraction.min(0.99), None);
         if logged.elapsed() >= Duration::from_secs(10) {
             tracing::info!(left=s.waiting, restored=s.from_disk, "Private R21: cache warmup progress");
@@ -404,6 +480,7 @@ fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<()>) {
     };
     pipelines.hurry(false);
     let end = pipelines.stats();
+    tracing::info!(v35_queued, v35_unsent=extra.len() - v35_queued, ?v35_stop, "Cuba Libre 3.5: cached history queue");
     tracing::info!(reason, left=end.waiting, restored=end.from_disk, failed=end.failed,
         ms=started.elapsed().as_millis() as u64, "Private R21: cache warmup ended");
     waiting::begins();
@@ -437,6 +514,33 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v35_capacity_needs_ram_commit_and_vram() {
+        let host = Some([30 << 30, 8 << 30, 10 << 30]);
+        let gpu = Some([4 << 30, (4 << 30) + (768 << 20)]);
+        let cap = v35_capacity(true, 8192, host, gpu);
+        assert_eq!(cap, 768);
+        assert!(6144 + cap >= 6793 + 4 + 8);
+        assert!(6144 + cap <= 8192 - 1024);
+        assert_eq!(v35_capacity(false, 8192, host, gpu), 0);
+        assert_eq!(v35_capacity(true, 4096, host, gpu), 0);
+        assert_eq!(v35_capacity(true, 8192, None, gpu), 0);
+        assert_eq!(v35_capacity(true, 8192, host, None), 0);
+        assert_eq!(v35_capacity(true, 8192, host, Some([5, 4])), 0);
+        for low in [[16 << 30, 12 << 30, 12 << 30], [32 << 30, 7 << 30, 12 << 30], [32 << 30, 12 << 30, 9 << 30]] {
+            assert_eq!(v35_capacity(true, 8192, Some(low), gpu), 0);
+        }
+    }
+
+    #[test]
+    fn v35_batches_stop_before_deadline_or_under_pressure() {
+        let sec = Duration::from_secs;
+        assert_eq!(v35_batch(129, sec(30), 768), Ok(0));
+        assert_eq!(v35_batch(128, sec(6), 768), Ok(32));
+        assert_eq!(v35_batch(1, sec(30), 0), Err("memory pressure"));
+        assert_eq!(v35_batch(1, sec(5), 768), Err("deadline margin"));
+    }
 
     #[test]
     fn the_engine_is_told_that_it_gets_on_only_while_pipelines_are_made() {

@@ -313,11 +313,12 @@ pub(super) fn usual() -> Duration {
     SHOWN.usual()
 }
 
-/// It shows another one.
-pub(super) fn shown() {
+/// Another real frame. If presented synchronously, pass the already timed
+/// host interval, including SDK work around the swap-chain call.
+pub(super) fn shown(present: Option<(Instant, u64)>) {
     static RATE: Mutex<Option<(Rate, super::recovery::Series)>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
-    let (past, slow, felt, detail) = {
+    let (past, slow, felt, detail, hitch) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let (rate, trace) = rate.get_or_insert_with(|| {
             loading("first present");
@@ -331,15 +332,17 @@ pub(super) fn shown() {
         if world_drawn() {
             crate::engine::jobs::frame(took);
         }
-        let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn());
+        let world = world_drawn();
+        let (felt, hitch) = rate.slow.frame_at(so_far(), took, usual, now, present, world);
         let past = rate.one(now, drawn);
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
         let detail = if super::recovery::enabled() {
             trace.sample(now, took, drawn, tequila_input::map_updating())
         } else { None };
-        (past, slow, felt, detail)
+        (past, slow, felt.filter(|_| world), detail, hitch)
     };
     if let Some(detail) = detail { detail.report(); }
+    if let Some(hitch) = hitch { hitch.report(); }
     if let Some(line) = felt {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately", super::driver::lately());

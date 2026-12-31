@@ -518,6 +518,16 @@ impl Record {
         self.loaded.is_none() && self.own.is_none()
     }
 
+    // Snapshot together with r.shown. No later handle lookup, since that
+    // could refer to a different request by the time the view is returned.
+    fn mip_demand(&self) -> Option<MipDemand> {
+        self.streamed().then_some(MipDemand {
+            target: self.target,
+            open: !self.changes.is_empty(),
+            flying: self.flying != 0,
+        })
+    }
+
     fn new(key: Key, layout: Option<Arc<Layout>>, kind: Kind) -> Record {
         Record {
             key,
@@ -731,6 +741,7 @@ struct Counts {
     tail_miss: [AtomicU64; 6],
     /// Valid streamed views returned, including repeated use. One increment per view.
     view_mips: [AtomicU64; 4],
+    detail: MipDetail,
     retired_outside: AtomicU64,
     scene_limits: AtomicU64,
     scene_early_entries: AtomicU64,
@@ -890,15 +901,71 @@ fn view_mip_bin(asked: u32, base: u32, first: u32) -> usize {
     }
 }
 
-fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, views: Option<&[AtomicU64; 4]>, tail: Option<u32>) -> Option<FileTexture> {
+// One additional increment only on the two legacy short-view paths. A
+// descriptor beginning at zero can mean "all that is there". A streamed
+// range whose requested first level is 3 already meets that request at 3.
+#[derive(Clone, Copy)]
+struct MipDemand {
+    target: u32,
+    open: bool,
+    flying: bool,
+}
+
+#[derive(Default)]
+struct MipDetail {
+    chosen: AtomicU64,
+    finer_ready: AtomicU64,
+    invalid_target: AtomicU64,
+    // One level short or at least two. State of this handle at lookup:
+    // no pending work, open change, sent for publication, or both.
+    gaps: [[AtomicU64; 4]; 2],
+}
+
+impl MipDetail {
+    #[inline]
+    fn short(&self, request: MipDemand, asked: u32, offered: u32, levels: u32) {
+        debug_assert!(offered > asked);
+        let wanted = asked.max(request.target);
+        let counter = if request.target >= levels {
+            &self.invalid_target
+        } else if offered == wanted {
+            &self.chosen
+        } else if offered < wanted {
+            &self.finer_ready
+        } else {
+            let state = usize::from(request.open) + 2 * usize::from(request.flying);
+            &self.gaps[usize::from(offered - wanted > 1)][state]
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+}
+
+impl std::fmt::Display for MipDetail {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "v33_mip_chosen={} v33_mip_finer_ready={} v33_mip_invalid_target={}",
+            self.chosen.load(Relaxed), self.finer_ready.load(Relaxed), self.invalid_target.load(Relaxed))?;
+        for (gap, row) in ["gap1", "gap2plus"].into_iter().zip(&self.gaps) {
+            for (state, count) in ["idle", "open", "flying", "both"].into_iter().zip(row) {
+                write!(out, " v33_mip_{gap}_{state}={}", count.load(Relaxed))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, counts: &Counts, demand: Option<MipDemand>, tail: Option<u32>) -> Option<FileTexture> {
     let adjusted = match tail {
         Some(first) => tex.view_from(words, first)?,
         None => tex.view(words)?,
     };
     let view = FileTexture { words: adjusted, there: tex.there()? };
-    if let Some(views) = views {
-        let bin = view_mip_bin(words.map_or(0, |w| w[4]), tex.base, view.words[4]);
-        views[bin].fetch_add(1, Relaxed);
+    if let Some(request) = demand {
+        let asked = words.map_or(0, |w| w[4]);
+        let bin = view_mip_bin(asked, tex.base, view.words[4]);
+        counts.view_mips[bin].fetch_add(1, Relaxed);
+        if bin >= 2 {
+            counts.detail.short(request, asked, tex.base.saturating_add(view.words[4]), tex.base.saturating_add(tex.levels));
+        }
     }
     Some(view)
 }
@@ -1671,18 +1738,18 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming, written, streamed, tail) = {
+        let (tex, coming, written, demand, tail) = {
             let mut books = self.books();
             match books.get(handle) {
                 Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there), r.streamed(), r.tail_first),
+                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there), r.mip_demand(), r.tail_first),
                     None if r.flying > 0 => return Seen::Coming,
                     None => return Seen::Nothing,
                 },
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words, streamed.then_some(&self.counts.view_mips), tail), coming, written }
+        Seen::Here { what: shown(&tex, words, &self.counts, demand, tail), coming, written }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1717,12 +1784,12 @@ impl Files {
             let _now = self.card.hurry(handle);
             self.wait(limit, ready);
         }
-        let (tex, streamed, tail) = {
+        let (tex, demand, tail) = {
             let mut books = self.books();
             let r = books.get(handle)?;
-            (r.shown.clone()?, r.streamed(), r.tail_first)
+            (r.shown.clone()?, r.mip_demand(), r.tail_first)
         };
-        shown(&tex, words, streamed.then_some(&self.counts.view_mips), tail)
+        shown(&tex, words, &self.counts, demand, tail)
     }
 
     /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
@@ -1801,7 +1868,7 @@ impl Files {
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
              R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={} \
-             v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={} v31_tail_failed={} v31_tail_layout={} v31_tail_busy={} v31_tail_unplaced={} v31_tail_unknown={} v31_tail_larger={}",
+             v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={} v31_tail_failed={} v31_tail_layout={} v31_tail_busy={} v31_tail_unplaced={} v31_tail_unknown={} v31_tail_larger={}; {}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1839,6 +1906,7 @@ impl Files {
             n(&c.scene_limits), n(&c.scene_early_entries), n(&c.scene_early_bytes),
             u8::from(self.share_tails), n(&c.tail_checks), n(&c.tail_ready), n(&c.tail_shared), n(&c.tail_bytes), n(&c.tail_published),
             n(&c.tail_miss[0]), n(&c.tail_miss[1]), n(&c.tail_miss[2]), n(&c.tail_miss[3]), n(&c.tail_miss[4]), n(&c.tail_miss[5]),
+            c.detail,
         )
     }
 }

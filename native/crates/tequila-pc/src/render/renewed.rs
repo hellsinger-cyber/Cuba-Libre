@@ -79,6 +79,15 @@ pub(super) fn r7_same_interface(old: &[u8], new: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn v35_light_interface(old: &[u8], new: &[u8]) -> bool {
+    let groups = |code: &[u8]| -> Option<[u8; 12]> { part(code, b"PSV0")?.get(40..52)?.try_into().ok() };
+    let flags = |code: &[u8]| -> Option<u64> { Some(u64::from_le_bytes(part(code, b"SFI0")?.get(..8)?.try_into().ok()?)) };
+    declared(old).is_some() && declared(old) == declared(new)
+        && groups(old).is_some() && groups(old) == groups(new)
+        && matches!((flags(old), flags(new)), (Some(a), Some(b)) if (b & !a) == 0)
+}
+
+#[cfg(test)]
 mod tiles;
 
 #[cfg(test)]

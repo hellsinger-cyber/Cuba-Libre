@@ -105,6 +105,16 @@ impl Place {
         (crc32(0, &entry[..ENTRY - 4]) == word(ENTRY - 4)).then_some((Key(entry[..KEY].try_into().ok()?), place))
     }
 
+    // Same bytes as head(), without building a Vec and copying the path for
+    // every cached texture during streaming. Check size before slicing.
+    fn matches_head(&self, key: &Key, name: &str, head: &[u8]) -> bool {
+        name.len() == self.name as usize && head.len() == HEAD + name.len()
+            && head[..4] == MARK.to_le_bytes()
+            && head[4..8] == self.name.to_le_bytes()
+            && head[8..HEAD] == key.0
+            && &head[HEAD..] == name.as_bytes()
+    }
+
     fn head(&self, key: &Key, name: &str) -> Vec<u8> {
         [&MARK.to_le_bytes(), &self.name.to_le_bytes(), &key.0[..], name.as_bytes()].concat()
     }
@@ -382,7 +392,7 @@ impl Store {
         let right = bytes <= out.len()
             && place.name as usize == name.len()
             && self.data.read(place.at, there).is_ok()
-            && there[..all - bytes] == place.head(key, name)
+            && place.matches_head(key, name, &there[..all - bytes])
             && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
             self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);

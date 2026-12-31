@@ -302,6 +302,7 @@ counts! {
     draw_table_empty,
     draw_target_walks_saved,
     scissor_reused,
+    stencil_saved,
     draw_copy_batches,
     draw_copy_calls_saved,
     window_light_waits,
@@ -594,7 +595,7 @@ impl Renderer {
             "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy) R14 descending_merges={}\
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
              ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
-             ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={}\
+             ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={} v37_stencil_saved={}\
              ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={} ; v29_slice_checks={} v29_slice_hits={} v29_slice_slots={}",
             n(&c.barriers),
             n(&c.changes),
@@ -609,7 +610,7 @@ impl Renderer {
             n(&c.band_merges),
             n(&c.avoided_scans),
             wide_capacity(false), n(&c.gfx_wide_hit), n(&c.gfx_wide_written), n(&c.gfx_wide_saved_bytes),
-            n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved),
+            n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved), n(&c.stencil_saved),
             n(&c.colour_checks), n(&c.colour_skipped),
             n(&c.draw_table_empty), n(&c.draw_table_retained), n(&c.draw_target_walks_saved),
             n(&c.draw_slice_checks), n(&c.draw_slice_hits), n(&c.draw_slice_slots),
@@ -959,6 +960,17 @@ struct Fixed {
 }
 
 impl Fixed {
+    // The guest register also contains fields not sent to OMSetStencilRef.
+    // Remember the raw word to count only calls the old path would emit.
+    #[inline]
+    fn stencil_change(&mut self, raw: u32, trim: bool) -> (Option<u32>, bool) {
+        if self.stencil == Some(raw) { return (None, false) }
+        let previous = self.stencil.replace(raw);
+        let reference = raw & 0xff;
+        let saved = trim && previous.is_some_and(|old| old & 0xff == reference);
+        ((!saved).then_some(reference), saved)
+    }
+
     // Both the raw source rectangle and the viewport bits must match.
     // Every new command list starts with Fixed::default().
     #[inline]
@@ -1086,6 +1098,7 @@ pub(crate) struct Recorder {
     stamps: u64,
     fixed: Fixed,
     draw_setup: bool,
+    trim_stencil: bool,
     colour_reuse: bool,
     draw_reuse: bool,
     slice_reuse: bool,
@@ -1191,6 +1204,7 @@ impl Recorder {
             stamps: 0,
             fixed: Fixed::default(),
             draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
+            trim_stencil: !compute_queue && super::dlss_inputs::says("CUBA_V37_STENCIL"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
             draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
             slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
@@ -2511,9 +2525,11 @@ impl Recorder {
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
             let stencil: u32 = ctx!(self, at::STENCIL);
-            if self.fixed.stencil != Some(stencil) {
-                self.fixed.stencil = Some(stencil);
-                list.OMSetStencilRef(stencil & 0xff);
+            let (reference, saved) = self.fixed.stencil_change(stencil, self.trim_stencil);
+            if let Some(value) = reference {
+                list.OMSetStencilRef(value);
+            } else if saved {
+                self.tally.stencil_saved += 1;
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
@@ -3444,6 +3460,19 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
     }
+}
+
+#[test]
+fn v37_stencil_keeps_first_and_changed_values_and_counts_only_new_savings() {
+    let mut fixed = Fixed::default();
+    assert_eq!(fixed.stencil_change(0, true), (Some(0), false));
+    assert_eq!(fixed.stencil_change(0, true), (None, false));
+    assert_eq!(fixed.stencil_change(0xffff_ff00, true), (None, true));
+    assert_eq!(fixed.stencil_change(0xffff_ff00, true), (None, false));
+    assert_eq!(fixed.stencil_change(0xffff_ffff, true), (Some(255), false));
+    assert_eq!(fixed.stencil_change(255, false), (Some(255), false));
+    assert_eq!(fixed.stencil_change(255, false), (None, false));
+    assert_eq!(Fixed::default().stencil_change(255, true), (Some(255), false));
 }
 
 #[test]

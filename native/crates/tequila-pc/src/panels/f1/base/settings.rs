@@ -394,11 +394,12 @@ const DARNERS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333. Quality+ uses 1360x768 on Series S with DLSS at 1920x1080 and falls back to Quality elsewhere.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
             c("ultra quality", 0.77),
+            c("quality+", 0.71),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),

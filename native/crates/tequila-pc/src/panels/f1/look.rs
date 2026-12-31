@@ -413,7 +413,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.menu", &["*see", "*text", "+menu_layout", "+menu_graphs"]),
             ("look.section.folders", &["*home_folder", "*cache_folder"]),
-            ("look.section.shaders", &["+preload_workers", "+engine"]),
+            ("look.section.shaders", &["+preload_workers"]),
         ],
     ),
     // Darner's last tab (`super::advanced`), its rows in Darner's order.
@@ -3675,7 +3675,7 @@ fn view(s: &State) -> View {
         hover_tab: s.menu.look.hover_tab,
         top: s.menu.look.top.filter(|&(t, ..)| t == tab).map(|(_, top, free)| (top, free)),
         chinese,
-        title: "CUBA LIBRE · v3.1.0".to_owned(),
+        title: "CUBA LIBRE · v3.7.0".to_owned(),
         tabs: tabs.iter().map(|page| {
             let key = match page.name {
                 QUICK => "look.section.quick",
@@ -3908,6 +3908,16 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
+            if opt.env.is_none() && pick.is_some_and(|i| opt.def.choices[i].text == "quality+") {
+                use crate::panels::f1::base::console;
+                use crate::render::upscaler;
+                let series_s = console::current() == console::Console::SeriesS;
+                let dlss = opt_of(s, "upscaler").and_then(value_of)
+                    .map_or_else(|| upscaler::wish() == upscaler::Who::Dlss, |code| code == 1.0);
+                if !upscaler::quality_plus_supported(series_s, dlss, [w, h]) {
+                    return format!("{text} → {}", super::display_choice(opt.def.target, "quality"));
+                }
+            }
             let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
             Some((side(w), side(h)))
         }

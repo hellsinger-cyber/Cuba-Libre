@@ -1424,6 +1424,7 @@ mod tests {
             }
         }
         assert_eq!(quality([1920, 1072], [1920, 1080]), 2);
+        assert_eq!(quality([1360, 768], [1920, 1080]), 2);
         let request = Request::of(0, [3840, 2160], [2560, 1440], [3840, 2160], false);
         assert_eq!((request.render, request.quality), ([3840, 2160], 2));
         assert_eq!(Request::of(0, [0, 0], [2560, 1440], [3840, 2160], false).render, [2560, 1440]);

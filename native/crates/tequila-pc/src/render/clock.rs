@@ -334,6 +334,15 @@ impl ColourCosts {
 // Compare runs with/without this pair anywhere; suffixes are diagnostic
 // labels only, and the time of a mixed run is never assigned to one draw.
 const SIX_SHAPE: u64 = (1712 << 48) | (960 << 32) | (28 << 16) | (6 << 8) | 1;
+// v3.7: the same six-colour layout at 1080p Quality+. Keep this
+// resolution separate even if settings change during a reporting window.
+const SIX_PLUS: u64 = (1360 << 48) | (768 << 32) | (28 << 16) | (6 << 8) | 1;
+
+#[inline]
+fn track_six(key: u64, plus: bool) -> bool {
+    key == SIX_SHAPE || (plus && key == SIX_PLUS)
+}
+
 const SIX_MESH: u64 = 0x1f5b_96f4_ca93;
 const SIX_PIXEL: u64 = 0x4028_d4a1_faef;
 const SUFFIX_MASK: u64 = 0xffff_ffff_ffff;
@@ -392,6 +401,10 @@ impl MeshIssued {
 #[derive(Default)]
 struct MeshRuns {
     bins: [ColourCost; 6],
+    // v3.2: second partition of the same completed runs, by issue route
+    // and share of the SIX_MESH/SIX_PIXEL pair among all markers. Times
+    // cover the whole run, including barriers, never a shader in isolation.
+    by_pair: [[ColourCost; 4]; 3],
     excluded: u64,
     direct: u64,
     groups: u64,
@@ -401,7 +414,7 @@ struct MeshRuns {
 }
 
 impl MeshRuns {
-    fn record(&mut self, issued: &MeshIssued, n: u64, dm: u64, im: u64, ticks: u64) {
+    fn record(&mut self, issued: &MeshIssued, n: u64, dm: u64, im: u64, pair: u64, ticks: u64) {
         let counts = issued.counts.load(Relaxed);
         if dm + im != n || counts & 0xffff != im || (counts >> 16) & 0xffff != dm {
             // Contains non-mesh work or a draw failed after the marker.
@@ -423,6 +436,9 @@ impl MeshRuns {
         };
         // "im" counts recorded ExecuteIndirect commands, not mesh groups.
         self.bins[bin].add(im, ticks);
+        let route = if im == 0 { 0 } else if dm == 0 { 1 } else { 2 };
+        let share = if pair == 0 { 0 } else if pair == n { 3 } else if pair * 2 < n { 1 } else { 2 };
+        self.by_pair[route][share].add(n, ticks);
     }
 
     fn report(&self, line: &mut String, rate: f64) {
@@ -432,6 +448,13 @@ impl MeshRuns {
             if b.n == 0 { continue }
             let _ = write!(line, " v30_{name}_n={} v30_{name}_im={} v30_{name}_ms={:.4} v30_{name}_peak_ms={:.4}",
                 b.n, b.markers, b.ticks as f64 / rate, b.peak as f64 / rate);
+        }
+        for (route, row) in ["direct", "indirect", "both"].into_iter().zip(&self.by_pair) {
+            for (share, b) in ["none", "lt50", "ge50", "all"].into_iter().zip(row) {
+                if b.n == 0 { continue }
+                let _ = write!(line, " v32_{route}_{share}_n={} v32_{route}_{share}_marks={} v32_{route}_{share}_ms={:.4} v32_{route}_{share}_peak_ms={:.4}",
+                    b.n, b.markers, b.ticks as f64 / rate, b.peak as f64 / rate);
+            }
         }
     }
 }
@@ -503,7 +526,7 @@ impl SixRuns {
         let route = if indirect == 0 { 0 } else if direct == 0 { 1 } else { 2 };
         self.route[route].add(n, ticks);
         self.tagged[usize::from(pair != 0)].add(n, ticks);
-        self.issued.record(&slot.issued, n, parts[2], parts[5], ticks);
+        self.issued.record(&slot.issued, n, parts[2], parts[5], pair, ticks);
     }
 
     fn report(&self, line: &mut String, rate: f64) {
@@ -519,8 +542,32 @@ impl SixRuns {
     }
 }
 
+// Cumulative at GPU retirement, independent of the 300-frame reports.
+// Delta adjacent trace snapshots for a near-second view. Lists can overlap
+// and retire later than Present. Draw and colour are nested 1/32 samples.
+#[derive(Clone, Copy, Default)]
+struct FocusTotals {
+    lists: u64,
+    ticks: u64,
+    samples: u64,
+    draws: u64,
+    draw_ticks: u64,
+    colours: u64,
+    colour_ticks: u64,
+    colour_marks: u64,
+}
+
+impl FocusTotals {
+    fn trace(&self, line: &mut String, rate: f64) {
+        let us = |ticks: u64| (ticks as f64 * 1000.0 / rate) as u64;
+        let _ = write!(line, " v32_lists_n={} v32_lists_us={} v32_sample_n={} v32_draw_n={} v32_draw_us={} v32_colour_n={} v32_colour_us={} v32_colour_marks={}",
+            self.lists, us(self.ticks), self.samples, self.draws, us(self.draw_ticks), self.colours, us(self.colour_ticks), self.colour_marks);
+    }
+}
+
 #[derive(Default)]
 struct FocusTimes {
+    totals: FocusTotals,
     lists: u64,
     samples: u64,
     invalid: u64,
@@ -528,6 +575,7 @@ struct FocusTimes {
     draws: DrawRuns,
     colours: ColourCosts,
     six: SixRuns,
+    plus: SixRuns,
 }
 
 impl FocusTimes {
@@ -540,21 +588,35 @@ impl FocusTimes {
     fn record_sample(&mut self, marks: &[u64], at: &[u64], shape: u64, six: Option<&SixSlot>) {
         if marks[0] >> 16 != FOCUS_CS || marks[0] & TRANSFER != 0 { return }
         self.lists += 1;
-        if marks.len() == 1 { return }
         if at.windows(2).any(|p| p[1] < p[0]) {
             self.invalid += 1;
             return;
         }
+        self.totals.lists += 1;
+        self.totals.ticks += at[marks.len()] - at[0];
+        if marks.len() == 1 { return }
+        self.totals.samples += 1;
         self.samples += 1;
         self.ticks[0] += at[1] - at[0];
         self.ticks[1] += at[2] - at[1];
         let tail = if marks.get(2).is_some_and(|d| d & 0xff == DRAW) { 3 } else { 2 };
+        if tail == 3 {
+            self.totals.draws += 1;
+            self.totals.draw_ticks += at[3] - at[2];
+        }
         if tail == 3 && marks[2] & IDENTIFIED != 0 {
             self.draws.record(marks[1], marks[2], at[3] - at[2]);
             if marks[2] & TARGET_CLASSES == COLOUR_RUN {
+                self.totals.colours += 1;
+                self.totals.colour_ticks += at[3] - at[2];
+                self.totals.colour_marks += marks[1] & 0xffff;
                 self.colours.record(shape, marks[1] & 0xffff, at[3] - at[2]);
-                if shape == SIX_SHAPE && let Some(slot) = six {
-                    self.six.record(slot, marks[1] & 0xffff, at[3] - at[2]);
+                if let Some(slot) = six {
+                    match shape {
+                        SIX_SHAPE => self.six.record(slot, marks[1] & 0xffff, at[3] - at[2]),
+                        SIX_PLUS => self.plus.record(slot, marks[1] & 0xffff, at[3] - at[2]),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -572,6 +634,13 @@ impl FocusTimes {
         self.draws.report(line, rate);
         self.colours.report(line, rate);
         self.six.report(line, rate);
+        // Reuse the existing 1/32 sample and its timestamps. Namespace even
+        // the nested mesh / indirect split to keep legacy counters unambiguous.
+        let mut plus = String::new();
+        self.plus.report(&mut plus, rate);
+        if !plus.is_empty() {
+            line.push_str(&plus.replace(" v", " v37_plus_v"));
+        }
     }
 }
 
@@ -647,6 +716,7 @@ pub(crate) struct Clock {
     colours: Vec<AtomicU64>,
     /// Per-list counters for the existing sample only (48 KiB max).
     six: Vec<SixSlot>,
+    six_plus: bool,
     names: Mutex<HashMap<u64, String>>,
     /// For timelines: the names of lists that are closed, by their numbers.
     called: Mutex<HashMap<usize, u64>>,
@@ -674,6 +744,14 @@ struct Sums {
     counts: Vec<[u64; 2]>,
     // Existing direct-window timestamps, collected only when available.
     windows: Vec<[u64; 2]>,
+}
+
+impl Sums {
+    fn take_report(&mut self) -> Self {
+        let report = std::mem::take(self);
+        self.focus.totals = report.focus.totals;
+        report
+    }
 }
 
 /// From when until when, and which queue.
@@ -850,7 +928,8 @@ impl Clock {
             let six = if slots != 0 && super::dlss_inputs::says("CUBA_V29_MIX") {
                 (0..slots).map(|_| SixSlot::default()).collect()
             } else { Vec::new() };
-            Ok(Clock { stride, heap, answers, seen: seen as usize, rate, colours, six, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), lined })
+            let six_plus = slots != 0 && super::dlss_inputs::says("CUBA_V37_MIX");
+            Ok(Clock { stride, heap, answers, seen: seen as usize, rate, colours, six, six_plus, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), lined })
         }
     }
 
@@ -915,8 +994,8 @@ impl Clock {
         note_shape(slot, geometry & 0xffff == 1, key);
         // If a non-target draw came first, this slot was never reset.
         // Once the shape changes, the entire run is ineligible.
-        if key == SIX_SHAPE && let Some(sample) = self.six.get(open.number)
-            && slot.load(Relaxed) == SIX_SHAPE
+        if track_six(key, self.six_plus) && let Some(sample) = self.six.get(open.number)
+            && slot.load(Relaxed) == key
         {
             sample.note(geometry & 0xffff, work, mesh, pixel);
             return (geometry & 0xffff < 0xffff).then_some(&sample.issued);
@@ -980,7 +1059,9 @@ impl Clock {
                 s.mixed.record(marks[0], elapsed);
                 if self.stride == FOCUS_STRIDE {
                     let shape = if marks.len() >= 3 { self.colours[number].load(Relaxed) } else { 0 };
-                    s.focus.record_sample(marks, at, shape, self.six.get(number));
+                    // An opted-out shape has no fresh marker data in this slot.
+                    let six = self.six.get(number).filter(|_| track_six(shape, self.six_plus));
+                    s.focus.record_sample(marks, at, shape, six);
                 }
                 if s.mixed_peak.is_none_or(|(peak, _)| elapsed > peak) {
                     s.mixed_peak = Some((elapsed, marks[0]));
@@ -1023,6 +1104,17 @@ impl Clock {
         lock(&self.sums).frames += 1;
     }
 
+    // Never make presentation wait for command retirement. A missing
+    // snapshot is safe because these totals do not reset between traces.
+    pub(super) fn trace(&self, line: &mut String) {
+        if self.stride != FOCUS_STRIDE { return }
+        let totals = match self.sums.try_lock() {
+            Ok(s) => s.focus.totals,
+            Err(_) => { line.push_str(" v32_clock_unavailable=1"); return }
+        };
+        totals.trace(line, self.rate);
+    }
+
     /// The last lists, for a file: a line each, by their beginnings. Times in microseconds from the first one's.
     fn timeline(&self) -> String {
         let Some((_, lists)) = &self.lined else { return String::new() };
@@ -1055,7 +1147,7 @@ impl Clock {
                 tracing::warn!("PC renderer: no timeline in {}: {e}", folder.display());
             }
         }
-        let mut s = std::mem::take(&mut *lock(&self.sums));
+        let mut s = lock(&self.sums).take_report();
         let names = lock(&self.names);
         let frames = s.frames.max(1) as f64;
         let ms = |ticks: u64| ticks as f64 / self.rate / frames;
@@ -1433,6 +1525,55 @@ mod tests {
     }
 
     #[test]
+    fn v32_focus_totals_survive_reports_and_only_count_valid_retired_lists() {
+        let m = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let d = DRAW | IDENTIFIED | COLOUR_RUN;
+        let mut s = Sums::default();
+        s.focus.record(&[m], &[1, 200], 0);
+        s.focus.record(&[m | TRANSFER, 2, d], &[10, 11, 12, 14], SIX_SHAPE);
+        s.focus.record(&[m ^ (1 << 16), 2, d], &[10, 11, 12, 14], SIX_SHAPE);
+        s.focus.record(&[m, 4, d], &[10, 21, 20, 40], SIX_SHAPE);
+        s.focus.record(&[m, 4, d, HOME], &[10, 14, 22, 38, 40], SIX_SHAPE);
+        let snapshot = s.take_report();
+        assert_eq!((snapshot.focus.samples, snapshot.focus.invalid), (1, 1));
+        assert_eq!((s.focus.samples, s.focus.invalid), (0, 0));
+        s.focus.record(&[m, DISPATCH, HOME], &[20, 22, 26, 30], 0);
+        s.focus.record(&[m, 5, DRAW | IDENTIFIED | DEPTH_RUN], &[20, 22, 26, 30], 0);
+        let mut line = String::new();
+        s.focus.totals.trace(&mut line, 2.0);
+        assert!(line.contains("v32_lists_n=4 v32_lists_us=124500 v32_sample_n=3 v32_draw_n=2 v32_draw_us=10000"));
+        assert!(line.contains("v32_colour_n=1 v32_colour_us=8000 v32_colour_marks=4"));
+        assert_eq!(s.take_report().focus.samples, 2);
+        assert_eq!(s.focus.totals.lists, 4);
+    }
+
+    #[test]
+    fn v32_pair_share_partitions_complete_mesh_runs_by_route_without_double_counting() {
+        let mut sums = SixRuns::default();
+        let slot = SixSlot::default();
+        for (direct, pair, ticks) in [(4, 0, 10), (0, 1, 12), (1, 2, 14), (3, 3, 16), (0, 4, 18)] {
+            for n in 1..=4 {
+                let work = if n <= direct { Work::Groups { count: 2 } } else { Work::Indirect { kind: 3, address: n * 12 } };
+                slot.note(n, &work, Some(SIX_MESH), (n <= pair).then_some(SIX_PIXEL));
+                slot.issued.note(work);
+            }
+            sums.record(&slot, 4, ticks);
+        }
+        // A marker without a recorded command cannot enter the new partition.
+        slot.note(1, &Work::Groups { count: 2 }, Some(SIX_MESH), Some(SIX_PIXEL));
+        sums.record(&slot, 1, 90);
+        let by_pair = &sums.issued.by_pair;
+        assert_eq!(by_pair[0].map(|b| b.ticks), [10, 0, 0, 0]);
+        assert_eq!(by_pair[1].map(|b| b.ticks), [0, 12, 0, 18]);
+        assert_eq!(by_pair[2].map(|b| b.ticks), [0, 0, 30, 0]);
+        assert_eq!(by_pair.iter().flatten().map(|b| b.ticks).sum::<u64>(),
+            sums.issued.bins.iter().map(|b| b.ticks).sum::<u64>());
+        let mut line = String::new();
+        sums.report(&mut line, 2.0);
+        assert!(line.contains("v32_both_ge50_n=2 v32_both_ge50_marks=8 v32_both_ge50_ms=15.0000 v32_both_ge50_peak_ms=8.0000"));
+    }
+
+    #[test]
     fn v30_issued_mesh_counts_distinct_near_and_equal_arguments_and_resets() {
         let mut sums = SixRuns::default();
         let slot = SixSlot::default();
@@ -1517,6 +1658,29 @@ mod tests {
         assert!(line.contains("v29_six_n=3 v29_six_rejected=0"));
         assert!(line.contains("v29_both_n=1 v29_both_marks=6 v29_both_ms=6.0000"));
         assert!(line.contains("v29_present_n=1 v29_present_marks=6 v29_present_ms=6.0000"));
+    }
+
+    #[test]
+    fn v37_quality_plus_keeps_marker_times_separate_from_1440_and_opt_out() {
+        let m = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let d = DRAW | IDENTIFIED | COLOUR_RUN;
+        let mut f = FocusTimes::default();
+        let slot = SixSlot::default();
+        assert_eq!(SIX_PLUS, colour_shape(1360, 768, 0, 28, 6, true));
+        assert!(track_six(SIX_PLUS, true));
+        assert!(!track_six(SIX_PLUS, false));
+        assert!(track_six(SIX_SHAPE, false));
+        assert!(!track_six(VARIABLE_SHAPE, true));
+        assert!(!track_six(colour_shape(1360, 768, 0, 28, 6, false), true));
+        slot.note(1, &Work::Groups { count: 4 }, Some(SIX_MESH), Some(SIX_PIXEL));
+        f.record_sample(&[m, 1, d], &[1, 3, 5, 15], SIX_PLUS, Some(&slot));
+        f.record_sample(&[m, 1, d], &[1, 3, 5, 24], SIX_PLUS, None);
+        f.record_sample(&[m, 1, d], &[1, 3, 5, 7], SIX_SHAPE, Some(&slot));
+        let mut line = String::new();
+        f.report(&mut line, 1.0);
+        assert!(line.contains(" v37_plus_v29_direct_n=1 v37_plus_v29_direct_marks=1 v37_plus_v29_direct_ms=10.0000"));
+        assert!(line.contains(" v29_direct_n=1 v29_direct_marks=1 v29_direct_ms=2.0000"));
+        assert_eq!(f.plus.rejected, 0);
     }
 
     #[test]
