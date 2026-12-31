@@ -99,6 +99,8 @@ pub(crate) struct InPlace {
     /// So many copies were made, and so many were left out.
     copies: AtomicU32,
     left: AtomicU32,
+    /// A graphics readback can precede compute writes. Count compute lists separately (RC1 e44208d6).
+    compute_copies: AtomicU32,
     /// What was written last was left out ([`GRAPHICS`] or [`COMPUTE`]: by which queue; 0: it was not).
     owed: AtomicU8,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
@@ -233,6 +235,8 @@ pub(crate) struct Tex {
     pub(crate) laid: u32,
     /// The pages of the engine's pool it lies on, and when it was used last ([`rest`]).
     pub(super) turns: Turns,
+    /// Existing lists still hold this texture, but new RR jobs cannot bind it.
+    retired: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -250,6 +254,10 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    pub(super) fn available_for_rr(&self) -> bool {
+        !self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
@@ -536,7 +544,7 @@ pub(crate) struct Textures {
     next: AtomicU32,
     /// Those with a place in the title's memory ([`Tex::in_place`]) that the frame's lists wrote so far.
     wrote: Mutex<Vec<Arc<Tex>>>,
-    /// Those somebody asked for after a copy on the compute queue was left out: whether a frame ended since, and how many copies there were.
+    /// Those somebody asked for after a copy on the compute queue was left out: whether a frame ended since, and how many compute copies there were.
     late: Mutex<Vec<(Arc<Tex>, bool, u32)>>,
     /// Of how many the log heard ([`TOLD`]).
     told: AtomicU32,
@@ -737,7 +745,7 @@ impl Textures {
             // SAFETY: a texture just made; the name is copied.
             let _ = unsafe { resource.SetName(&name) };
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins: OnceLock::new(), twin_bytes, bytes: all, in_place: None, laid: 0, turns: Turns::default() })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins: OnceLock::new(), twin_bytes, bytes: all, in_place: None, laid: 0, turns: Turns::default(), retired: AtomicBool::new(false) })
     }
 
     /// Shaders write the texture of `object` next: if they cannot write it as it is, there is another one for them from now on, and its views are told.
@@ -831,6 +839,7 @@ impl Textures {
             rows: Rows { address, bytes, footprint: at.Footprint },
             name: Name::of(object),
             copies: AtomicU32::new(0),
+            compute_copies: AtomicU32::new(0),
             left: AtomicU32::new(0),
             owed: AtomicU8::new(0),
             stage: AtomicU8::new(InPlace::NOT_YET),
@@ -981,10 +990,12 @@ impl Textures {
     }
 
     /// The rows of one of them are on their way to the title's memory.
-    pub(super) fn brought(&self, t: &Tex) {
-        if let Some(p) = &t.in_place
-            && p.copies.fetch_add(1, Relaxed) == 0
-        {
+    pub(super) fn brought(&self, t: &Tex, compute_queue: bool) {
+        let Some(p) = &t.in_place else { return };
+        if compute_queue {
+            p.compute_copies.fetch_add(1, Relaxed);
+        }
+        if p.copies.fetch_add(1, Relaxed) == 0 {
             self.tell(t, "the first copy", p);
         }
     }
@@ -1020,7 +1031,7 @@ impl Textures {
     /// this frame is through.
     pub(super) fn once_more(&self, t: &Arc<Tex>) {
         if let Some(p) = &t.in_place {
-            self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed)));
+            self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.compute_copies.load(Relaxed)));
         }
     }
 
@@ -1028,7 +1039,7 @@ impl Textures {
         match p.owed.swap(0, SeqCst) {
             0 => {}
             // (A list of that queue may write it at the frame's end, and the copy is on the other one: see `Recorder::put_in_place`.)
-            COMPUTE => self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.copies.load(Relaxed))),
+            COMPUTE => self.late.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), false, p.compute_copies.load(Relaxed))),
             _ => self.wrote(vec![t.clone()]),
         }
     }
@@ -1037,8 +1048,8 @@ impl Textures {
     pub(crate) fn choose(&self) {
         let mut due = Vec::new();
         self.late.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(t, ended, copies)| {
-            // (One that was written again since, by a list that knew of it, is there; one that was given up is nobody's.)
-            let still = t.in_place.as_ref().is_some_and(|p| !p.given_up() && p.copies.load(Relaxed) == *copies);
+            // (One that the compute queue brought again since, is there; one that was given up is nobody's.)
+            let still = t.in_place.as_ref().is_some_and(|p| !p.given_up() && p.compute_copies.load(Relaxed) == *copies);
             if still && *ended {
                 due.push(t.clone());
             }
@@ -1080,6 +1091,7 @@ impl Textures {
     }
 
     fn retire_tagged(&self, t: Arc<Tex>, handoff: bool) {
+        t.retired.store(true, std::sync::atomic::Ordering::Release);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);

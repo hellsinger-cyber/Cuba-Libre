@@ -105,6 +105,24 @@ fn half(h: u16) -> f32 {
 }
 
 #[test]
+fn v31_rr_does_not_bind_a_retired_surface_held_by_an_older_list() {
+    let gpu = Gpu::get().expect("D3D12 test device");
+    let all = Textures::new(&gpu.device).unwrap();
+    let live = [0x100usize, 0x200, 0x300].map(|o| made(&all, o, SIZE, 28, 5));
+    let depth = made(&all, 0x400, SIZE, 20, 2);
+    let vectors = made(&all, 0x500, SIZE, 34, 5);
+    let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
+    let mut told = Told::default();
+    told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: live.each_ref().map(Arc::downgrade) });
+    assert!(look(&told, &wanted, 101).is_ok());
+    let replacement = made(&all, 0x200, [64, 64], 28, 5);
+    assert_ne!(replacement.id, live[1].id);
+    assert!(replacement.available_for_rr());
+    assert!(!live[1].available_for_rr());
+    assert!(look(&told, &wanted, 101).is_err_and(|m| m.why.contains("surfaces are gone")));
+}
+
+#[test]
 fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let Some(gpu) = Gpu::get() else { return };
     let all = Textures::new(&gpu.device).unwrap();

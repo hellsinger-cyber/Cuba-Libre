@@ -1719,6 +1719,27 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
     }
     release(object);
 
+    // RC1 e44208d6. Exercise both queue orders and emulate an early graphics readback.
+    for (i, first_compute) in [false, true].into_iter().enumerate() {
+        let place = own + ((7 + i as u64) << 16);
+        let (texture, object) = new(&mut d, place);
+        for n in 0..=UNASKED {
+            write(&mut d, texture, n, false);
+            frame(&mut d);
+        }
+        assert_eq!(found(place), UNASKED - 1);
+        write(&mut d, texture, 500, first_compute);
+        write(&mut d, texture, 501, !first_compute);
+        ask(object);
+        assert!(frame(&mut d));
+        put(place as usize, 500u32);
+        assert!(frame(&mut d));
+        assert_eq!(found(place), 501);
+        assert!(!frame(&mut d));
+        release(object);
+    }
+    println!("v31 compute readbacks verified both orders");
+
     // Asked for before anything was drawn into it: the texture made later knows.
     let place = own + (4 << 16);
     let (texture, object) = new(&mut d, place);
