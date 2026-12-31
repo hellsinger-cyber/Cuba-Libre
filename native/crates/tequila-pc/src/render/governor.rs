@@ -271,18 +271,29 @@ pub(super) fn hint() -> Hint {
 // Snapshot only. Never reset the five-second aggregates, query the driver or
 // block on a busy sampler. An absent sample must not read as zero demotion.
 pub(super) fn trace(line: &mut String) {
-    use std::fmt::Write;
     let Some((_, watch)) = WATCH.get() else { return };
     let Ok(w) = watch.try_lock() else { return };
     let now = Instant::now();
     let Some(l) = w.last.filter(|l| now.saturating_duration_since(l.at) <= FRESH) else { return };
     let hint = w.hint(now);
+    drop(w);
+    write_trace(line, now, l, hint);
+}
+
+// Format only for an emitted recovery line, outside the sampling lock.
+fn write_trace(line: &mut String, now: Instant, l: Look, hint: Hint) {
+    use std::fmt::Write;
     let _ = write!(line, " age_ms={} requested_kib={} resident_kib={} demoted_kib={} all_kib={} ceiling_kib={} room_kib={} pack={} trim={} urgent={}",
         now.saturating_duration_since(l.at).as_millis(), l.local.requested >> 10, l.local.resident() >> 10,
         l.local.demoted >> 10, l.local.all >> 10, l.ceiling >> 10, l.free >> 10,
         u8::from(hint.pack_local), u8::from(hint.mid_trim), u8::from(hint.urgent));
     let _ = write!(line, " v28_rebound_window={} v29_retire={} v30_lead={}",
         u8::from(hint.rebound_window), u8::from(hint.retire_early), u8::from(hint.retire_lead));
+    // Keep exact byte totals even for counters smaller than a KiB. Priority
+    // indicates a WDDM bucket, not which individual resources were evicted.
+    let [p0, p1, p2, p3, p4] = l.local.demoted_by_priority;
+    let _ = write!(line, " v31_demoted_bytes={} v31_demoted_p0_bytes={p0} v31_demoted_p1_bytes={p1} v31_demoted_p2_bytes={p2} v31_demoted_p3_bytes={p3} v31_demoted_p4_bytes={p4}",
+        l.local.demoted);
 }
 
 pub(super) fn report() {
@@ -305,7 +316,27 @@ pub(super) fn report() {
 mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
-        Local { requested: r*MIB, demoted: d*MIB, all: a*MIB }
+        Local { requested: r*MIB, demoted: d*MIB, demoted_by_priority: [0, 0, d*MIB, 0, 0], all: a*MIB }
+    }
+
+    #[test]
+    fn v31_priority_trace_preserves_bytes_and_sum() {
+        let start = Instant::now();
+        for buckets in [[0; 5], [1, 1023, 0, 2048, 63], [0, 0, 416*MIB, 0, 0]] {
+            let demoted = buckets.iter().sum::<u64>();
+            let sample = Local { demoted, demoted_by_priority: buckets, ..local(6600, 0, 7000) };
+            let look = Look::new(start, 8192*MIB, [6600*MIB, 6900*MIB], sample).unwrap();
+            let mut line = String::new();
+            write_trace(&mut line, start, look, Hint::default());
+            let get = |key: &str| line.split_whitespace().find_map(|s| {
+                let (k, v) = s.split_once('=')?;
+                (k == key).then(|| v.parse::<u64>().unwrap())
+            }).unwrap();
+            let logged: [u64; 5] = std::array::from_fn(|i| get(&format!("v31_demoted_p{i}_bytes")));
+            assert_eq!(logged, buckets);
+            assert_eq!(get("v31_demoted_bytes"), logged.iter().sum::<u64>());
+            assert_eq!(get("demoted_kib"), demoted >> 10);
+        }
     }
 
     #[test]

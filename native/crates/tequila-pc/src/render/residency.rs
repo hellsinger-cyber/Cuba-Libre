@@ -11,6 +11,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 pub(super) struct Local {
     pub requested: u64,
     pub demoted: u64,
+    /// Same sample, in the driver's original priority order. Diagnostic only.
+    pub demoted_by_priority: [u64; 5],
     /// Local allocations across all processes, including our resident bytes.
     pub all: u64,
 }
@@ -23,6 +25,7 @@ impl Local {
         (requested != 0 && all != 0 && requested.checked_sub(demoted)? <= all).then_some(Self {
             requested,
             demoted,
+            demoted_by_priority: by_priority,
             all,
         })
     }
@@ -105,6 +108,17 @@ mod tests {
             Local::from_counters(1000, [0; 5], 2000).unwrap().resident(),
             1000
         );
+    }
+
+    #[test]
+    fn v31_priority_demotions_keep_each_exact_counter() {
+        for buckets in [[0; 5], [1, 1023, 0, 2048, 63], [0, 0, 0, 0, u64::MAX]] {
+            let local = Local::from_counters(u64::MAX, buckets, u64::MAX).unwrap();
+            assert_eq!(local.demoted_by_priority, buckets);
+            assert_eq!(local.demoted, buckets.iter().sum::<u64>());
+            assert_eq!(local.resident(), u64::MAX - local.demoted);
+        }
+        assert!(Local::from_counters(u64::MAX, [u64::MAX, 0, 0, 0, 1], 1024).is_none());
     }
 
     #[test]
