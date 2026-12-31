@@ -125,6 +125,15 @@ pub(crate) enum Said {
     Everything,
 }
 
+// Keep at most 16 KiB per idle buffer. Never limit the length of a live batch.
+const KEEP_SAID: usize = (16 << 10) / std::mem::size_of::<Said>();
+
+pub(super) fn spare_barriers(mut batch: Vec<Said>) -> Vec<Said> {
+    if batch.capacity() > KEEP_SAID { return Vec::new(); }
+    batch.clear();
+    batch
+}
+
 /// What the engine says outside a draw or dispatch of ours, from inside functions of its own that a recorder calls or that call one: it is
 /// written down here, and the recorder reads it before the next thing it records.
 #[derive(Default)]
@@ -135,22 +144,31 @@ impl Inbox {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
         self.1.store(true, Release);
     }
-    fn take(&self) -> Vec<Said> {
-        if self.1.swap(false, Acquire) { std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() }
+
+    /// Take earlier messages first, leaving the empty allocation for the next producer.
+    /// # Safety
+    /// As for `append_waiting`. The caller supplies its empty scratch vector.
+    unsafe fn collect(&self, b: usize, said: &mut Vec<Said>) {
+        debug_assert!(said.is_empty());
+        if self.1.swap(false, Acquire) {
+            std::mem::swap(said, &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // Never hold the inbox lock while reading the engine or processing messages.
+        // SAFETY: the caller's.
+        unsafe { append_waiting(b, said) };
     }
 }
 
-/// The barriers that wait in the engine's block at `b`; they are taken out of it.
+/// Append the barriers in the engine's block at `b`, then reset that block once.
 ///
 /// # Safety
 /// `b` is a block of a context of the engine's, on the thread that records into it.
-pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
+pub(super) unsafe fn append_waiting(b: usize, said: &mut Vec<Said>) {
     // SAFETY: the caller's; groups and records as the engine wrote them ([`block`]).
     unsafe {
         let groups = get::<u32>(b + block::GROUP_COUNT);
-        let mut said = Vec::new();
         if groups == 0 {
-            return said;
+            return;
         }
         for g in 0..groups as usize {
             let group = b + block::GROUPS + 16 * g;
@@ -174,7 +192,6 @@ pub(crate) unsafe fn waiting(b: usize) -> Vec<Said> {
         }
         ((b + block::GROUP_COUNT) as *mut [u64; 2]).write([0; 2]);
         ((b + block::GROUP_ROOM) as *mut u64).write(0);
-        said
     }
 }
 
@@ -276,6 +293,18 @@ counts! {
     avoided_scans,
     draws,
     repeated_targets,
+    colour_checks,
+    colour_skipped,
+    draw_table_retained,
+    draw_slice_checks,
+    draw_slice_hits,
+    draw_slice_slots,
+    draw_table_empty,
+    draw_target_walks_saved,
+    scissor_reused,
+    stencil_saved,
+    draw_copy_batches,
+    draw_copy_calls_saved,
     window_light_waits,
     shared_dxr_barriers,
     /// Inline groups that reuse their final full barrier or queue a further wait.
@@ -303,6 +332,9 @@ counts! {
     /// Those whose words were in the tables' buffer already, and how many that spared.
     tables_reused,
     words_reused,
+    gfx_wide_hit,
+    gfx_wide_written,
+    gfx_wide_saved_bytes,
     /// The same for a program's words behind a constant view.
     spills_reused,
     /// Tables the engine has made itself, bound anew.
@@ -515,6 +547,7 @@ impl Renderer {
         self.textures.frame();
         self.views.frame();
         self.rays.frame();
+        self.views.light_frame(&self.rays);
     }
 
     pub(crate) fn line(&self) -> String {
@@ -561,7 +594,9 @@ impl Renderer {
         ) + &format!(
             "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy) R14 descending_merges={}\
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
-             ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}",
+             ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
+             ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={} v37_stencil_saved={}\
+             ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={} ; v29_slice_checks={} v29_slice_hits={} v29_slice_slots={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -573,7 +608,12 @@ impl Renderer {
             n(&c.dxr_tail_reused),
             n(&c.dxr_tail_kept),
             n(&c.band_merges),
-            n(&c.avoided_scans)
+            n(&c.avoided_scans),
+            wide_capacity(false), n(&c.gfx_wide_hit), n(&c.gfx_wide_written), n(&c.gfx_wide_saved_bytes),
+            n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved), n(&c.stencil_saved),
+            n(&c.colour_checks), n(&c.colour_skipped),
+            n(&c.draw_table_empty), n(&c.draw_table_retained), n(&c.draw_target_walks_saved),
+            n(&c.draw_slice_checks), n(&c.draw_slice_hits), n(&c.draw_slice_slots),
         ) + &self.shelf.line()
     }
 }
@@ -661,15 +701,52 @@ struct Table {
     words: Vec<(bool, usize, u64)>,
 }
 
+impl Table {
+    /// An absent graphics slot must forget *every* cached argument, including ready views.
+    /// Keep only bounded CPU vector capacity, never descriptors, lifetimes or GPU data.
+    #[inline]
+    fn clear_draw_slot(&mut self) -> bool {
+        if self.stamp == 0 && self.run == NONE && self.dirty && self.layout == 0 && self.ready == 0
+            && self.cells.is_empty() && self.words.is_empty()
+        {
+            return false;
+        }
+        if self.cells.capacity() > 64 || self.words.capacity() > 8 {
+            *self = Self { dirty: true, run: NONE, ..Self::default() };
+            return false;
+        }
+        self.layout = 0;
+        self.ready = 0;
+        self.dirty = true;
+        self.run = NONE;
+        self.stamp = 0;
+        self.cells.clear();
+        self.words.clear();
+        self.cells.capacity() > 0 || self.words.capacity() > 0
+    }
+}
+
 /// A small two-way cache of immutable, frame-local upload offsets. The shader receives
 /// the same words even when two different layouts happen to encode them alike.
 /// Keep a CPU copy: the upload buffer is write-combined, never read it back here.
 const SHORT_TABLE: usize = 16;
 const UPLOAD_BUCKETS: usize = 256;
-// Keep larger material tables out of the hot short-table cache. A separate
-// 16 KiB of word storage covers 64 tables of up to 256 bytes each.
+// Keep larger material tables separate and the compute-only cache small.
+// Graphics lists can alternate
+// many materials and compute passes before returning to the same table.
 const WIDE_TABLE: usize = 64;
 const WIDE_BUCKETS: usize = 64;
+const GRAPHICS_WIDE_BUCKETS: usize = 256;
+const _: () = assert!(GRAPHICS_WIDE_BUCKETS <= UPLOAD_BUCKETS && GRAPHICS_WIDE_BUCKETS <= u8::MAX as usize + 1);
+
+fn wide_capacity(compute_queue: bool) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !compute_queue && reuses() && *ON.get_or_init(|| super::dlss_inputs::says("CUBA_V23_TABLES")) {
+        GRAPHICS_WIDE_BUCKETS
+    } else {
+        WIDE_BUCKETS
+    }
+}
 
 // Keep the 256-byte aligned CBV arena separate from the 16-byte aligned tables.
 // Both refer to immutable slices in the current frame's pieces.
@@ -851,16 +928,142 @@ enum Kind {
     Views,
 }
 
+// The descriptor heaps of this recorder are append-only until Targets::room
+// rewinds one. Changed view descriptions or texture IDs allocate fresh slots.
+// A CPU handle alone would not prove equality across a rewind.
+#[derive(PartialEq, Clone, Copy)]
+struct ColourBinding {
+    count: u32,
+    handles: [usize; 8],
+    depth: Option<usize>,
+}
+
+impl ColourBinding {
+    #[inline]
+    fn repeats(self, previous: Option<Self>, stable: bool) -> bool {
+        stable && self.count != 0 && previous == Some(self)
+    }
+}
+
 /// The fixed state the list has.
 #[derive(Default, PartialEq, Clone, Copy)]
 struct Fixed {
+    colour: Option<ColourBinding>,
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
+    clip_input: Option<[i32; 4]>,
     blend: Option<[u32; 4]>,
     stencil: Option<u32>,
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+}
+
+impl Fixed {
+    // The guest register also contains fields not sent to OMSetStencilRef.
+    // Remember the raw word to count only calls the old path would emit.
+    #[inline]
+    fn stencil_change(&mut self, raw: u32, trim: bool) -> (Option<u32>, bool) {
+        if self.stencil == Some(raw) { return (None, false) }
+        let previous = self.stencil.replace(raw);
+        let reference = raw & 0xff;
+        let saved = trim && previous.is_some_and(|old| old & 0xff == reference);
+        ((!saved).then_some(reference), saved)
+    }
+
+    // Both the raw source rectangle and the viewport bits must match.
+    // Every new command list starts with Fixed::default().
+    #[inline]
+    fn clip(&mut self, pass: [i32; 4], viewport: [u32; 6], reuse: bool) -> (bool, Option<[i32; 4]>, bool) {
+        let changed = self.viewport != Some(viewport);
+        if reuse && !changed && self.clip_input == Some(pass) {
+            return (false, None, true);
+        }
+        self.viewport = Some(viewport);
+        self.clip_input = Some(pass);
+        let [x, y, w, h, ..] = viewport.map(f32::from_bits);
+        let rect = engine::scissor(pass, [x, y, w, h]);
+        let emit = self.scissor.replace(rect) != Some(rect);
+        (changed, emit.then_some(rect), false)
+    }
+}
+
+/// Recent immutable SRV copies for the six-colour graphics path. A smaller
+/// contiguous table may name the matching end of a larger copy on this list.
+/// The frame-wide map still handles all exact hits first.
+#[derive(Default)]
+struct DrawSlices {
+    rows: [(u32, usize, [u32; 16]); 4],
+    next: usize,
+}
+
+impl DrawSlices {
+    fn clear(&mut self) {
+        for (_, len, _) in &mut self.rows { *len = 0; }
+        self.next = 0;
+    }
+
+    fn eligible(from: &[u32], targets: &Option<([usize; 9], u32)>) -> bool {
+        matches!(targets, Some((views, 6)) if views[8] != 0)
+            && (2..=16).contains(&from.len()) && from.iter().all(|&slot| slot <= NULL)
+    }
+
+    fn remember(&mut self, from: &[u32], first: u32) {
+        if !(3..=16).contains(&from.len()) { return; }
+        let row = &mut self.rows[self.next];
+        row.2[..from.len()].copy_from_slice(from);
+        row.0 = first;
+        row.1 = from.len();
+        self.next = (self.next + 1) % self.rows.len();
+    }
+
+    fn find(&self, from: &[u32]) -> Option<u32> {
+        if !(2..16).contains(&from.len()) { return None; }
+        for &(first, len, ref data) in &self.rows {
+            if len <= from.len() { continue; }
+            let copy = &data[..len];
+            if copy.starts_with(from) { return Some(first); }
+            if copy.ends_with(from) { return Some(first + (len - from.len()) as u32); }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod draw_slice_tests {
+    use super::{DrawSlices, NULL};
+
+    #[test]
+    fn v29_srv_slices_compare_all_slots_and_keep_offsets() {
+        let mut saved = DrawSlices::default();
+        saved.remember(&[8, 41, NULL, 7, 94], 810_000);
+        assert_eq!(saved.find(&[8, 41, NULL]), Some(810_000));
+        assert_eq!(saved.find(&[NULL, 7, 94]), Some(810_002));
+        assert_eq!(saved.find(&[8, 40, NULL]), None);
+        assert_eq!(saved.find(&[NULL, 8, 94]), None);
+        assert_eq!(saved.find(&[41, 8]), None);
+        assert_eq!(saved.find(&[8]), None);
+        assert_eq!(saved.find(&[8, 41, NULL, 7, 94]), None);
+        saved.clear();
+        assert_eq!(saved.find(&[8, 41]), None);
+    }
+
+    #[test]
+    fn v29_srv_slices_exclude_temp_slots_and_other_shapes() {
+        let mut targets = [0; 9];
+        assert!(!DrawSlices::eligible(&[1, 21], &Some((targets, 6))));
+        targets[8] = 9;
+        let six = Some((targets, 6));
+        assert!(DrawSlices::eligible(&[10, NULL], &six));
+        assert!(!DrawSlices::eligible(&[1, NULL + 6], &six));
+        assert!(!DrawSlices::eligible(&[1; 17], &six));
+        assert!(!DrawSlices::eligible(&[1, 21], &Some((targets, 5))));
+        assert!(!DrawSlices::eligible(&[1, 21], &None));
+        let mut saved = DrawSlices::default();
+        for n in 0..5 { saved.remember(&[n, 11, 99], 820_000 + n * 3); }
+        assert_eq!(saved.find(&[0, 11]), None);
+        assert_eq!(saved.find(&[4, 11]), Some(820_012));
+    }
 }
 
 /// See the module.
@@ -877,6 +1080,7 @@ pub(crate) struct Recorder {
     number: u64,
     calls: u32,
     inbox: Arc<Inbox>,
+    barrier_scratch: Vec<Said>,
     /// Something was recorded that is worth running.
     worked: bool,
     pub(crate) tracker: Tracker,
@@ -893,6 +1097,12 @@ pub(crate) struct Recorder {
     upload_hints: UploadHints,
     stamps: u64,
     fixed: Fixed,
+    draw_setup: bool,
+    trim_stencil: bool,
+    colour_reuse: bool,
+    draw_reuse: bool,
+    slice_reuse: bool,
+    draw_slices: DrawSlices,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
     targets: Targets,
@@ -980,6 +1190,7 @@ impl Recorder {
             number: 0,
             calls: 0,
             inbox,
+            barrier_scratch: Vec::new(),
             worked: false,
             tracker: Tracker::default(),
             tally: Tally::default(),
@@ -987,11 +1198,17 @@ impl Recorder {
             tables: Default::default(),
             table_scratch: Vec::new(),
             uploads: vec![Upload::default(); UPLOAD_BUCKETS].into_boxed_slice(),
-            wide_uploads: vec![WideUpload::default(); WIDE_BUCKETS].into_boxed_slice(),
+            wide_uploads: vec![WideUpload::default(); wide_capacity(compute_queue)].into_boxed_slice(),
             spills: vec![Spill::default(); SPILL_BUCKETS].into_boxed_slice(),
             upload_hints: UploadHints::default(),
             stamps: 0,
             fixed: Fixed::default(),
+            draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
+            trim_stencil: !compute_queue && super::dlss_inputs::says("CUBA_V37_STENCIL"),
+            colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
+            draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
+            slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
+            draw_slices: DrawSlices::default(),
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
@@ -1142,6 +1359,7 @@ impl Recorder {
         self.state = 0;
         self.targets_of = None;
         self.runs.clear();
+        self.draw_slices.clear();
         self.beside.clear();
         self.longer.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -1497,10 +1715,11 @@ impl Recorder {
     /// See [`Self::begin`].
     pub(crate) unsafe fn barriers(&mut self) {
         // (What was written down came before any barrier that waits now.)
-        let mut said = self.inbox.take();
         // SAFETY: the caller's.
-        said.extend(unsafe { waiting(self.block) });
-        for s in said {
+        unsafe { self.inbox.collect(self.block, &mut self.barrier_scratch) };
+        if self.barrier_scratch.is_empty() { return; }
+        let mut said = std::mem::take(&mut self.barrier_scratch);
+        for s in said.drain(..) {
             self.note(|| format!("SAID {s:x?}"));
             match s {
                 Said::First { object, range, written } => self.first_use(object, range, written),
@@ -1519,6 +1738,7 @@ impl Recorder {
                 Said::Everything => self.tracker.memory(),
             }
         }
+        self.barrier_scratch = spare_barriers(said);
     }
 
     /// What comes waits for what was before it.
@@ -1581,7 +1801,7 @@ impl Recorder {
                 return;
             }
             let (made, quad) = made;
-            self.mark_draw();
+            let sampled = self.mark_draw(&work);
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
@@ -1625,6 +1845,7 @@ impl Recorder {
             if !drawn {
                 return;
             }
+            if let Some(issued) = sampled { issued.note(work); }
             if listing::on() {
                 let (what, from) = match work {
                     Work::Vertices { count, instances, first } => (format!("draw {count} x {instances} from {first}"), None),
@@ -1866,7 +2087,7 @@ impl Recorder {
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
-    fn mark_draw(&mut self) {
+    fn mark_draw(&mut self, work: &Work) -> Option<&'static clock::MeshIssued> {
         if crash::on() {
             let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
             self.crumb(|| format!("draw {names}"));
@@ -1876,7 +2097,17 @@ impl Recorder {
         {
             if !clock.detailed() {
                 clock.mark(open, clock::DRAW, String::new);
-                return;
+                if open.marks.len() == 3 {
+                    let program = self.program.as_ref().map(|(_, p)| p);
+                    let [_, vertex, pixel] = program.map_or([None; 3], |p| p.hashes());
+                    let mesh = program.and_then(|p| p.mesh());
+                    clock::focus_draw(&mut open.marks, mesh, vertex, pixel);
+                    let (colours, depth) = self.targets_of.as_ref()
+                        .map_or((0, false), |(views, count)| (*count, views[8] != 0));
+                    clock::focus_targets(&mut open.marks, colours != 0, depth);
+                    if colours != 0 { return clock.focus_colour(open, colours, depth, self.bound.first(), work, mesh, pixel); }
+                }
+                return None;
             }
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() > 1;
@@ -1888,6 +2119,7 @@ impl Recorder {
                 format!("draws {names} to [{}]", to.join(" "))
             });
         }
+        None
     }
 
     /// Cuts the numbers of groups at a title address into parts: where those lie. The arguments of the engine's dispatch come after it.
@@ -2214,7 +2446,10 @@ impl Recorder {
         }
         {
             self.targets_of = None;
-            self.targets.room();
+            // Revalidate all engine descriptors even after a target dirty bit.
+            // Taking the old proof here discards it on every early error.
+            let previous = self.fixed.colour.take();
+            let stable = self.targets.room();
             self.bound.clear();
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
             let mut formats = [0; 8];
@@ -2237,13 +2472,31 @@ impl Recorder {
                     Some(t.at)
                 }
             };
-            // SAFETY: descriptors of our own heaps, read during the call.
-            unsafe {
-                list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+            let same = if self.colour_reuse && colours != 0 {
+                let next = ColourBinding { count: colours, handles: handles.map(|h| h.ptr), depth: depth.map(|h| h.ptr) };
+                self.fixed.colour = Some(next);
+                self.tally.colour_checks += 1;
+                next.repeats(previous, stable) && self.tracker.settled_on(&self.bound)
+            } else {
+                false
+            };
+            if same {
+                self.tally.colour_skipped += 1;
+            } else {
+                // SAFETY: descriptors of our own heaps, read during the call.
+                unsafe {
+                    list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+                }
             }
             self.targets_of = Some((views, colours));
             if rr::on() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
+            }
+            // 'same' proves settled_on for these exact planes. No tracker mutation
+            // since that check. bind would walk them again and immediately return.
+            if same && self.draw_reuse {
+                self.tally.draw_target_walks_saved += 1;
+                return Ok(());
             }
         }
         self.tracker.bind(&self.bound);
@@ -2256,16 +2509,14 @@ impl Recorder {
         // SAFETY: the caller's; plain settings on a list of ours, with values on our stack.
         unsafe {
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
-            if self.fixed.viewport != Some(viewport) {
-                self.fixed.viewport = Some(viewport);
+            let pass = ctx!(self, at::SCISSOR);
+            let (changed, rect, reused) = self.fixed.clip(pass, viewport, self.draw_setup);
+            self.tally.scissor_reused += u64::from(reused);
+            if changed {
                 let [x, y, w, h, from, to] = viewport.map(f32::from_bits);
                 list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: from, MaxDepth: to }]);
             }
-            let [x, y, w, h, ..] = viewport.map(f32::from_bits);
-            let scissor = engine::scissor(ctx!(self, at::SCISSOR), [x, y, w, h]);
-            if self.fixed.scissor != Some(scissor) {
-                self.fixed.scissor = Some(scissor);
-                let [left, top, right, bottom] = scissor;
+            if let Some([left, top, right, bottom]) = rect {
                 list.RSSetScissorRects(&[RECT { left, top, right, bottom }]);
             }
             let blend: [u32; 4] = ctx!(self, at::BLEND_FACTOR);
@@ -2274,9 +2525,11 @@ impl Recorder {
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
             let stencil: u32 = ctx!(self, at::STENCIL);
-            if self.fixed.stencil != Some(stencil) {
-                self.fixed.stencil = Some(stencil);
-                list.OMSetStencilRef(stencil & 0xff);
+            let (reference, saved) = self.fixed.stencil_change(stencil, self.trim_stencil);
+            if let Some(value) = reference {
+                list.OMSetStencilRef(value);
+            } else if saved {
+                self.tally.stencil_saved += 1;
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
@@ -2435,7 +2688,12 @@ impl Recorder {
     /// Brings table `i` of a pipe up to date: a ready one of the engine's, or the entries of what is bound to the engine's slots now.
     unsafe fn table(&mut self, pipe: Pipe, n: usize, i: usize, roots: &Roots) {
         let Some(layout) = roots.layout(i) else {
-            self.tables[n][i] = Table { dirty: true, run: NONE, ..Default::default() };
+            if n == 0 && self.draw_reuse {
+                self.tally.draw_table_empty += 1;
+                self.tally.draw_table_retained += u64::from(self.tables[n][i].clear_draw_slot());
+            } else {
+                self.tables[n][i] = Table { dirty: true, run: NONE, ..Default::default() };
+            }
             return;
         };
         let ready: u64 = ctx!(self, pipe.values().0 + 8 * i);
@@ -2884,12 +3142,19 @@ impl Recorder {
             let at = if let Some(Ok(at)) = lookup {
                 self.tally.tables_reused += 1;
                 self.tally.words_reused += u64::from(count);
+                if wide && !self.compute_queue {
+                    self.tally.gfx_wide_hit += 1;
+                    self.tally.gfx_wide_saved_bytes += u64::from(count) * 4;
+                }
                 at
             } else {
                 let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
                 std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
                 match lookup {
-                    Some(Err(b)) if wide => self.wide_uploads[b].remember(self.frame, at, &words),
+                    Some(Err(b)) if wide => {
+                        if !self.compute_queue { self.tally.gfx_wide_written += 1; }
+                        self.wide_uploads[b].remember(self.frame, at, &words);
+                    }
                     Some(Err(b)) => self.uploads[b].remember(self.frame, at, &words),
                     _ => {}
                 }
@@ -3142,16 +3407,40 @@ impl Recorder {
                 self.runs.insert(key, (first, shifts));
                 return (first, shifts);
             }
+            // No UAVs, mutable tracking copies or temporary descriptor sources.
+            // Every wait and raw shift above is still performed. A miss or a
+            // changed texture generation uses the original copy path.
+            let slices = self.slice_reuse && n == 0 && !unordered
+                && DrawSlices::eligible(from, &self.targets_of)
+                && self.open.as_ref().is_some_and(|o| o.touch.is_none())
+                && r.views.went() == self.went;
+            if slices {
+                self.tally.draw_slice_checks += 1;
+                if let Some(first) = self.draw_slices.find(from) {
+                    self.tally.draw_slice_hits += 1;
+                    self.tally.draw_slice_slots += from.len() as u64;
+                    self.runs.insert(key, (first, shifts));
+                    return (first, shifts);
+                }
+            }
             let first = self.ring_slots(run.count);
-            // Views that follow each other there too are copied in one go.
-            let mut at = 0;
-            while at < from.len() {
-                let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                r.views.copy(first + at as u32, from[at], same as u32);
-                at += same;
+            // Only a new graphics table. All texture waits, lookups, shifts
+            // and substitutions above have already completed.
+            let saved = if n == 0 && self.draw_setup { r.views.copy_draw_batch(first, from) } else { 0 };
+            if saved != 0 {
+                self.tally.draw_copy_batches += 1;
+                self.tally.draw_copy_calls_saved += saved as u64;
+            } else {
+                let mut at = 0;
+                while at < from.len() {
+                    let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
+                    r.views.copy(first + at as u32, from[at], same as u32);
+                    at += same;
+                }
             }
             self.tally.runs += 1;
             self.copies.insert((&*from).into(), first);
+            if slices { self.draw_slices.remember(from, first); }
             self.runs.insert(key, (first, shifts));
             (first, shifts)
         }
@@ -3171,6 +3460,86 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
     }
+}
+
+#[test]
+fn v37_stencil_keeps_first_and_changed_values_and_counts_only_new_savings() {
+    let mut fixed = Fixed::default();
+    assert_eq!(fixed.stencil_change(0, true), (Some(0), false));
+    assert_eq!(fixed.stencil_change(0, true), (None, false));
+    assert_eq!(fixed.stencil_change(0xffff_ff00, true), (None, true));
+    assert_eq!(fixed.stencil_change(0xffff_ff00, true), (None, false));
+    assert_eq!(fixed.stencil_change(0xffff_ffff, true), (Some(255), false));
+    assert_eq!(fixed.stencil_change(255, false), (Some(255), false));
+    assert_eq!(fixed.stencil_change(255, false), (None, false));
+    assert_eq!(Fixed::default().stencil_change(255, true), (Some(255), false));
+}
+
+#[test]
+fn v27_colour_binding_requires_current_ordered_views_depth_and_valid_slots() {
+    let a = ColourBinding { count: 2, handles: [8, 12, 0, 0, 0, 0, 0, 0], depth: Some(16) };
+    assert!(a.repeats(Some(a), true));
+    assert!(!a.repeats(Some(a), false));
+    assert!(!a.repeats(Fixed::default().colour, true));
+    for changed in [
+        ColourBinding { count: 1, ..a },
+        ColourBinding { handles: [12, 8, 0, 0, 0, 0, 0, 0], ..a },
+        ColourBinding { handles: [8, 24, 0, 0, 0, 0, 0, 0], ..a },
+        ColourBinding { depth: None, ..a },
+        ColourBinding { depth: Some(17), ..a },
+    ] {
+        assert!(!changed.repeats(Some(a), true));
+    }
+    let depth_only = ColourBinding { count: 0, ..a };
+    assert!(!depth_only.repeats(Some(depth_only), true));
+}
+
+#[test]
+fn v21_barrier_inbox_precedes_block_and_resets_once() {
+    let inbox = Inbox::default();
+    let first = Said::First { object: 7, range: [0xffff; 3], written: true };
+    inbox.put([first]);
+    // Two groups in an aligned engine block. The second is unknown and must
+    // keep the conservative full wait, even when a previous group was valid.
+    let memory = [1u64 | (2u64 << 32), 3 | (4u64 << 32), 0, 0, 0];
+    let mut block_words = vec![0u64; block::GROUP_ROOM / 8 + 1];
+    let groups = block::GROUPS / 8;
+    let count = block::GROUP_COUNT / 8;
+    let room = block::GROUP_ROOM / 8;
+    block_words[groups] = 2 | (1u64 << 32);
+    block_words[groups + 1] = memory.as_ptr() as u64;
+    block_words[groups + 2] = 7 | (1u64 << 32);
+    block_words[count..=room].copy_from_slice(&[2, 1, 1]);
+    let b = block_words.as_mut_ptr() as usize;
+    let mut said = Vec::with_capacity(8);
+    let spare = said.as_ptr();
+    // SAFETY: this test owns the block and its complete memory record.
+    unsafe { inbox.collect(b, &mut said) };
+    assert_eq!(said, [first, Said::Memory { sync: [1, 2], access: [3, 4] }, Said::Everything]);
+    assert_eq!(&block_words[count..=room], &[0, 0, 0]);
+    said.clear();
+    block_words[room] = 17;
+    // SAFETY: same block, now empty. Do not consume the old groups a second time.
+    unsafe { inbox.collect(b, &mut said) };
+    assert!(said.is_empty());
+    assert_eq!(block_words[room], 17);
+    inbox.put([first]);
+    // SAFETY: same block. Only the newly queued inbox entry may be delivered.
+    unsafe { inbox.collect(b, &mut said) };
+    assert_eq!(said, [first]);
+    assert_eq!(said.as_ptr(), spare);
+}
+
+#[test]
+fn v21_barrier_capacity_limit_only_applies_after_delivery() {
+    let inbox = Inbox::default();
+    inbox.put(std::iter::repeat_n(Said::Everything, KEEP_SAID + 1));
+    let mut block_words = vec![0u64; block::GROUP_ROOM / 8 + 1];
+    let mut said = Vec::new();
+    // SAFETY: test-owned, aligned block with zero groups.
+    unsafe { inbox.collect(block_words.as_mut_ptr() as usize, &mut said) };
+    assert_eq!(said.len(), KEEP_SAID + 1);
+    assert_eq!(spare_barriers(said).capacity(), 0);
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory5, IDXGISwapChain3, IDXGISwapChain4};
 use windows::core::{GUID, Interface};
 
-use super::generate::{Inputs, single};
+use super::generate::{EyePlane, Inputs, View, single};
 
 type Handle = *mut c_void;
 type Say = unsafe extern "C" fn(*const c_char, u32, *mut c_void);
@@ -43,8 +43,16 @@ fn retain_picture(allowed: bool, paired: bool, many: u32, size: [u32; 2], render
     // Motion and depth stay at render resolution with immediate copies.
     let verified = matches!((size, render),
         ([1920, 1080], [1920, 1080]) | ([2560, 1440], [1968, 1104]))
-        || (uq && size == [1920, 1080] && render == [1472, 832]);
+        || (uq && size == [1920, 1080] && render == [1472, 832])
+        || (uq && size == [1920, 1080] && render == [1360, 768] && quality_plus_retention());
     allowed && paired && many == 1 && verified
+}
+
+// Quality+ uses the same exclusive 1080p output as Ultra Quality. Keep
+// depth and motion immediate, and preserve the existing failure latch.
+fn quality_plus_retention() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| super::dlss_inputs::says("CUBA_V36_XESS"))
 }
 
 static RETAIN_FAILED: AtomicBool = AtomicBool::new(false);
@@ -295,6 +303,16 @@ impl Drop for Contexts {
     }
 }
 
+/// Do not interpolate a synthetic identity camera into a real one, or
+/// vice versa. A run of identity matrices keeps the previous fallback.
+fn reset_history(reset: bool, on: bool, previous: Option<EyePlane>, current: Option<&View>) -> bool {
+    reset || !on || match (previous, current) {
+        (Some(old), Some(next)) => old.behind(next),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
 /// What it is given of a frame.
 pub(super) struct Frame<'a> {
     pub(super) depth: &'a ID3D12Resource,
@@ -306,6 +324,7 @@ pub(super) struct Frame<'a> {
     /// From the world into the camera's view, and from there into the picture.
     pub(super) camera: [[[f32; 4]; 4]; 2],
     pub(super) reset: bool,
+    view: Option<&'a View>,
 }
 
 /// Milliseconds a frame takes, smoothed: off Intel's cards its swap chain sets the steps by that. (From Tequila's `crates/larp-gpu/src/pacing.rs`,
@@ -351,6 +370,7 @@ pub(super) struct Proxy {
     pending: bool,
     retained_frames: u64,
     took: Took,
+    previous: Option<EyePlane>,
     /// So many were generated.
     made: u64,
 }
@@ -407,7 +427,7 @@ impl Proxy {
             let retain = !RETAIN_FAILED.load(Relaxed)
                 && !std::env::var("TEQUILA_R10_XESS").is_ok_and(|s| s.trim() == "0");
             Ok((chain, Proxy { contexts, many, frame: 0, slept: None, on: false, said: false, failures: 0,
-                retain, retain_uq, pending: false, retained_frames: 0, took: Took::default(), made: 0 }))
+                retain, retain_uq, pending: false, retained_frames: 0, took: Took::default(), previous: None, made: 0 }))
         }
     }
 
@@ -474,7 +494,10 @@ impl Proxy {
         let result = unsafe { self.tag(list, shown, size, &of, retain) };
         if let Some((s, start)) = sample.zip(started) { s.tag = start.elapsed(); }
         match result {
-            Ok(()) => self.enable(true),
+            Ok(()) => {
+                self.previous = of.view.map(EyePlane::of);
+                self.enable(true);
+            }
             Err(why) => {
                 if retain { self.fallback(); }
                 self.trips(&why);
@@ -511,7 +534,7 @@ impl Proxy {
             projection: of.camera[1],
             jitter: of.jitter,
             motion_scale: of.motion_scale,
-            reset: (of.reset || !self.on).into(),
+            reset: reset_history(of.reset, self.on, self.previous, of.view).into(),
             took: self.took.ms,
         };
         // SAFETY: a live context, the caller's list, and textures that are at home.
@@ -619,6 +642,7 @@ impl<'a> Frame<'a> {
             jitter: said.jitter,
             camera: kept.view.as_ref().map_or([SAME; 2], |v| [single(&v.from_world), single(&v.to_clip)]),
             reset: said.reset,
+            view: kept.view.as_ref(),
         })
     }
 }
@@ -626,6 +650,25 @@ impl<'a> Frame<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v20_xess_keeps_engine_resets_and_handles_camera_transitions() {
+        let v = super::super::generate::tests::view_at(0.0);
+        let old = Some(EyePlane::of(&v));
+        let next = super::super::generate::tests::view_at(120.0);
+        assert!(reset_history(true, true, old, Some(&next)));
+        assert!(reset_history(false, false, old, Some(&next)));
+        assert!(!reset_history(false, true, old, Some(&next)));
+        assert!(reset_history(false, true, old, None));
+        assert!(reset_history(false, true, None, Some(&next)));
+        assert!(!reset_history(false, true, None, None));
+        let mut cut = v;
+        for i in [0, 2] {
+            cut.to_world[i] = cut.to_world[i].map(|x| -x);
+        }
+        assert!(reset_history(false, true, old, Some(&cut)));
+        assert!(!reset_history(false, true, Some(EyePlane::of(&cut)), Some(&cut)));
+    }
 
     #[test]
     fn r10_only_the_private_clean_image_can_be_held_until_present() {
@@ -647,6 +690,20 @@ mod tests {
         ] {
             assert!(!retain_picture(enabled, pair, many, size, render, false));
         }
+    }
+
+    #[test]
+    fn v36_quality_plus_only_retains_the_paired_sdr_picture() {
+        let hd = [1920, 1080];
+        let plus = [1360, 768];
+        assert_eq!(retain_picture(true, true, 1, hd, plus, true), quality_plus_retention());
+        assert!(!retain_picture(false, true, 1, hd, plus, true));
+        assert!(!retain_picture(true, false, 1, hd, plus, true));
+        assert!(!retain_picture(true, true, 2, hd, plus, true));
+        assert!(!retain_picture(true, true, 1, hd, plus, false));
+        assert!(!retain_picture(true, true, 1, hd, [1280, 720], true));
+        assert_eq!(validity(DEPTH, true), ONLY_NOW);
+        assert_eq!(validity(MOTION, true), ONLY_NOW);
     }
 
     #[test]

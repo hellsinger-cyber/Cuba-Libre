@@ -1,24 +1,30 @@
-# Cuba Libre v1.0.0
+# Cuba Libre v3.7.0 · Stability
 
-Cuba Libre is an independent Windows x64 fork of Tequila with a portable Native D3D12 launcher. This release brings the R21 graphics options, a new opening sequence and matching F9 and F10 panels to a clean installation.
+Windows x64 · Native D3D12 · Test build
 
-## Download
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM and Windows 11**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+>
+> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
 
-- **Cuba-Libre-v1.0.0-windows-x64.zip** contains the playable runtime and the English installation guide.
-- **Cuba-Libre-v1.0.0-source.zip** contains the corresponding source, lockfiles, packaging manifests and Windows build script.
-- **SHA256SUMS.txt** contains the SHA-256 values for both archives.
+## What changed
 
-Extract the complete Windows ZIP into its own writable folder, launch **Cuba Libre.exe** and choose your game folder. Agility D3D12, SDL3 and XeSS are included. No files need to be copied from your game's D3D12 directory. DLSS and other optional runtimes are selected separately.
+- Earlier preparation for one previously delayed mission pipeline when the exact entry is cached.
+- Fewer redundant D3D12 stencil updates when only unused register bits change.
+- Separate 1080p Quality+ GPU timings for direct, indirect and mixed draw runs, plus a log of effective shadow levels.
 
-## Included
+Shader programs, pipeline keys and the warm-up budget are unchanged. Existing hardware RT, Smooth and High lighting, water, rain, paint and Native DLAA options remain available.
 
-- Original, Smooth and High lighting options, plus Fidelity water reflections.
-- Native/DLAA selection on Series S at supported resolutions.
-- A fresh local profile and manual import for existing saves.
-- Independent intro, launcher and in-game overlays with upstream credits preserved.
+## Install
 
-## Before playing
+Extract **Cuba-Libre-v3.7.0-Windows-x64.zip** to a new folder. Open **Cuba Libre.exe**, choose your own compatible game folder and check **PC Setup**. Keep the two D3D12 folders as supplied. Install optional DLSS components in **Runtimes** before selecting DLSS. Keep your previous profile and back it up before importing saves.
 
-Use a compatible NVIDIA RTX system and your own complete game installation. Initial shader and pipeline preparation can take a while. Existing installations are left in place. Back up your saves before using import. The ZIP contains no player profile, game installation, personal saves or driver cache.
+For the desktop test, select Series S, 1920×1080, DLSS Quality+, XeSS 2×, hardware RT, Smooth lighting and sharpening 0.3. Quality+ renders at 1360×768. First launch can validate or prepare local files for your hardware.
 
-The Windows package is unsigned. The Native engine is experimental. This release makes no FPS or stability guarantees. See INSTALL.md and THIRD-PARTY-NOTICES.md for details.
+## Validation and limits
+
+The reference RTX 3050 accepted all four recent pipeline entries and a separate sample of 153 cached states. Standalone XeSS presentation tests passed. Actual mission frame times, sustained FPS, visual quality and recovery after heavy action still need gameplay validation.
+
+**Cuba-Libre-v3.7.0-source.zip** contains the matching project source. Use **SHA256SUMS.txt** to check both archives. No game files, personal profile, saves, settings or driver cache are supplied.

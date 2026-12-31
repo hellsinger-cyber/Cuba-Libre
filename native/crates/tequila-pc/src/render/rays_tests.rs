@@ -72,6 +72,30 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 }
 
 #[test]
+fn v26_blas_compaction_moves_observation_and_never_retires_twice() {
+    let Some((_gpu, r)) = rays() else { return };
+    if !r.observe_blas { return; }
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let (a, b, c) = (r.take(4096).unwrap(), r.take(4096).unwrap(), r.take(4096).unwrap());
+    let g = Geometry([0,0,0,3<<32,0,0x10000,12]);
+    let event = || blas::identify(53,true,ALLOW_COMPACTION,&[g],|_,_| Some(1));
+    r.built_observed(a, is, 0,false,event());
+    r.made_small(a,b);
+    assert!(r.given_back(a,"copied away"));
+    assert!(r.line().contains("v26_blas_returns=0"));
+    assert!(r.given_back(b,"its file is gone"));
+    r.blas_frame();
+    r.built_observed(c, is, 0,false,event());
+    r.engine_denied(8192);
+    let line = r.line();
+    for field in ["v26_blas_fast=1 ", "v26_blas_next=1 ", "v26_blas_record=1 ", "v26_blas_file=1 ", "v26_blas_denied_bytes=8192 "] {
+        assert!(line.contains(field), "{line}");
+    }
+    assert!(r.line().contains("v26_blas_fast=0 "));
+    assert!(r.given_back(c,"given back"));
+}
+
+#[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
     let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };

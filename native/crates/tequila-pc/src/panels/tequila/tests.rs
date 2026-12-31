@@ -302,6 +302,20 @@ fn native_visual_controls_preview_cancel_and_save_independently() {
         assert_eq!(pick(key), settings::named(key, value).unwrap(), "{key}");
         assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("{key} = {value}")));
     }
+    // On -> Off -> Auto, including persistence and cancellation of a preview.
+    let texture = "sharper_textures";
+    for value in ["off", "default"] {
+        select(&mut m, texture);
+        press(&mut m, menu::RIGHT);
+        press(&mut m, menu::CONFIRM);
+        assert_eq!(pick(texture), settings::named(texture, value).unwrap());
+        assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("{texture} = {value}")));
+    }
+    select(&mut m, texture);
+    press(&mut m, menu::LEFT);
+    assert_eq!(pick(texture), settings::named(texture, "off").unwrap());
+    press(&mut m, menu::BACK);
+    assert_eq!(pick(texture), None);
     // All three sliders are visible at once. The pointer must move only the one it hit.
     let size = [1920, 1080];
     let _ = seen("f10-native-visuals", size);

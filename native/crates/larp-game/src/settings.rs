@@ -189,7 +189,7 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
-            Target::SharperTextures => Some("off"),
+            Target::SharperTextures => Some("auto"),
             Target::NrPasses => Some("1"),
             Target::NrColorTone => Some("100%"),
             Target::HudPlacement => Some("centered"),
@@ -854,11 +854,12 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S DLSS Quality+ draws 1360x768 at 1920x1080. Else it uses Quality. Native DLAA on Series S is experimental up to 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
             c("ultra quality", 0.77),
+            c("quality+", 0.71),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -1593,7 +1594,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "sharper_textures",
         page: Page::Picture,
         label: "Sharper textures",
-        about: "Load up to one finer texture level when upscaling and keep loading detail at high speed. Uses more video memory. Off by default.",
+        about: "Auto keeps more detail at speed when VRAM allows. On also loads finer textures when upscaling. Off uses the original speed limit.",
         target: Target::SharperTextures,
         choices: SWITCH,
         when: When::Now,
@@ -1958,6 +1959,7 @@ mod tests {
         }
         assert!(mode.choices.iter().any(|c| c.text == "native" && c.value == 1.0));
         assert!(mode.choices.iter().any(|c| c.text == "quality" && c.value == 2.0 / 3.0));
+        assert!(mode.choices.iter().any(|c| c.text == "quality+" && c.value == 0.71));
     }
 
     #[test]

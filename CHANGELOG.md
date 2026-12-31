@@ -1,5 +1,196 @@
 # Cuba Libre changes
 
+## v3.7.0 Stability · Native
+
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM and Windows 11**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+>
+> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
+
+The local desktop profile keeps Series S, 1920×1080, DLSS Quality+ (1360×768), XeSS 2×, hardware RT and RCAS 0.3. All visual options carry over from v3.6.0.
+
+* The renderer skips a stencil reference update when only the unused upper bits changed. The first state of a fresh command list is always emitted. `v37_stencil_saved` counts newly avoided calls.
+* One cached graphics pipeline associated with a long mission stall receives an earlier slot after existing priority entries. The exact draw, topology variant and cache entry must match. The existing warm-up budget is unchanged.
+* The existing GPU timestamp samples now distinguish direct and indirect work for six colour targets at 1360×768. The `v37_plus_` fields cover whole sampled runs and cannot identify the cost of a single shader. The settings log records changes to shadow levels separately. RT and raster shadow modes stay as configured.
+
+The three independent environment switches `CUBA_V37_STENCIL=0`, `CUBA_V37_PSO=0` and `CUBA_V37_MIX=0` disable stencil reuse, mission prioritization and the new GPU breakdown respectively. Use one at a time for diagnosis. No shader, cache format, pipeline key or frame generation mode changed. Real FPS and visual results require a gameplay comparison.
+
+## v3.6.0 Stability · Native
+
+The desktop test starts at 1920×1080 with Series S, DLSS Quality+, XeSS frame generation 2×, hardware ray tracing and RCAS 0.3. Quality+ draws at 1360×768. Standard Quality draws at 1280×720. The additional 13.3% input pixels may cost GPU time. Select Quality in the launcher and set Upscaler Sharpening to Auto (0.2) for the earlier image settings.
+
+* Quality+ uses the existing daylight and rain filters. Other output sizes or upscalers fall back to Quality. Native DLAA remains selectable.
+* In paired SDR presentations with XeSS 2×, the renderer can keep the exclusive HUD-free image valid through Present. Depth and motion still use immediate copies. Disable this extension with `CUBA_V36_XESS=0`.
+* On a small texture allocation miss during confirmed WDDM demotion the renderer checks recently released slots once before growing the heap. Set `CUBA_V36_SMALL_REFIT=0` to skip this check. Uploaded bytes are not a measure of VRAM saved.
+* Get a clean baseline before enabling mods. The Mods tab manages the Play/mods folder and load order. When a plugin loads, Native may leave out CPU scheduling optimizations for compatibility. Compare frame times after each change.
+
+Gameplay performance and visual quality still require a test drive.
+
+## v3.5.0 Stability · Native only
+
+The desktop test profile uses Series S, 2560×1440, DLSS Ultra Quality, XeSS frame generation 2× and hardware ray tracing. The separate laptop edition starts at 1920×1080 with the same rendering profile and automatic memory and worker budgets. Either resolution can be changed. The launcher still uses Play/tequila.exe as its Native host. It cannot run the Classic renderer.
+
+* Pipeline preparation keeps the existing protected set. It can prioritize six previously delayed draws and warm additional cached states only with sufficient free RAM, commit headroom, GPU budget and time. The 16 GB laptop skips the extra batch.
+* Long frames report overlapping waits separately from time with no identified cause. Displayed frame counts with frame generation are distinct from rendered FPS.
+* A guarded correction helps keep ray-traced objects in reflections near a distance threshold. The launcher also offers **Finer hair (test)** and **Steady indirect light (test)**. Both start off. Try one at a time and restart. The hair variant is generated separately from the player's files. The light shader requires a known source and bindings. The original pack stays in place.
+* This build has no measured gameplay speedup. Test a repeatable route at the same time of day and compare frame times and image quality.
+
+## v2.9.0 Stability
+
+The private profile continues from a separate copy of v2.8.0. It uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains available. Saves and cache updates stay in the version you play.
+
+* Two exact cached pipeline states that stalled during the previous drives join the 137 protected states in the existing warm-up budget. The driver and cache must accept the requested variants. This can move work to startup.
+* After three consecutive fresh WDDM readings with at least 32 MiB of local-memory demotion, the texture uploader can recycle a bounded part of a backlog or pick up later releases before the next batch. Only slots whose last references have gone qualify. The two batches share a limit of 64. The renderer keeps upload priorities, fence rules and texture quality intact.
+* Graphics lists with six colour targets and depth can reuse an identical prefix or suffix of a recent read-only descriptor table. Every requested slot is checked after the usual waits, lookups and offset calculations. The temporary index resets for every list. The existing GPU samples at 1712×960 now identify draw types and the presence of a recurring mesh and pixel program pair. The two breakdowns cover the same intervals.
+
+The changes keep shader contents, pipeline keys and cache formats unchanged. For isolated comparisons set `CUBA_LIBRE_V29_PSO`, `CUBA_V29_PRESSURE`, `CUBA_V29_DRAW` or `CUBA_V29_MIX` to `0` individually before launch. The last switch controls only the extra attribution. Compare matching routes, including an interior exit after a map visit. Real frame rates, stutters and visual results still require gameplay measurements.
+
+## v2.8.0 Stability
+
+This private build starts with Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The local profile starts from an independent copy of v2.7.0. Saves do not sync between versions.
+
+* On this 32 GB system, the unpacked stream cache can grow from 256 to 512 MiB when both available physical memory and commit headroom reach 8 GiB. If either drops below 5 GiB, new inserts gradually drain oversized partitions. Emergency release remains immediate. Explicit cache limits take precedence.
+* After repeated WDDM demotion and rapid regrowth of a texture heap, a bounded delay can prevent an optional move from competing with fresh uploads. Demanded uploads, emergency reclamation, mip selection and GPU fences remain unchanged.
+* The graphics recorder retains small CPU arrays for unused layout slots after invalidating their contents. It avoids a second target walk only when the exact views and resource state have already been verified. New counters group existing GPU samples by colour target shape and draw density.
+
+Set one of `CUBA_V28_WARM`, `CUBA_V28_PRESSURE` or `CUBA_V28_DRAW` to `0` before launch to disable that change for comparison. No shader or pipeline format changed. In-game throughput and recovery after leaving an interior need a controlled comparison with v2.7.0.
+
+## v2.7.0 Recovery
+
+The private copy uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains selectable. The copy has its own profile, save files and compatible cache from v2.6.0.
+
+* On a small graphics card under pressure, the renderer can retire a temporary target last used just after leaving the map. A write during the visit, an idle interval and a later write to overlapping pool memory must all be observed. The final check covers texture identity and both access stamps. Retirement follows the normal GPU lifetime rules.
+* Two recent WDDM readings can extend the search for a suitable gap for local texture uploads. The search inspects at most 16 more slots. Required uploads, mip levels and the existing VRAM budget are unchanged.
+* A graphics command list may skip a redundant colour target bind only when the ordered views, depth, resource state and descriptor lifetime still match. Draws, ray tracing and shaders are preserved.
+
+The normal session log records roughly one additional line per second. It separates rendered frames from reported generated images. It also tracks map transitions, draw counts, aggregate CPU timings, upload activity, texture retirement and recent residency samples. Concurrent worker timings can overlap. The original GPU timestamp reports and BLAS observations continue at their existing cadence. Gameplay and logging overhead still need measurement.
+
+For an isolated comparison, set one of `CUBA_V27_MAP`, `CUBA_V27_PRESSURE`, `CUBA_V27_COLOUR` or `CUBA_V27_TRACE` to `0` before launch. The last switch disables the additional timeline. The original v2.6.0 installation remains available.
+
+## v2.6.0 Scene Stability
+
+The separate local profile starts with **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation uses an independent copy of the v2.5.0 profile and compatible caches.
+
+* The renderer batches short, fragmented descriptor copies and reuses matching scissor calculations. It keeps draw order, geometry, shaders and ray tracing intact.
+* On supported NVIDIA cards under memory pressure, an upload can reuse a closed, empty local texture heap after the safety checks pass. The worker can release a small batch of retired resources before accepting uploads.
+* Two fresh WDDM readings can reduce the allowance for unused textures in steps. Continued demotion can trigger one bounded cleanup between regular passes. The original emergency limits still apply. The renderer keeps requested mip levels and waits for recovery before allowing optional growth again.
+
+For comparisons, set `CUBA_V26_DRAW_SETUP`, `CUBA_V26_HEAPS` or `CUBA_V26_PRESSURE` to `0` individually before launch. The GPU timing sample groups colour, depth and mixed work. It does not identify gameplay events. Compare rendered frame times, 1% lows, demotion duration and pipeline waits on the same route as v2.5.0. Gameplay results are pending.
+
+### Measuring repeated ray tracing builds
+
+The v2.6.0 test profile leaves the Series S structure budget unchanged. Each existing renderer report includes a `v26_blas` block for the preceding interval. It records full bottom-level builds separately from updates, the high-water mark of engine-managed pieces and zero returns from the engine allocator. A fast match requires release followed by a new eligible build from the same source description and matching tracked write stamps within one to eight rendered frames. Weak matches, changed stamps and same-frame copies are separate. A match does not establish why a structure was released. Set `CUBA_V26_BLAS=0` before launch to disable observation. There are no additional GPU readbacks or per-frame log files.
+
+## v2.5.0 Quality Stability
+
+The separate local profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The profile, saves and compatible cache are independent copies from v2.4.0. Only the copy switches back from Balanced to Quality.
+
+* On supported NVIDIA cards with a small memory budget, the renderer uses fresh WDDM samples to detect sustained pressure. It can return idle, empty texture heaps in small steps and retains the existing fallback rules for urgent pressure. Live texture quality is unchanged.
+* The existing warm-up budget now prioritizes 16 more cached pipeline variants that caused waits in the two reference sessions. A matching local entry is required. The launcher retains the previous bundled pipeline list alongside the newer local list and still validates the cache.
+* A third lookup slot can reuse an exact geometry unpack within the same batch. Ray tracing builds and draws are preserved. Sampled GPU intervals now identify more of the draw work involved. A mixed interval can cover several draws and cannot establish the cost of a single shader.
+
+No shaders changed. Gameplay performance is unmeasured. Use the same route and settings as v2.4.0 and compare rendered frame times, 1% lows, memory pressure and pipeline waits separately from frame generation.
+
+## v2.4.0 Frame Stability
+
+The local test profile uses **2560×1440, Series S, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting**. Native DLAA remains selectable. The private installation has its own profile, save data and compatible cache copied from v2.3.0. Progress in each installation is independent.
+
+* Sixteen additional pipeline variants seen in slow draws get priority after the previous 105 within the existing warm-up limit. Each must match a local cache entry.
+* A small sample of mixed graphics command lists records four timing intervals using the existing completion fence. These intervals include setup work. They cannot isolate the cost of one shader.
+* When the idle texture allowance reaches zero, the renderer also releases remaining unclaimed entries. It records pending texture copies separately from OS-reported memory usage. Under pressure the extra water filter pauses and resumes on the second clear frame.
+
+For the first comparison, keep the same settings throughout the drive. Compare rendered frame times, 1% lows and late-session slowdowns separately from the displayed frame rate. A gameplay comparison is still pending.
+
+## v2.1.0 Ultra Quality Performance
+
+This local build keeps the v2.0.0 shaders and visual settings. It targets 1920×1080 and 2560×1440 DLSS Ultra Quality with hardware ray tracing and either XeSS 2× or DLSS 3× frame generation. Native DLAA remains selectable.
+
+* Three additional cached pipeline variants have priority within the same 6,144-entry warm-up limit. Compatibility checks still apply to every entry.
+* Under memory pressure, 32 MiB texture heaps can fill smaller gaps with 512–960 KiB uploads. The VRAM estimate takes the actual internal render size into account. It does not allocate memory or reduce texture detail.
+* When DLSS uses an intermediate sharpening texture, it groups independent D3D12 transitions before and after the pass. The dependency between the DLSS write and the sharpening read is unchanged.
+* The recorder reuses temporary CPU storage between barrier batches. Each descriptor sweep checks occupied slots together by shard, then rechecks stale candidates before clearing them. A worker that returns from a timed wait restores its awake state if no producer claimed it.
+* The process priority, wake ordering and allocator purge delay are unchanged. No new in-game performance result is available yet.
+
+Set `CUBA_LIBRE_V21_PSO=0` to compare with the previous warm-up list or `CUBA_LIBRE_V21_VIEWS_SWEEP=0` for the previous per-slot scan. Use the separate v2.0.0 installation for the complete baseline.
+
+## v2.0.0 Character & Motion Fidelity
+
+This local test build uses v1.9.0 as its baseline. It keeps the paint, rain, water, RT, DLAA and frame generation options. The targets are 1920×1080 and 2560×1440 with DLSS Ultra Quality, Smooth or High lighting, Daylight edges and the standard RCAS sharpener.
+
+* **Road detail.** Fine isolated light and dark specks receive less added contrast. The filter uses the same five samples as before.
+* **Wheel contact.** The filter detects shallower steps in shadow edges in a wider range of dark tones. A straight continuous line still has a quiet axis. This spatial filter has no object IDs.
+* **Motion.** Smaller changes in fine details can receive less extra sharpening as they move across the pixel grid. The filter has no frame history. It cannot repair all interpolation artifacts.
+* **Characters.** The existing indirect light pass adjusts transmission through material 19 with a valid skin profile. This includes NPCs that use the same material. Neutral profiles stay neutral. The detail filter protects straight seams. There is no separate clothing identification or global colour adjustment.
+* **Pipeline priority.** Six draw variants from a completed mission join the protected group of 96. They must pass the usual compatibility checks. The local warm-up limit stays at 6,144.
+* **Camera changes.** XeSS and Streamline reset history when the new view lies entirely behind the previous camera. Streamline can avoid one redundant HUD-free copy while real frames continue after a gap. The last warm-up step stays intact.
+
+For comparison, set one environment variable to 0 before opening the launcher. `CUBA_V20_DETAIL` selects the previous edge filter, `CUBA_V20_SKIN` restores the previous transmission profile and `CUBA_LIBRE_V20_PSO` restores the earlier priority list. Close both the game and launcher between runs. The separate v1.9.0 installation is the complete reference.
+
+The new installation checks its path, driver and cache inventory. A new shader requires a different pipeline key. No in-game FPS result has been established for this build.
+
+## v1.9.0 Automotive Fidelity
+
+Based on v1.8.0. **Car paint reflections** in Quick Settings changes the order in which eligible dry vehicle pixels request a ray over eight rendered frames. The aim is to reduce visible clusters and flicker in reflected light. The renderer keeps the original acceptance probability, roughness, normals, coat selection and material colour. It adds no render pass, texture or history buffer.
+
+The change applies to the matching NVIDIA Native material program. Wet layers, submerged surfaces, other material classes and the alternative Max RT programs keep their previous paths. Switch the option off and restart the game to restore v1.8.0 sampling without changing hardware RT, DLSS or frame generation. A different installation path may still require driver preparation.
+
+A synthetic D3D12 test checked the material program on an RTX 3050. Visible quality and real frame rate still need an in-game comparison. Slow pans in opposite directions are especially useful because regular camera movement can interact with the sample pattern.
+
+## v1.8.0 1440p Stability
+
+Built from v1.6.0. The v1.7.0 cache probe is excluded. No driver cache migration or manual cache cleaning is required.
+
+- The DXR geometry pass can reuse a second matching result within a batch. It verifies all source addresses, constants, counts and work dimensions before reuse. No geometry is omitted.
+- Keep the 1.6.0 Daylight and Rain Fidelity shaders. A larger shared tile produced identical test pixels but cost more GPU time on the RTX 3050.
+- Adaptive texture placement reuses the existing small-card pressure signal at 85% of the current budget. The allocator checks up to sixteen additional gaps across eight nearby heaps. Existing eviction thresholds, mip selection and copy fences remain in force.
+- Four cached graphics states observed in the v1.7.0 drive receive priority after the existing 92. A masked and unmasked draw are checked independently against the cache. The warmup limit stays at 6,144.
+- Keep hardware RT, DLSS Ultra Quality, Native / DLAA, rain, water, shadows and frame generation settings. In-game performance awaits a comparable drive.
+
+## v1.6.0 1440p Performance
+
+- Share invariant calculations across all 35 Fidelity water taps. Preserve the v1.5.0 program as the first fallback and compare lighting and history bytes in off-screen D3D12 tests.
+- With Adaptive texture memory, check up to eight nearby heaps for a tighter fit under pressure. When headroom drops below 512 MiB, eligible uploads can reuse space before local compaction starts. Keep pending migrations and active copies protected.
+- Give four complete graphics pipeline keys from the v1.5.0 1440p drive priority after the previous 88. Retain the warmup limit, disk format and driver validation.
+- Preserve the existing RT, DLAA, Ultra Quality, lighting, rain and frame generation options. The reference gameplay results in the README belong to v1.5.0.
+
+## v1.5.0 Water & Reflection Fidelity
+
+- Reduce the influence of distant reflection samples along edges and across ripples. Keep the existing ray count, search area, material roughness, history textures and memory safeguards.
+- Use the actual contribution of previous water samples to decide how much of a reflection to keep. A matching neighbour with zero contribution can no longer preserve a stale reflection.
+- Use the same Fidelity program during warmup and at draw time. Fall back to the v1.4.0 program if the driver rejects the new one. Keep the Original switch, RT, Native / DLAA and frame generation options.
+- Add off-screen comparisons for fine reflections, partial shoreline tiles, moving surfaces and GPU time at two Ultra Quality input sizes.
+
+## v1.4.0 Weather & Image Clarity
+
+- Fade the additional rain intensity between 40% and 70% of a transition to a dry preset. The game controls the remaining rain, ground moisture and puddles.
+- Detect pale and dark clusters in the existing five-sample HDR filter. Keep strong highlights and straight markings outside the cluster correction.
+- Limit added contrast on small local peaks and valleys in Daylight edges. Keep hardware RT, Native / DLAA, frame generation and the original DLSS mask selection.
+- Record why a reactive or transparency guide was omitted from DLSS during a shower. Add direct comparisons with v1.3.0 on a D3D12 test image.
+
+## v1.3.0 Rain Fidelity
+
+- Add a Native launch switch for controlled comparisons with v1.2.0. Use a smooth, bounded lift only on paired free-roam rain channels controlled by the active rain fix.
+- Reduce dark single-pixel and cluster outliers during showers inside the existing five-tap HDR Daylight pass. Retain the old program for dry runs, unsupported paths or shader creation failure.
+- Keep DLSS mask semantics, Native / DLAA, RT limits, texture quality, the shader catalogue and pipeline validation unchanged.
+- Add off-screen GPU tests and diagnostics for the rain blend, DLSS inputs and actual shader selection. Gameplay results depend on the scene and hardware.
+
+## v1.2.0 Visual Fidelity
+
+- Reduce added sharpening on stair-step corners in the existing HDR RCAS pass, using the five samples already loaded by each thread. Keep the prior 1080p and 1440p paths available for comparison and automatic fallback.
+- Add an optional middle-distance soft sun shadow experiment. Preserve the near and far caps and explicit player overrides.
+- Log the selected sharpening program when its output size changes. Keep Native / DLAA, RT limits, shader pack identity and the pipeline warm-up quota.
+- Add an off-screen A/B GPU cost test, HDR pixel comparisons, launcher migration checks and an audit of every supported full pipeline inventory.
+
+## v1.1.0
+
+- Added bounded, budget-aware texture residency and reuse, with an Original switch for comparisons.
+- Added an opt-in local-light ray tracing correction for eligible NVIDIA DXR 1.1 devices. The previous path remains the default.
+- Preserved the first 87 pipeline priorities and added one exact draw state within the existing warm-up quota.
+- Kept the VRAM and shared-memory readings independent. Memory accounting reports sustained differences and distinguishes missing measurements from zero.
+- Isolated launcher webview storage for this version. No change to shader content, cache admission rules, Native / DLAA or lighting presets.
+
 ## v1.0.0
 
 - First public package layout with a top-level Cuba Libre.exe and a portable per-installation profile.

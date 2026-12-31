@@ -17,7 +17,7 @@ use windows::core::Interface;
 use super::dlss_inputs::{self, Masks, Numbers, says};
 use super::{fsr, xess};
 use super::overlap;
-use super::passes::{Is, turn};
+use super::passes::{Is, turn, turn_pair, turn_pair_from};
 use super::recorder::Recorder;
 use super::raw;
 use super::raw_shadows;
@@ -920,6 +920,51 @@ extern "system" fn dispatch(context: *mut usize, desc: *const u8) -> u32 {
     }
 }
 
+// Diagnostics only. A null handle, a texture we could not find and a
+// deliberately disabled input require different follow-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WetGuide { Disabled, Empty, Unresolved, Resolved, Duplicate, Incompatible }
+
+fn wet_guide(object: Option<usize>, resolved: bool) -> WetGuide {
+    match object {
+        None => WetGuide::Disabled,
+        Some(_) if resolved => WetGuide::Resolved,
+        Some(0) => WetGuide::Empty,
+        Some(_) => WetGuide::Unresolved,
+    }
+}
+
+fn wet_report_bit(first: WetGuide, second: WetGuide) -> u64 {
+    1u64 << (first as u32 * 6 + second as u32)
+}
+
+// The engine's output and the dedicated sharpening texture are disjoint.
+// Batch only adjacent transitions, keeping the dependency on NGX's write.
+fn begin_output(list: &ID3D12GraphicsCommandList7, out: &ID3D12Resource, between: Option<&ID3D12Resource>) {
+    match between {
+        Some(temp) => turn_pair(list, [out, temp], Is::Home, Is::Written),
+        None => turn(list, out, Is::Home, Is::Written),
+    }
+}
+
+fn finish_output(
+    list: &ID3D12GraphicsCommandList7,
+    out: &ID3D12Resource,
+    between: Option<&ID3D12Resource>,
+    succeeded: bool,
+    sharpen: impl FnOnce(&ID3D12Resource),
+) {
+    match between {
+        Some(temp) if succeeded => {
+            turn(list, temp, Is::Written, Is::Read);
+            sharpen(temp);
+            turn_pair_from(list, [(temp, Is::Read), (out, Is::Written)], Is::Home);
+        }
+        Some(temp) => turn_pair(list, [temp, out], Is::Written, Is::Home),
+        None => turn(list, out, Is::Written, Is::Home),
+    }
+}
+
 /// # Safety
 /// The recorder's context is this thread's, and `desc` is the engine's description of a picture.
 unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(), String> {
@@ -949,9 +994,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (Nought where the engine has no such mask.)
     let policy = Masks::now().wants();
     let wants = |i: usize| asked.other.is_some() || policy[i];
-    let mut masks = [(0, 0xD8), (1, 0x108)].map(|(i, offset)| if wants(i) { renderer.textures.get(at(offset)) } else { None });
-    if asked.other.is_none() && masks[1].as_ref().is_some_and(|b| masks[0].as_ref().is_some_and(|a| a.id == b.id) || dlss_inputs::mask_format(b, render).is_none()) {
-        masks[1] = None;
+    let objects = [(0, 0xD8), (1, 0x108)].map(|(i, offset)| wants(i).then(|| at(offset)));
+    let mut masks = objects.map(|object| object.and_then(|id| renderer.textures.get(id)));
+    let mut rejected = None;
+    if asked.other.is_none() && let Some(b) = masks[1].as_ref() {
+        let duplicate = masks[0].as_ref().is_some_and(|a| a.id == b.id);
+        if duplicate || dlss_inputs::mask_format(b, render).is_none() {
+            let state = if duplicate { WetGuide::Duplicate } else { WetGuide::Incompatible };
+            rejected = Some((state, b.format, b.title.width, b.title.height));
+            masks[1] = None;
+        }
     }
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
@@ -1082,10 +1134,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let record = |list: &ID3D12GraphicsCommandList7| {
                 let _one = held(&ONE);
                 let between = sharpen::between(&renderer.device, &out, output);
-                turn(list, &out.resource, Is::Home, Is::Written);
-                if let Some(between) = &between {
-                    turn(list, between, Is::Home, Is::Written);
-                }
+                begin_output(list, &out.resource, between.as_ref());
                 let told = Told {
                     color: &color,
                     depth: &depth,
@@ -1098,12 +1147,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     reset: false,
                 };
                 done = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
-                match &between {
-                    Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr, sharpen::Route::Ordinary),
-                    Some(between) => turn(list, between, Is::Written, Is::Home),
-                    None => {}
-                }
-                turn(list, &out.resource, Is::Written, Is::Home);
+                finish_output(list, &out.resource, between.as_ref(), done.is_ok(), |temp| {
+                    sharpen::record(&renderer.device, list, temp, &out, output, hdr, sharpen::Route::Ordinary);
+                });
             };
             // SAFETY: the caller's.
             unsafe { r.alone(&reads, &[out.id], twins.into_iter().map(|t| t.1).collect(), record) };
@@ -1174,13 +1220,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             done = Err("neither FSR nor DLSS is there".into());
             return;
         };
-        turn(list, &out.resource, Is::Home, Is::Written);
         let _one = held(&ONE);
         // (To be sharpened, the picture goes into a texture of ours first.)
         let between = sharpen::between(&renderer.device, &out, output);
-        if let Some(between) = &between {
-            turn(list, between, Is::Home, Is::Written);
-        }
+        begin_output(list, &out.resource, between.as_ref());
         let clean = if plainly { [None, None] } else { dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]) };
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
@@ -1253,15 +1296,31 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
             let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask);
+            // Once per observed pair and combiner result. These are input states,
+            // not evidence of a particular road or wheel fragment in a guide.
+            if crate::engine::rain::wet_strength() > 0.0 && done.is_ok() {
+                static REPORTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+                let reactive = masks[0].is_some();
+                let through = masks[1].is_some();
+                let combined = made.is_some();
+                let first = wet_guide(objects[0], reactive);
+                let second = rejected.map_or_else(|| wet_guide(objects[1], through), |(state, ..)| state);
+                let bit = wet_report_bit(first, second);
+                let reported = &REPORTED[usize::from(combined)];
+                if reported.load(Relaxed) & bit == 0 && reported.fetch_or(bit, Relaxed) & bit == 0 {
+                    // The first guide may go directly to DLSS even when the combiner cannot read it.
+                    let first_combinable = masks[0].as_ref().map(|t| dlss_inputs::mask_format(t, render).is_some());
+                    let bound = mask.is_some();
+                    tracing::info!("Cuba Libre 1.4: wet DLSS inputs reactive={reactive} transparency={through} combined={combined} render={render:?} bound={bound} reactive_source={first:?} transparency_source={second:?} reactive_combinable={first_combinable:?} rejected_transparency_state_format_width_height={rejected:?}");
+                }
+            }
             asked.last = done.is_ok().then_some(false);
             done
         })();
-        match &between {
-            Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr, if asked.last == Some(false) { sharpen::route(render, output, request.quality) } else { sharpen::Route::Ordinary }),
-            Some(between) => turn(list, between, Is::Written, Is::Home),
-            None => {}
-        }
-        turn(list, &out.resource, Is::Written, Is::Home);
+        finish_output(list, &out.resource, between.as_ref(), done.is_ok(), |temp| {
+            let route = if asked.last == Some(false) { sharpen::route(render, output, request.quality) } else { sharpen::Route::Ordinary };
+            sharpen::record(&renderer.device, list, temp, &out, output, hdr, route);
+        });
         if done.is_ok() {
             inputs = super::generate::copied(list, &depth, &vectors, said);
         }
@@ -1281,6 +1340,50 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v21_dlss_output_barriers_return_both_textures_home() {
+        use super::super::{passes::texture, testgpu::Gpu};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let Some(gpu) = Gpu::get() else { return };
+        let [out, temp] = [(); 2].map(|_| texture(&gpu.device, [64, 32], DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap());
+        gpu.run(|list| {
+            for (between, ok) in [(Some(&temp), true), (Some(&temp), false), (None, false), (None, true), (Some(&temp), true)] {
+                begin_output(list, &out, between);
+                let mut ran = false;
+                finish_output(list, &out, between, ok, |source| {
+                    assert_eq!(source.as_raw(), temp.as_raw());
+                    ran = true;
+                });
+                assert_eq!(ran, ok && between.is_some());
+            }
+        });
+        let messages = gpu.complaints();
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn v14_wet_guide_distinguishes_policy_empty_and_unresolved() {
+        assert_eq!(wet_guide(None, false), WetGuide::Disabled);
+        assert_eq!(wet_guide(Some(0), false), WetGuide::Empty);
+        assert_eq!(wet_guide(Some(42), false), WetGuide::Unresolved);
+        assert_eq!(wet_guide(Some(42), true), WetGuide::Resolved);
+    }
+
+    #[test]
+    fn v14_wet_reports_are_bounded_and_distinguish_each_guide_pair() {
+        use WetGuide::*;
+        let states = [Disabled, Empty, Unresolved, Resolved, Duplicate, Incompatible];
+        let mut seen = 0u64;
+        for a in states {
+            for b in states {
+                let bit = wet_report_bit(a, b);
+                assert_eq!(bit.count_ones(), 1);
+                assert_eq!(seen & bit, 0);
+                seen |= bit;
+            }
+        }
+    }
 
     #[test]
     fn pressure_releases_only_inactive_rr_without_waiting_for_idle() {
@@ -1321,6 +1424,7 @@ mod tests {
             }
         }
         assert_eq!(quality([1920, 1072], [1920, 1080]), 2);
+        assert_eq!(quality([1360, 768], [1920, 1080]), 2);
         let request = Request::of(0, [3840, 2160], [2560, 1440], [3840, 2160], false);
         assert_eq!((request.render, request.quality), ([3840, 2160], 2));
         assert_eq!(Request::of(0, [0, 0], [2560, 1440], [3840, 2160], false).render, [2560, 1440]);

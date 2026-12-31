@@ -332,26 +332,18 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
-    /// using the exact same host device limits and cache key as `larp run`.
-    /// With `--native`, prepares the native PC version's shaders and pipelines instead.
+    /// Prepare Native shaders and pipelines.
     PrepareShaders {
         paths: Vec<PathBuf>,
-        /// Also warm host D3D12 pipelines for each translated shader (alias for full).
-        #[arg(long, conflicts_with = "prepare_mode")]
-        pipelines: bool,
-        /// Choose offline preparation. Without either flag, only translate shaders.
-        #[arg(long, value_enum)]
-        prepare_mode: Option<translate::PrepareMode>,
         /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
         /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
         #[arg(long)]
         jobs: Option<usize>,
-        /// Prepare the native PC version's shaders and pipelines instead of classic.
-        #[arg(long, conflicts_with_all = ["pipelines", "prepare_mode"])]
+        /// Accepted for compatibility with the launcher.
+        #[arg(long)]
         native: bool,
     },
-    /// Prepare, map and bind a title executable; with --execute, run it.
+    /// Run the Native renderer with --execute.
     Run {
         exe: PathBuf,
         /// What unimplemented imports do when called.
@@ -434,7 +426,7 @@ fn main() -> Result<()> {
     if let Some(code) = native::helper() {
         std::process::exit(code);
     }
-    // The native version, left for the classic one: the start it came from goes on.
+    // Do not accept legacy renderer handoffs.
     let Some(arguments) = native::arguments() else {
         return Ok(());
     };
@@ -524,65 +516,24 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::PrepareShaders {
-            paths,
-            pipelines,
-            prepare_mode,
-            jobs,
-            native,
-        } => {
-            use translate::PrepareMode;
-            // Include the faulting module in the launcher's current-run diagnostics.
+        Command::PrepareShaders { paths, jobs, .. } => {
             larp_loader::report_unhandled_crashes();
             native::own_runtime();
-            if native
-                || (!pipelines
-                    && prepare_mode.is_none()
-                    && std::env::var("LARP_ENGINE")
-                        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("native")))
-            {
-                return native::prepare_shaders(&paths, jobs);
-            }
-            let mode = prepare_mode.unwrap_or(if pipelines { PrepareMode::Full } else { PrepareMode::Fast });
-            translate::prepare_shaders(paths, mode, jobs)
+            native::prepare_shaders(&paths, jobs)
         }
-        Command::Run {
-            exe,
-            unimplemented,
-            strict,
-            execute,
-            console,
-            stream_budget,
-            card_budget,
-            title_args,
-        } => {
-            let deferred_mods = if execute {
-                native::own_runtime();
-                let run = native::Run {
-                    game: &exe,
-                    series_s: matches!(console, Console::SeriesS),
-                    stream_budget,
-                    card_budget,
-                    arguments: &title_args,
-                };
-                if let native::Start::Over(code) = native::start(&run) {
-                    larp_core::logging::flush();
-                    std::process::exit(code);
-                }
-                if std::env::var("LARP_ENGINE").is_ok_and(|v| v == "native") {
-                    anyhow::bail!("Cuba Libre could not start Native. Classic fallback is disabled.");
-                }
-                // A title that relaunched itself: the old process must be gone first.
-                larp_hle::modules::lifecycle::wait_for_previous();
-                native::alone_with_the_saves(&exe)?;
-                // Also covers unlisted resolutions with the ultrawide toggle off.
-                larp_ultrawide::defer_until_image_ready();
-                mods::start_ultrawide(exe.parent());
-                mods::load_early()
-            } else {
-                mods::DeferredMods::default()
+        Command::Run { exe, execute, console, stream_budget, card_budget, title_args, .. } => {
+            anyhow::ensure!(execute, "Cuba Libre Native requires run --execute.");
+            native::own_runtime();
+            let run = native::Run {
+                game: &exe,
+                series_s: matches!(console, Console::SeriesS),
+                stream_budget,
+                card_budget,
+                arguments: &title_args,
             };
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args, deferred_mods)
+            let native::Start::Over(code) = native::start(&run)?;
+            larp_core::logging::flush();
+            std::process::exit(code);
         }
         Command::PipelineList { out, from, game, against, carry } => {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)
@@ -659,8 +610,8 @@ mod tests {
         assert!(matches!(cli.command, Command::PrepareShaders { native: true, .. }));
         assert!(Cli::try_parse_from(["tequila", "prepare-shaders", "--native", "--pipelines"]).is_err());
         assert!(Cli::try_parse_from(["tequila", "prepare-shaders", "--native", "--prepare-mode", "balanced"]).is_err());
-        let classic = Cli::try_parse_from(["tequila", "prepare-shaders"]).unwrap();
-        assert!(matches!(classic.command, Command::PrepareShaders { native: false, .. }));
+        let implicit = Cli::try_parse_from(["tequila", "prepare-shaders"]).unwrap();
+        assert!(matches!(implicit.command, Command::PrepareShaders { native: false, .. }));
     }
 }
 

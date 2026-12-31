@@ -473,7 +473,8 @@ impl State {
         if made {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
-            frames::shown();
+            // The separate presenter has no host interval for this engine frame.
+            frames::shown(None);
             return Ok(());
         }
         let _its = lock(&turn);
@@ -670,7 +671,7 @@ impl State {
         done?;
         frames::given_with(more);
         self.shown += 1;
-        frames::shown();
+        frames::shown(Some((began, took)));
         Ok(())
     }
 }

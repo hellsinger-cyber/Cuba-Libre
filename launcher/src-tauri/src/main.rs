@@ -9,6 +9,7 @@ mod discord_rpc;
 mod foreground;
 mod game_state;
 mod hardware;
+mod laptop;
 mod migrate;
 mod mods;
 mod native;
@@ -739,6 +740,7 @@ fn public_profile(exe: &Path) -> Result<PathBuf> {
     ensure!(root.join("Play").is_dir(), "Extract Cuba Libre.exe and the entire Play folder together.");
     let base = root.join("Profile");
     config::writable_dir(&base)?;
+    laptop::seed_if_fresh(root, &base)?;
     for folder in ["webview", "data", "cache"] {
         let path = base.join(folder);
         fs::create_dir_all(&path).with_context(|| format!("Creating {}", path.display()))?;

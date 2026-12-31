@@ -120,6 +120,8 @@ enum What {
     /// Times asleep, and how long it took from the call that ended it until the worker was there.
     Slept,
     Late,
+    /// Returns without a producer timestamp belonging to this wait.
+    Untimed,
     /// Workers woken, and how long that held the caller up.
     Woke,
     Waking,
@@ -290,7 +292,7 @@ impl State {
         (frames > 0 && of(What::Slept) + of(What::Found) > 0).then(|| {
             format!(
                 "jobs: {} look on for {} us: {}each with {:.0} jobs; {:.0} found so, {:.0} looks for nothing, {:.2} ms of looking; {:.0} times asleep, up {:.1} us after \
-                 the call; {:.0} calls of {:.1} us, {:.2} ms",
+                 the call; {:.0} calls of {:.1} us, {:.2} ms; v21 untimed_returns={}",
                 if look.at_once >= ALL { "all".to_string() } else { look.at_once.to_string() },
                 look.micros,
                 if turn == LOADING {
@@ -304,10 +306,11 @@ impl State {
                 each(of(What::Nothing)),
                 micros(of(What::Looked), 1000 * frames),
                 each(of(What::Slept)),
-                micros(of(What::Late), of(What::Slept)),
+                micros(of(What::Late), of(What::Slept).saturating_sub(of(What::Untimed))),
                 each(of(What::Woke)),
                 micros(of(What::Waking), of(What::Woke)),
                 micros(of(What::Waking), 1000 * frames),
+                of(What::Untimed),
             )
         })
     }
@@ -413,6 +416,26 @@ pub(super) fn slept<R>(event: usize, sleep: impl FnOnce() -> R) -> R {
     answer
 }
 
+// Early claims may leave a timestamp in the table when a worker bypasses
+// the system wait. Only take times published within this particular wait.
+fn wake_delay(signalled: bool, entered: u64, called: u64, now: u64) -> Option<u64> {
+    if !signalled || called == 0 || called < entered {
+        return None;
+    }
+    now.checked_sub(called)
+}
+
+pub(super) fn slept_at_word(event: usize, sleep: impl FnOnce() -> bool) {
+    let entered = ticks();
+    let signalled = sleep();
+    let now = ticks();
+    let called = if signalled { woken(event).swap(0, Relaxed) } else { 0 };
+    match wake_delay(signalled, entered, called, now) {
+        Some(delay) => count([(What::Slept, 1), (What::Late, delay)]),
+        None => count([(What::Slept, 1), (What::Untimed, 1)]),
+    }
+}
+
 /// The worker at `event` is woken, and what it took.
 pub(super) fn woke<R>(event: usize, wake: impl FnOnce() -> R) -> R {
     let begun = ticks();
@@ -466,6 +489,15 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v21_timeout_and_stale_timestamps_do_not_contribute_wake_latency() {
+        assert_eq!(wake_delay(false, 20, 25, 30), None);
+        assert_eq!(wake_delay(true, 20, 0, 30), None);
+        assert_eq!(wake_delay(true, 20, 19, 30), None);
+        assert_eq!(wake_delay(true, 20, 31, 30), None);
+        assert_eq!(wake_delay(true, 20, 23, 30), Some(7));
+    }
 
     #[test]
     fn the_calls_go_where_it_says() {

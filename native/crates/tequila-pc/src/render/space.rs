@@ -545,6 +545,10 @@ pub(crate) struct Counts {
     pub(crate) with_others: AtomicU64,
     /// Blocks that came from somewhere else than the title's heaps.
     pub(crate) by_address: AtomicU64,
+    pub(crate) v32_piece_calls: AtomicU64,
+    pub(crate) v32_piece_bytes: AtomicU64,
+    pub(crate) v32_piece_us: AtomicU64,
+    pub(crate) v32_piece_failed: AtomicU64,
     /// Granules with a second address now, and constants that got none.
     pub(crate) second: AtomicU64,
     pub(crate) no_second: AtomicU64,
@@ -1182,8 +1186,16 @@ impl Space {
             Some(pieces::Piece { from, to, heap: Some(heap) }) => {
                 // (It was opened when it was new, and let go until somebody wants to see it.)
                 let its = heap.cast::<ID3D12Pageable>().map_err(err("a heap that comes and goes"))?;
+                let began = Instant::now();
                 // SAFETY: a heap over memory that stays.
-                unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
+                let made = unsafe { device.MakeResident(&[Some(its)]) };
+                // Explicit requests for imported heaps, including failures.
+                // WDDM may page other allocations in or out independently.
+                self.counts.v32_piece_calls.fetch_add(1, Relaxed);
+                self.counts.v32_piece_bytes.fetch_add((to - from) as u64, Relaxed);
+                self.counts.v32_piece_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                if made.is_err() { self.counts.v32_piece_failed.fetch_add(1, Relaxed); }
+                made.map_err(err("memory of the title's in reach of the card"))?;
                 (from as u64, to as u64, Ok(heap))
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).
@@ -1708,6 +1720,20 @@ impl Space {
 
     /// Memory of ours the processor writes in place, with an address below [`SHORT`] too: what is written there the programs can name.
     pub(crate) fn near(&self, bytes: u64) -> Result<Mapped, String> {
+        self.near_in(bytes, false)
+    }
+
+    /// Only the permanent backup for constants without a short address. The normal
+    /// material tables and per-draw uploads still use the card's local heaps.
+    pub(super) fn near_constant_backup(&self, bytes: u64) -> Result<Mapped, String> {
+        let system = super::dlss_inputs::says("CUBA_V23_CONSTANTS_L0") && card::small_vram()
+            && super::rays::of_nvidia(&self.device) && cvv::by_windows(&self.device)
+            // SAFETY: query this adapter's native GPU_UPLOAD pool, without allocating.
+            && unsafe { self.device.GetCustomHeapProperties(0, D3D12_HEAP_TYPE_GPU_UPLOAD) }.MemoryPoolPreference == D3D12_MEMORY_POOL_L1;
+        self.near_in(bytes, system)
+    }
+
+    fn near_in(&self, bytes: u64, system: bool) -> Result<Mapped, String> {
         let count = u32::try_from(bytes.div_ceil(GRANULE)).map_err(|_| "low address request too large")?;
         if count == 0 { return Err("empty low address request".into()); }
         let (at, short) = {
@@ -1722,9 +1748,31 @@ impl Space {
         // Reserve before allocating VRAM. Keep device allocation outside the lock and
         // return exactly this reservation on failure, even if other requests intervened.
         let bytes = u64::from(count) * GRANULE;
-        let h = self.heap(bytes).inspect_err(|_| {
+        // Resolve placement before publishing any tile mappings. Keep the same
+        // short address and size across a failed L0 allocation. Never retry a
+        // removed device or replay work already submitted to the mapper.
+        let allocation = if system {
+            let properties = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            self.heap_of(bytes, properties, D3D12_HEAP_FLAG_NONE).or_else(|why| {
+                // SAFETY: a status query on the allocating device.
+                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                    return Err(why);
+                }
+                tracing::warn!("Cuba Libre 2.3: constant backup L0 unavailable ({why}), using the original heap");
+                self.heap(bytes)
+            })
+        } else {
+            self.heap(bytes)
+        };
+        let h = allocation.inspect_err(|_| {
             self.lock().second.as_mut().unwrap().free.give(at, count);
         })?;
+        let backup_l0 = system && !h.local;
         let (resource, cpu) = (h._whole.clone(), h.cpu);
         let mut b = self.lock();
         let n = b.heaps.len() as u32;
@@ -1736,6 +1784,10 @@ impl Space {
             drop(b);
             self.let_heaps_go(vec![heap]);
             return Err(why);
+        }
+        drop(b);
+        if backup_l0 {
+            tracing::info!("Cuba Libre 2.3: constant backup L1 -> L0, {} MiB (CUBA_V23_CONSTANTS_L0)", bytes >> 20);
         }
         // SAFETY: a plain question.
         Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes, short })
@@ -2166,6 +2218,45 @@ mod tests {
         }
         for (at, count) in live { f.give(at, count); }
         assert_eq!((f.tail, f.used, f.by_size.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn v23_constant_backup_preserves_short_and_direct_reads_on_l0() {
+        let Some(gpu) = Gpu::get() else { return };
+        if !cvv::by_windows(&gpu.device) || !crate::render::rays::of_nvidia(&gpu.device) {
+            println!("v23 constant backup skipped: requires Windows GPU_UPLOAD on NVIDIA");
+            return;
+        }
+        let space = Space::new(&gpu.device).unwrap();
+        let bytes = 32 << 20;
+        let before = space.bytes_on_card();
+        let original = space.near(bytes).unwrap();
+        let backup = space.near_in(bytes, true).unwrap();
+        let properties = |r: &Mapped| {
+            let mut props = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: our placed buffer, and a valid destination for the properties.
+            unsafe { r.resource.GetHeapProperties(Some(&mut props), None) }.unwrap();
+            if props.Type != D3D12_HEAP_TYPE_CUSTOM {
+                // SAFETY: the resource was successfully allocated on this device.
+                props = unsafe { gpu.device.GetCustomHeapProperties(0, props.Type) };
+            }
+            props.MemoryPoolPreference
+        };
+        assert_eq!(properties(&original), D3D12_MEMORY_POOL_L1);
+        assert_eq!(properties(&backup), D3D12_MEMORY_POOL_L0);
+        assert_eq!(space.bytes_on_card() - before, bytes);
+        assert_eq!(backup.bytes, bytes);
+        assert!(original.short + bytes <= backup.short && backup.short + bytes <= SHORT);
+        for (i, off) in [0, GRANULE - 128, bytes - 256].into_iter().enumerate() {
+            let expected = bytes_of(i + 1, 256);
+            // SAFETY: all three offsets leave room for a 256-byte record.
+            unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), (backup.cpu + off as usize) as *mut u8, 256) };
+            let (window, at) = space.place(backup.short + off).unwrap();
+            assert_eq!(gpu.read_buffer(window, at, 256), expected);
+            assert_eq!(gpu.read_buffer(&backup.resource, off, 256), expected);
+        }
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+        println!("v23 constant backup: 32 MiB L1 vs 32 MiB L0, both addressing modes verified");
     }
 
     #[test]

@@ -9,12 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::settings::{self, DEFAULT, SETTINGS};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
-/// The game as a Windows program of its own (`native.rs`), or the console's program run by `tequila.exe`.
-/// The words `LARP_ENGINE` takes.
+/// Cuba Libre uses Native for both play and preparation, including older profiles.
 pub const ENGINE_NATIVE: &str = "native";
-pub const ENGINE_CLASSIC: &str = "classic";
-/// What new profiles, and those from before the choice, start with.
-pub const DEFAULT_ENGINE: &str = ENGINE_CLASSIC;
+pub const DEFAULT_ENGINE: &str = ENGINE_NATIVE;
 
 /// LARP_BINDINGS_COMPAT=0 restores strict parsing without changing the player's bindings.
 pub fn third_party_bindings() -> bool {
@@ -58,7 +55,7 @@ pub struct Paths {
 // numeric import field and named modes into a single wire value.
 #[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct LaunchOptions {
-    /// Which version of the game Play starts: [`ENGINE_NATIVE`] or [`ENGINE_CLASSIC`].
+    /// Retained for profile compatibility. Only [`ENGINE_NATIVE`] is supported.
     pub engine: String,
     pub console: String,
     pub resolution: String,
@@ -119,6 +116,21 @@ pub struct LaunchOptions {
     pub fidelity_water: bool,
     /// Per-run Native light and shadow comparison. No settings.ini writes.
     pub private_light: String,
+    /// Revert both v1.1 texture heap changes together for a same-scene comparison.
+    pub adaptive_heaps: bool,
+    /// Experimental dynamic local light descriptors. Does not change RT quality.
+    pub rt_light_fix: bool,
+    /// Use the Native rain experiment for supported showers. Off keeps the v1.2 path.
+    pub rain_fidelity: bool,
+    /// Guard stair corners in the existing HDR RCAS pass at Ultra Quality.
+    pub daylight_edges: bool,
+    /// Per-launch dry vehicle reflection sampling. No INI edits.
+    pub paint_reflections: bool,
+    /// Optional narrower sun search in the two middle cascades.
+    pub distance_shadows: bool,
+    /// Optional Native hair detail and indirect-light stabilization.
+    pub finer_hair: bool,
+    pub steady_indirect: bool,
     /// Set once the weather fix was checked against the 0.4.4 default.
     /// Missing in older files: those are checked once by [`review_weather_fix`].
     #[serde(default)]
@@ -250,6 +262,14 @@ impl Default for LaunchOptions {
             weather_fix: true,
             fidelity_water: true,
             private_light: "smooth".into(),
+            adaptive_heaps: true,
+            rt_light_fix: false,
+            rain_fidelity: true,
+            daylight_edges: true,
+            paint_reflections: true,
+            distance_shadows: false,
+            finer_hair: false,
+            steady_indirect: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
             ds_triggers: true,
@@ -327,7 +347,7 @@ impl Config {
         self.paths.cache_dir = base.join("cache");
         self.paths.bindings = base.join("bindings.ini");
         self.paths.larp_exe = base.parent().expect("Private root").join("Play").join("tequila.exe");
-        self.launch.engine = "native".into();
+        self.launch.engine = ENGINE_NATIVE.into();
         self.discord.enabled = false;
         self.discord.show_activity = false;
     }
@@ -525,7 +545,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
-        ensure!(engine_supported(&options.engine), "Choose a game engine");
+        ensure!(engine_supported(&options.engine), "Cuba Libre requires the Native engine");
         ensure!(console_supported(&options.console), "Choose a console");
         ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
         ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
@@ -593,7 +613,7 @@ impl Config {
 // The values `Config::validate` takes, and `Config::repair_values` keeps.
 
 fn engine_supported(engine: &str) -> bool {
-    matches!(engine, ENGINE_NATIVE | ENGINE_CLASSIC)
+    engine == ENGINE_NATIVE
 }
 
 fn fg_camera_supported(value: &str) -> bool {
@@ -773,12 +793,9 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "cacheDir" => {
             writable_dir(path)?;
         }
-        "shaderReplace" => {
-            ensure!(
-                path.as_os_str().is_empty() || absolute(path)?.is_dir(),
-                "Select a shader replacement folder"
-            );
-        }
+        // Legacy profile field, ignored by Native. Never probe a stale local
+        // or network shader path when the launcher checks its setup.
+        "shaderReplace" => {}
         "bindings" | "mfgUnlocker" => {
             let ext = if key == "bindings" { "ini" } else { "dll" };
             ensure!(
@@ -969,10 +986,38 @@ mod tests {
         assert!(!chosen.repair_values());
         let kept: Config = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
         assert_eq!(kept.launch.engine, ENGINE_NATIVE);
+        chosen.launch.engine = "classic".into();
+        assert!(chosen.validate().is_err());
+        assert!(chosen.repair_values());
+        assert_eq!(chosen.launch.engine, ENGINE_NATIVE);
+        assert!(validate_path("shaderReplace", Path::new("gone/shader-replace")).is_ok());
         chosen.launch.engine = "Native".into();
         assert!(chosen.validate().is_err());
         assert!(chosen.repair_values());
         assert_eq!(chosen.launch.engine, DEFAULT_ENGINE);
+    }
+
+    #[test]
+    fn v35_visual_controls_default_off_and_persist_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("Profile");
+        let mut cfg = Config::initial(&base);
+        assert!(!cfg.launch.finer_hair && !cfg.launch.steady_indirect);
+        let old: Config = serde_json::from_str(r#"{"launch":{"paintReflections":true}}"#).unwrap();
+        assert!(!old.launch.finer_hair && !old.launch.steady_indirect);
+        for (hair, light) in [(true, false), (false, true), (true, true), (false, false)] {
+            cfg.launch.finer_hair = hair;
+            cfg.launch.steady_indirect = light;
+            cfg.save(&base).unwrap();
+            let saved = fs::read(base.join("launcher-config.json")).unwrap();
+            let wire: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(wire["launch"]["finerHair"], hair);
+            assert_eq!(wire["launch"]["steadyIndirect"], light);
+            let restored = Config::load(&base).unwrap();
+            assert_eq!(restored.launch.finer_hair, hair);
+            assert_eq!(restored.launch.steady_indirect, light);
+            assert_eq!(restored.launch.paint_reflections, cfg.launch.paint_reflections);
+        }
     }
 
     #[test]

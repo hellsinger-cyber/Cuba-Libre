@@ -455,7 +455,7 @@ impl Menu {
         } else if act & CONFIRM != 0 {
             match &o.fixed {
                 Some((_, by)) => self.note = Some(format!("Fixed by {by} in the environment: not changed here.")),
-                None if o.def.key == "pad_first_person" || o.def.target == Target::SharperTextures => self.edit = Some(index(o.pick).max(1)),
+                None if o.def.key == "pad_first_person" => self.edit = Some(index(o.pick).max(1)),
                 None => self.edit = Some(index(o.pick)),
             }
         } else if act & BACK != 0 {
@@ -476,7 +476,12 @@ impl Menu {
                 _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
                 _ => {}
             }
-        } else if (o.def.key == "pad_first_person" || o.def.target == Target::SharperTextures) && act & DIRECTIONS != 0 {
+        } else if o.def.target == Target::SharperTextures && act & DIRECTIONS != 0 {
+            // Keep Right from Default = On. Also let the player return to Auto.
+            // Config indices are Default, Off, On.
+            let step = if act & (UP | LEFT) != 0 { 1 } else { n - 1 };
+            self.look_at(o, (e + step) % n);
+        } else if o.def.key == "pad_first_person" && act & DIRECTIONS != 0 {
             // The default is Off. Show it just once.
             let count = o.def.choices.len();
             let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };

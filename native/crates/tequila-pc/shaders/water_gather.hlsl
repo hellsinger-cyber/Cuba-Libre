@@ -4,6 +4,8 @@
 //   dxc -T cs_6_0 -E main -Fo water_gather.dxil water_gather.hlsl
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -Fo water_fidelity.dxil water_gather.hlsl
 //   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D PRIVATE_R10=1 -Fo water_r10.dxil water_gather.hlsl
+//   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D CUBA_WATER_15=1 -Fo water_15.dxil water_gather.hlsl
+//   dxc -T cs_6_0 -E main -D PRIVATE_R6=1 -D CUBA_WATER_15=1 -D CUBA_WATER_16=1 -Fo water_16.dxil water_gather.hlsl
 //
 // The engine sends one ray for each four points of its water and only blends the frames before over them. Here a point takes the light of the rays
 // around it that fit the slope of its own wave, and of its own frames before what is not further from it than those rays are from each other.
@@ -49,7 +51,13 @@ static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 static const int EACH = 2;
 static const int2 REACH = int2(3, 2);
 // How far the light of a ray carries, and that of the rays the frames before are held to, in rays.
+#ifdef CUBA_WATER_15
+// Narrow only the current-frame estimate. Retain the broad statistics
+// and the fallback for sparsely sampled or almost horizontal surfaces.
+static const float NEAR = 0.475;
+#else
 static const float NEAR = 0.5;
+#endif
 static const float AROUND = 1.4;
 // How many rays the frames before may count for, and how many those around do where few of the closest fit.
 static const float MOST = 6.0;
@@ -139,8 +147,13 @@ bool surface_at(int2 q, float2 size, out Surface s) {
 }
 
 // How unlikely it is for a surface to send a ray to a place, from 1 at the middle of its lobe. The lobe falls with the square of this.
+#ifdef CUBA_WATER_16
+float unlikely(Surface s, float3 to, float3 eye) {
+    float3 middle = normalize(to - s.place) - eye;
+#else
 float unlikely(Surface s, float3 to) {
     float3 middle = normalize(to - s.place) - normalize(s.place);
+#endif
     float along = dot(middle, s.normal), square = along * along;
     return along <= 0.0 ? 1e3 : 1.0 + (dot(middle, middle) - square) / (square * s.alpha * s.alpha);
 }
@@ -178,8 +191,19 @@ void load(int at, int2 p, int2 count, float2 size, float k) {
     if (!surface_at(p * EACH + int2(spot & 1u, spot >> 1), size, s)) return;
     float far = distances[p].x;
     float3 to = s.place + octahedral(ray) * (far > 0.0 && far < SKY ? far : SKY);
+#ifdef CUBA_WATER_16
+    // Store the subpixel location once per shared ray. The only packed
+    // numbers are exact half-steps in [0.5, 10] and [0.5, 8]. Bias both
+    // origins by 0.5 so even the first row yields a normal positive
+    // float in hits.w. Invalid hits still use -1. No lighting is rounded.
+    float2 tile = float2(at % SIDE_X, at / SIDE_X);
+    float2 tap_location = tile + 0.5 + float2(spot & 1u, spot >> 1) * 0.5;
+    hits[at] = float4(to, asfloat(f32tof16(tap_location.x) | (f32tof16(tap_location.y) << 16)));
+    lights[at] = float4(hold_down(max(colour, 0.0), k), unlikely(s, to, normalize(s.place)));
+#else
     hits[at] = float4(to, float(spot));
     lights[at] = float4(hold_down(max(colour, 0.0), k), unlikely(s, to));
+#endif
 }
 
 // Where in the frame before the water faced the way it does here now, so that a wave takes its picture along.
@@ -229,12 +253,24 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
     }
     float3 across, down;
     float rough = s.alpha * s.alpha, turns = turning(surfaces, q, last, s.normal, across, down);
+#ifdef CUBA_WATER_15
+    // Keep material roughness. Allow slightly less angular mixing around
+    // coherent changes of slope without changing the motion solver.
+    s.alpha = sqrt(rough + 0.875 * turns);
+#else
     s.alpha = sqrt(rough + turns);
+#endif
     // Water seen at a flat angle changes faster down the picture than across it.
     float flatness = clamp(length(s.place) / max(abs(s.place.z), 1e-3), 1.0, FLATTEST);
     float2 shape = float2(1.0 / flatness, flatness) * -0.5;
     int2 own = int2(within), middle = own / EACH + REACH;
+#ifdef CUBA_WATER_16
+    // DXC otherwise emits a separate normalization in every unrolled tap.
+    float3 eye = normalize(s.place);
+    float2 origin = float2(own) * 0.5 + float2(REACH) + 0.5;
+#else
     float2 spot = float2(own & 1) * 0.5 - 0.25;
+#endif
     float4 sum = 0.0, mean = 0.0;
     float3 square = 0.0;
     [unroll] for (int y = -2; y <= 2; ++y) {
@@ -244,8 +280,14 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
             int at = (middle.y + y) * SIDE_X + middle.x + x;
             float4 hit = hits[at], light = lights[at];
             if (hit.w < 0.0) continue;
+#ifdef CUBA_WATER_16
+            uint location = asuint(hit.w);
+            float2 away = float2(f16tof32(location), f16tof32(location >> 16)) - origin;
+            float part = min(light.a / unlikely(s, hit.xyz, eye), 1.0), fits = part * part + ANY, far = dot(away * away, shape);
+#else
             float2 away = float2(x, y) + float2(int(hit.w) & 1, int(hit.w) >> 1) * 0.5 - 0.25 - spot;
             float part = min(light.a / unlikely(s, hit.xyz), 1.0), fits = part * part + ANY, far = dot(away * away, shape);
+#endif
             if (abs(y) < REACH.y && abs(x) < REACH.x) sum += float4(light.rgb, 1.0) * fits * exp(far / (NEAR * NEAR));
             float w = fits * exp(far / (AROUND * AROUND));
             mean += float4(light.rgb, 1.0) * w;
@@ -278,7 +320,10 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
         float2 part = at - float2(corner);
         float slack = max(rough * 0.25 + turns, 1e-6);
         float4 old = 0.0;
-        float total = 0.0, alike = 0.0;
+        float total = 0.0;
+#ifndef CUBA_WATER_15
+        float alike = 0.0;
+#endif
         [unroll] for (int i = 0; i < 4; ++i) {
             int2 next = int2(i & 1, i >> 1), from = corner + next;
             if (any(from < 0) || any(from > last)) continue;
@@ -289,11 +334,19 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
             float same = exp(-dot(turned, turned) / slack), w = (same + 1e-4) * share.x * share.y;
             old += float4(hold_down(then.rgb, k), then.a) * w;
             total += w;
+#ifndef CUBA_WATER_15
             alike = max(alike, same);
+#endif
         }
         if (total > 0.0) {
             old /= total;
             float3 loose = 2.0 * sqrt(max(square / mean.a - mean.rgb * mean.rgb, 0.0)) + 0.1 * mean.rgb;
+#ifdef CUBA_WATER_15
+            // A perfect normal on a zero-share neighbour must not validate
+            // stale light on a moving wave. Use actual bilinear support.
+            // Remove the numerical floor conservatively at a partial edge.
+            float alike = saturate(total - 1e-4);
+#endif
             float kept = min(old.a, MOST) * alike;
             now = (clamp(old.rgb, mean.rgb - loose, mean.rgb + loose) * kept + now * sure) / (kept + sure);
             sure += kept;

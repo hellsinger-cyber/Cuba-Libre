@@ -298,3 +298,22 @@ fn what_waits_goes_when_memory_is_short() {
     store.keep(key(4), "a.x", &bytes(10, 4));
     assert_eq!(waits(&store), (1, 10));
 }
+
+#[test]
+fn v33_cached_headers_match_the_disk_format_without_allocating() {
+    for name in ["", "road", "árbol/水/auto.dds"] {
+        let p = Place { at: 0, name: name.len() as u32, bytes: 42, sum: 0 };
+        let mut h = p.head(&key(47), name);
+        assert!(p.matches_head(&key(47), name, &h));
+        assert!(!p.matches_head(&key(46), name, &h));
+        assert!(!p.matches_head(&key(47), name, &[]));
+        for n in 0..h.len() {
+            assert!(!p.matches_head(&key(47), name, &h[..n]));
+            h[n] ^= 1;
+            assert!(!p.matches_head(&key(47), name, &h));
+            h[n] ^= 1;
+        }
+        h.push(0);
+        assert!(!p.matches_head(&key(47), name, &h));
+    }
+}

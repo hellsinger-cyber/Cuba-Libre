@@ -602,6 +602,8 @@ impl Pipelines {
         self
     }
 
+    pub(super) fn has_hair_pair(&self) -> bool { self.shared.pack.hair_pair() }
+
     pub(crate) fn most(&self) -> usize {
         self.most
     }
@@ -671,8 +673,8 @@ impl Pipelines {
 
     // A description alone does not establish a disk hit. Check the real shader,
     // root signature, disk index and broken-program list without starting a compile.
-    pub(super) fn cached_for_start(&self, of: &Pipeline) -> bool {
-        self.missing(of, false).is_ok_and(|(state, id)| {
+    pub(super) fn cached_for_start(&self, of: &Pipeline, quad: bool) -> bool {
+        self.missing(of, quad).is_ok_and(|(state, id)| {
             state == Missing::Nothing && self.shared.compiled.as_ref().is_some_and(|c| c.has(id))
         })
     }
@@ -1141,6 +1143,7 @@ impl Programs {
         let shader = |stage, hash| {
             let program = match p.form {
                 0 => pack.program(hash, stage),
+                super::pack::FINE_HAIR if p.graphics.is_some() && !quad => pack.fine_program(hash, stage),
                 // (Of a draw's programs only one is ours as a rule: the other is the title's in any case.)
                 super::pack::TITLES if p.graphics.is_some() => pack.second(hash, stage, super::pack::TITLES).unwrap_or_else(|| pack.program(hash, stage)),
                 form => pack.second(hash, stage, form).unwrap_or_else(|| Err(format!("no form {form} of {} program {hash:016x} in the pack", super::pack::name(stage)))),
@@ -2984,9 +2987,107 @@ pub(crate) mod tests {
         check_disk_variants(WarmSet::R21);
     }
 
-    fn check_disk_variants(set: WarmSet) {
-        use crate::render::ahead::{self, OFTEN, Wanted, name_of};
-        use std::collections::HashSet;
+    #[test]
+    #[ignore = "Cuba Libre 1.1 read-only R21 disk states with TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v11_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba11);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v16_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba16);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v18_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba18);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v20_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba20);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v21_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba21);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v24_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba24);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v25_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba25);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v29_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba29);
+    }
+
+    #[test]
+    #[ignore = "read-only cache check requires TEQUILA_TEST_R7, TEQUILA_TEST_PACK and the matching D3D12 device"]
+    fn v34_real_cached_variants() {
+        check_disk_variants(WarmSet::Cuba34);
+    }
+
+    #[test]
+    #[ignore = "read-only check of the four v3.6 session entries with TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v37_real_cached_variants() {
+        use crate::render::ahead::{self, Wanted, name_of, V37_DRAW};
+        let (root, pipelines, matching) = read_only_test_pipelines();
+        let folder = root.join("Profile/cache/pipelines/pc");
+        let catalog = created::pipelines(&folder.join("created.bin")).unwrap();
+        let mut history = ahead::read_history(&folder);
+        let cached = |p: &Pipeline, quad| pipelines.cached_for_start(p, quad);
+        let mut disk: Vec<Name> = vec![
+            0xf6cf10cd1507d97a92360f370a1d4d91, 0x4352ea0e4ef9e6e8d161ecf201c3fe40,
+            0x553e5688126b5dd59ba8e25300df7001, 0x7d442f66fabad96093b12dc2058794eb,
+        ];
+        for draw in [
+            0x8c6bcbe7bb9eb5a3cbe70ea917d836d0, 0x2a3437f80395e70af9a0904418ad10a1,
+            0x5d0e8403b6a3738e539314d7407efe34, V37_DRAW,
+        ] {
+            let p = catalog.iter().find(|p| name_of(p, false) == draw).unwrap();
+            let id = pipelines.missing(p, false).unwrap().1;
+            println!("v37 draw={draw:032x} quad=false disk={id:032x}");
+            assert!(cached(p, false));
+            if draw == V37_DRAW { assert_eq!(id, 0x7d442f66fabad96093b12dc2058794eb); }
+            disk.swap_remove(disk.iter().position(|&n| n == id).unwrap());
+            assert!(!pipelines.shared.compiled.as_ref().unwrap().get(id).unwrap().is_empty());
+            if matching {
+                let t = pipelines.trial(p, false, None, None).unwrap();
+                assert!(t.state.is_some() && t.given.is_some() && t.name == id);
+                println!("v37 driver accepted archived state in {:?}", t.took);
+            }
+        }
+        let room = 6144;
+        ahead::prioritize(&mut history, room, include_str!("private_priority.txt"));
+        let (protected, _) = ahead::protect(&mut history, room, &catalog, WarmSet::Cuba34, cached);
+        let prefix = protected + ahead::v35_promote(&mut history[protected..], cached);
+        let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let mut original = ids(&history);
+        let i = original.iter().position(|&n| n == V37_DRAW).unwrap();
+        assert_eq!(ahead::v37_promote(&mut history, prefix, room, |_, _| false), (i + 1, 0));
+        assert_eq!(ids(&history), original);
+        assert_eq!(ahead::v37_promote(&mut history, prefix, room, cached), (i + 1, 1));
+        original[prefix..=i].rotate_right(1);
+        assert_eq!(ids(&history), original);
+        assert_eq!(original.iter().filter(|&&id| id == V37_DRAW).count(), 1);
+        println!("v37 rank {} -> {} protected={protected}", i + 1, prefix + 1);
+    }
+
+    fn read_only_test_pipelines() -> (std::path::PathBuf, Pipelines, bool) {
         let root = std::path::PathBuf::from(std::env::var_os("TEQUILA_TEST_R7").unwrap());
         let (read_only, head) = compiled::Compiled::r11_read_only(&root.join("Profile/cache/pipelines/pc"));
         let local = std::env::var_os("TEQUILA_TEST_R11_AGILITY").is_some();
@@ -3007,14 +3108,21 @@ pub(crate) mod tests {
         assert_eq!(&head[..32], &current[..32]);
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::with(&device, pack, 0, Some(read_only)).unwrap();
+        (root, pipelines, current == head)
+    }
+
+    fn check_disk_variants(set: WarmSet) {
+        use crate::render::ahead::{self, OFTEN, Wanted, name_of};
+        use std::collections::HashSet;
+        let (root, pipelines, matching) = read_only_test_pipelines();
         let mut catalog = crate::render::created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
-        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21) {
+        if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) {
             // The final state was first seen on this PC. Use the same supplementary
             // catalog as startup, including it when testing an aged out history.
             catalog.extend(crate::render::created::pipelines(&root.join("Profile/cache/pipelines/pc/created.bin")).unwrap());
         }
         let mut wanted = Vec::new();
-        let cached = |p: &Pipeline| pipelines.cached_for_start(p);
+        let cached = |p: &Pipeline, quad| pipelines.cached_for_start(p, quad);
         let room = 6144;
         let targets = set.targets();
         let n = targets.len();
@@ -3024,6 +3132,15 @@ pub(crate) mod tests {
             let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
             assert_eq!(ids(&wanted), targets.iter().map(|&(_, id)| id).collect::<Vec<_>>());
             let previous = match set {
+                WarmSet::Cuba34 => WarmSet::Cuba29,
+                WarmSet::Cuba29 => WarmSet::Cuba25,
+                WarmSet::Cuba25 => WarmSet::Cuba24,
+                WarmSet::Cuba24 => WarmSet::Cuba21,
+                WarmSet::Cuba21 => WarmSet::Cuba20,
+                WarmSet::Cuba20 => WarmSet::Cuba18,
+                WarmSet::Cuba18 => WarmSet::Cuba16,
+                WarmSet::Cuba16 => WarmSet::Cuba11,
+                WarmSet::Cuba11 => WarmSet::R21,
                 WarmSet::R21 => WarmSet::R19,
                 WarmSet::R19 => WarmSet::R18,
                 WarmSet::R18 => WarmSet::R16,
@@ -3032,9 +3149,94 @@ pub(crate) mod tests {
                 WarmSet::R13 => WarmSet::R12,
                 _ => WarmSet::R11,
             };
-            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21) {
+            if matches!(set, WarmSet::R18 | WarmSet::R19 | WarmSet::R21 | WarmSet::Cuba11 | WarmSet::Cuba16 | WarmSet::Cuba18 | WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) {
                 let kept = previous.targets().len();
-                let stages: &[(bool, Option<u64>)] = if set == WarmSet::R21 { &[
+                let stages: &[(bool, Option<u64>)] = if set == WarmSet::Cuba34 {
+                    assert_eq!(ahead::v24_selected(&wanted), 16);
+                    assert_eq!(ahead::v25_selected(&wanted), 16);
+                    assert_eq!(ahead::v29_selected(&wanted), 2);
+                    assert_eq!(ahead::v34_selected(&wanted[..kept]), 0);
+                    assert_eq!(ahead::v34_selected(&wanted), 6);
+                    &[
+                        (false, Some(0x61ffe2ea2b3f5dc9)),
+                        (false, Some(0xdba0fdf678e23878)),
+                        (false, Some(0xc285e7ce025594ed)),
+                        (false, Some(0x18ab551e9fb6568d)),
+                        (false, Some(0x2a37a441e400548e)),
+                        (false, Some(0x30196e65bb85355c)),
+                    ]
+                } else if set == WarmSet::Cuba29 {
+                    assert_eq!(ahead::v24_selected(&wanted), 16);
+                    assert_eq!(ahead::v25_selected(&wanted), 16);
+                    assert_eq!(ahead::v29_selected(&wanted[..kept]), 0);
+                    assert_eq!(ahead::v29_selected(&wanted), 2);
+                    &[(false, Some(0x12c32cee59fd7459)), (false, Some(0xbb343fc8e6684a20))]
+                } else if set == WarmSet::Cuba25 {
+                    assert_eq!(ahead::v24_selected(&wanted), 16);
+                    assert_eq!(ahead::v25_selected(&wanted[..kept]), 0);
+                    assert_eq!(ahead::v25_selected(&wanted), n - kept);
+                    &[
+                        (false, Some(0xf349dfc033869c1b)),
+                        (false, Some(0xc9ad2037b4311fa6)),
+                        (false, Some(0xaa94c88d8b9b6ae6)),
+                        (false, Some(0x94e880a177676f65)),
+                        (false, Some(0x2b8c2800f43621d9)),
+                        (false, Some(0x9c55c65239257fc1)),
+                        (false, Some(0x3a1cd80df864ce0f)),
+                        (false, Some(0x840649efa58306aa)),
+                        (false, Some(0x8270a00802a0d2df)),
+                        (false, Some(0xd02f6045816d2d8f)),
+                        (false, Some(0xdefeb004877d25be)),
+                        (false, Some(0xde58367d5d0319b6)),
+                        (false, Some(0xdde8238d447b679d)),
+                        (false, Some(0x0a0693e178bc0074)),
+                        (false, Some(0xe25e167a2d6b6450)),
+                        (false, Some(0x7e4d6951c3c592be)),
+                    ]
+                } else if set == WarmSet::Cuba24 {
+                    assert_eq!(ahead::v24_selected(&wanted), n - kept);
+                    &[
+                        (false, Some(0x6966409669b05ba8)),
+                        (false, Some(0x7b5da91057aa7b71)),
+                        (false, Some(0x4fc4bb199f2d1624)),
+                        (false, Some(0x83d8403d962091cf)),
+                        (false, Some(0xee99c2bde488b88f)),
+                        (false, Some(0x62005b326cd8e338)),
+                        (false, Some(0xd3ec55f92d47fd84)),
+                        (false, Some(0xd7ec720fa23917cc)),
+                        (false, Some(0xd7ec720fa23917cc)),
+                        (false, Some(0x3915faae76509ef6)),
+                        (false, Some(0xd769a79768a37d10)),
+                        (false, Some(0xf4dc4fdfbfcdfd1a)),
+                        (false, Some(0x5101b94a9250b877)),
+                        (false, Some(0x9b49c63a19a26c3d)),
+                        (false, Some(0x56bb45a617d8b275)),
+                        (false, Some(0x1b76b94a7050f184)),
+                    ]
+                } else if set == WarmSet::Cuba21 { &[
+                    (false, Some(0xa8d10d8001371aa7)),
+                    (false, Some(0x12e7f79ac002c594)),
+                    (true, None),
+                ] } else if set == WarmSet::Cuba20 { &[
+                    (false, Some(0x5f7ce6c17312f149)),
+                    (false, Some(0xf9f82138b72012d5)),
+                    (false, Some(0x352ab9ddf9128b1e)),
+                    (false, Some(0x3749995740429e09)),
+                    (false, Some(0xc62dd39851451195)),
+                    (false, Some(0x49a4bf4278c74b5f)),
+                ] } else if set == WarmSet::Cuba18 { &[
+                    (false, Some(0x91c0f9c69f6371f8)),
+                    (false, Some(0x0c1250b76e0b6aae)),
+                    (false, Some(0xdc72996391f58307)),
+                    (false, Some(0xdc72996391f58307)),
+                ] } else if set == WarmSet::Cuba16 { &[
+                    (false, Some(0x6a4f8d02a173232f)),
+                    (false, None),
+                    (false, Some(0xdf70f8309d12bc6f)),
+                    (false, Some(0x76109306a6aee75d)),
+                ] } else if set == WarmSet::Cuba11 { &[
+                    (false, Some(0xfa73ce5d24d92fbe)),
+                ] } else if set == WarmSet::R21 { &[
                     (false, Some(0xab52ebe4db8f2091)),
                     (false, Some(0x907b58c9035dd872)),
                     (false, Some(0x753d7b4546e8cf9f)),
@@ -3085,9 +3287,10 @@ pub(crate) mod tests {
                 for (i, (compute, pixel)) in stages.iter().copied().enumerate() {
                     let (p, quad) = &wanted[kept + i];
                     let (shader, draw) = targets[kept + i];
-                    assert!(!*quad && p.vertex.is_none());
+                    assert_eq!(*quad, set == WarmSet::Cuba18 && i == 3);
+                    assert!(p.vertex.is_none());
                     assert_eq!((p.mesh, p.compute, p.pixel), ((!compute).then_some(shader), compute.then_some(shader), pixel));
-                    let (state, disk) = pipelines.missing(p, false).unwrap();
+                    let (state, disk) = pipelines.missing(p, *quad).unwrap();
                     assert!(state == Missing::Nothing && disk_ids.insert(disk));
                     assert!(pipelines.shared.compiled.as_ref().unwrap().has(disk));
                     println!("{set:?} draw={draw:032x} disk={disk:032x} protected_slot={}", kept + i + 1);
@@ -3097,7 +3300,7 @@ pub(crate) mod tests {
                 assert_eq!(limited.len(), kept + 1);
                 let rejected = ids(&wanted);
                 let mut copy = wanted.clone();
-                assert_eq!(ahead::protect(&mut copy, room, &catalog, set, |_| false), (0, 0));
+                assert_eq!(ahead::protect(&mut copy, room, &catalog, set, |_, _| false), (0, 0));
                 assert_eq!(ids(&copy), rejected);
             }
             if set == WarmSet::R16 {
@@ -3171,19 +3374,111 @@ pub(crate) mod tests {
             assert!(count >= room);
             ahead::prioritize(&mut local, room, include_str!("private_priority.txt"));
             let mut old = local.clone();
-            assert_eq!(ahead::protect(&mut old, room, &catalog, previous, cached), (previous.targets().len(), 0));
+            // The previous v1.8 list itself recovers four entries on the
+            // v1.9 PC. Count these against the unmodified history, too.
+            let recorded = ids(&local).into_iter().collect::<HashSet<_>>();
+            let missing_before = previous.targets().iter().filter(|(_, id)| !recorded.contains(id)).count();
+            if !matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) { assert_eq!(missing_before, 0); }
+            assert_eq!(ahead::protect(&mut old, room, &catalog, previous, cached), (previous.targets().len(), missing_before));
             let original = ids(&old);
-            let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).unwrap() + 1).collect();
-            assert_eq!(ahead::protect(&mut local, room, &catalog, set, cached), (n, 0));
+            if set == WarmSet::Cuba16 {
+                // Force the four measured waits past the cut and recover one
+                // only from the catalog. No change to the user's real history.
+                let kept = previous.targets().len();
+                let new = &targets[kept..];
+                let mut aged = old.clone();
+                aged.retain(|(p, q)| !new.iter().any(|&(_, id)| id == name_of(p, *q)));
+                assert_eq!(aged.len() + new.len(), count);
+                assert!(aged.len() >= room);
+                aged.extend_from_slice(&wanted[kept + 1..]);
+                assert_eq!(ahead::protect(&mut aged, room, &catalog, set, cached), (n, 1));
+                assert_eq!(ids(&aged[..n]), ids(&wanted));
+                assert_eq!(ids(&aged).into_iter().collect::<HashSet<_>>().len(), count);
+                let mut partial = old.clone();
+                assert_eq!(ahead::protect(&mut partial, kept, &catalog, set, cached), (kept, 0));
+                assert_eq!(ids(&partial), original);
+                let mut rejected = old.clone();
+                let allow_old = |p: &Pipeline, q| name_of(p, q) != new[0].1 && cached(p, q);
+                assert_eq!(ahead::protect(&mut rejected, room, &catalog, set, allow_old), (n - 1, 0));
+                assert_eq!(ids(&rejected[..kept]), ids(&wanted[..kept]));
+                assert_eq!(ids(&rejected[kept..n - 1]), ids(&wanted[kept + 1..]));
+            }
+            // v1.6 history predates these four draws. Zero means absent from
+            // the local history, not absent from the compiled disk cache.
+            let prior: Vec<_> = targets.iter().map(|&(_, id)| original.iter().position(|&x| x == id).map_or(0, |i| i + 1)).collect();
+            let recovered = missing_before + prior.iter().filter(|&&slot| slot == 0).count();
+            if matches!(set, WarmSet::Cuba20 | WarmSet::Cuba21 | WarmSet::Cuba24 | WarmSet::Cuba25 | WarmSet::Cuba29 | WarmSet::Cuba34) {
+                let kept = previous.targets().len();
+                let new = &targets[kept..];
+                let mut aged = old.clone();
+                aged.retain(|(p, q)| !new.iter().any(|&(_, id)| id == name_of(p, *q)));
+                assert_eq!(aged.len() + new.len(), count + recovered);
+                assert!(aged.len() >= room);
+                // Simulate a history older than the mission. Every slot
+                // added must be earned by an exact, cached draw.
+                for limit in kept..=n {
+                    let mut short = aged.clone();
+                    assert_eq!(ahead::protect(&mut short, limit, &catalog, set, cached), (limit, limit - kept));
+                    assert_eq!(ids(&short[..limit]), ids(&wanted[..limit]));
+                }
+                // Rejecting one disk entry must preserve the other local
+                // draw and leave room for every valid catalog hit.
+                let mut mixed = aged.clone();
+                let local_slot = if set == WarmSet::Cuba20 { 3 } else { 1 };
+                mixed.push(wanted[kept + local_slot].clone());
+                let rejected_slot = if set == WarmSet::Cuba29 { 0 } else { 2 };
+                let valid = |p: &Pipeline, q| name_of(p, q) != new[rejected_slot].1 && cached(p, q);
+                assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, valid), (n - 1, new.len() - 2));
+                let mut expected = ids(&wanted);
+                expected.remove(kept + rejected_slot);
+                assert_eq!(ids(&mixed[..n - 1]), expected);
+                assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 1));
+                assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 0));
+                assert_eq!(ids(&mixed[..n]), ids(&wanted));
+                assert_eq!(ids(&mixed).into_iter().collect::<HashSet<_>>().len(), count + recovered);
+            } else if set == WarmSet::Cuba18 {
+                let kept = previous.targets().len();
+                assert!(!prior[..kept].contains(&0));
+                let new = &targets[kept..];
+                let mut aged = old.clone();
+                aged.retain(|(p, q)| !new.iter().any(|&(_, id)| id == name_of(p, *q)));
+                assert_eq!(aged.len() + new.len(), count + recovered);
+                assert!(aged.len() >= room);
+                // In either history, recover the other form from the same
+                // catalog, once. Rejecting one form cannot admit its sibling
+                // under the wrong key or suppress the valid one.
+                for mask in [false, true] {
+                    let mut mixed = aged.clone();
+                    mixed.push(wanted[kept + 2 + usize::from(mask)].clone());
+                    assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 3));
+                    assert_eq!(ids(&mixed[..n]), ids(&wanted));
+                    assert_eq!(ahead::protect(&mut mixed, room, &catalog, set, cached), (n, 0));
+                    assert_eq!(ids(&mixed).into_iter().collect::<HashSet<_>>().len(), count + recovered);
+                    let mut reject = aged.clone();
+                    let valid = |p: &Pipeline, q| (p.mesh != Some(new[2].0) || q == mask) && cached(p, q);
+                    assert_eq!(ahead::protect(&mut reject, room, &catalog, set, valid), (n - 1, 3));
+                    let mut expected = ids(&wanted);
+                    expected.remove(kept + 2 + usize::from(!mask));
+                    assert_eq!(ids(&reject[..n - 1]), expected);
+                }
+                for limit in kept..=n {
+                    let mut short = aged.clone();
+                    assert_eq!(ahead::protect(&mut short, limit, &catalog, set, cached), (limit, limit - kept));
+                    assert_eq!(ids(&short[..limit]), ids(&wanted[..limit]));
+                }
+            } else {
+                assert_eq!(recovered, 0);
+            }
+            assert_eq!(ahead::protect(&mut local, room, &catalog, set, cached), (n, recovered));
             assert_eq!(ids(&local[..n]), ids(&wanted));
-            assert_eq!(local.len(), count);
+            assert_eq!(local.len(), count + recovered);
             let all = ids(&local).into_iter().collect::<HashSet<_>>();
-            assert_eq!(all.len(), count);
+            assert_eq!(all.len(), count + recovered);
             assert!(original.iter().all(|id| all.contains(id)));
             let others = ahead::often(OFTEN, &catalog, &local);
             let tail = ahead::tail_size(count, room, Some([0, 8 << 30]));
             let split = room - tail;
-            let (last, common) = ahead::frequent_tail(&local[split..room], &others, set, cached);
+            let (last, common) = ahead::frequent_tail(&local[split..room], &others, set, |p| cached(p, false));
             assert!(common > 0 && common <= 8);
             let mut final_ids = ids(&local[..split]);
             final_ids.extend(ids(&last));
@@ -3193,19 +3488,19 @@ pub(crate) mod tests {
             assert_eq!(unique.difference(&all).count(), common);
             for (p, q) in last {
                 if !all.contains(&name_of(&p, q)) {
-                    assert!(!q && cached(&p));
+                    assert!(!q && cached(&p, q));
                     wanted.push((p, q));
                 }
             }
             assert_eq!(wanted.len(), n + common);
-            println!("{set:?} PSO: old positions {prior:?}, protected={n} frequent={common}/{} local={count} total={room} duplicate=0", others.len());
+            println!("{set:?} PSO: old positions {prior:?}, protected={n} frequent={common}/{} local={count} total={room} duplicate=0 recovered={recovered}", others.len());
         }
         for (of, quad) in &wanted {
             let id = pipelines.missing(of, *quad).unwrap().1;
             let stored = pipelines.shared.compiled.as_ref().unwrap();
             let blob = stored.get(id).expect("intact compiled PSO");
             assert!(!blob.is_empty());
-            if current == head {
+            if matching {
                 let t = pipelines.trial(of, *quad, None, None).unwrap();
                 assert!(t.state.is_some() && t.given.is_some() && t.name == id);
                 println!("{set:?} PSO {id:032x} driver accepted archived state in {:?}", t.took);
@@ -3222,11 +3517,25 @@ pub(crate) mod tests {
         let pack = Arc::new(Pack::open(&real()).unwrap());
         let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
         let variants = super::super::pack::r7::checked(&pack);
-        assert_eq!(variants.len(), 17);
+        assert_eq!(variants.len(), 19);
         for (hash, dxil) in variants {
             let recipe = pipelines.shared.recipe(&Pipeline::compute(hash, 0), false).unwrap().1;
             // Directly call the driver's PSO constructor, without cache or retry.
             let _state = recipe.make_of(&pipelines.shared.device, dxil, None, None).unwrap();
+            if hash == 0x940c_2635_dc13_12f4 {
+                let name = recipe.name_with(dxil, None);
+                let old = super::super::pack::r7::skin_original(&pack);
+                let previous = recipe.name_with(&old, None);
+                assert_ne!(previous, name);
+                println!("v2.0 skin old={previous:032x} selected={name:032x}");
+            }
+            if hash == 0xf0c9_1b4d_2578_f5bf {
+                let name = recipe.name_with(dxil, None);
+                let old = super::super::pack::r7::paint_original(&pack);
+                let previous = recipe.name_with(&old, None);
+                assert_ne!(previous, name);
+                println!("v1.9 paint old={previous:032x} selected={name:032x}");
+            }
             if hash == 0x6bb4_93a3_9685_ddcc {
                 let previous = include_bytes!("../../shaders/r7/6bb493a39685ddcc.compute.dxil");
                 let old = recipe.name_with(previous, None);

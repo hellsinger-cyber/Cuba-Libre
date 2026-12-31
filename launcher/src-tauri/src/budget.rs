@@ -238,8 +238,14 @@ impl Model {
                         | "1920x1200"
                         | "2560x1440"
                 ));
+        // Quality+ uses the exact aligned dimensions only on the dedicated DLSS path.
+        let quality_plus = s.upscaler_mode == "quality+"
+            && s.console == "series-s"
+            && s.resolution == "1920x1080"
+            && dlss
+            && s.upscaler == "dlss";
         let scale = if enabled {
-            let mode = if s.upscaler_mode == "native" && !native_allowed {
+            let mode = if (s.upscaler_mode == "native" && !native_allowed) || s.upscaler_mode == "quality+" {
                 "quality"
             } else {
                 &s.upscaler_mode
@@ -266,7 +272,8 @@ impl Model {
         let delta = out - self.output_pixels / 1e6;
         let output =
             ((delta * self.output_rate).round() as i64).clamp(self.output_min, self.output_max);
-        let internal = (((out * scale * scale - self.internal_pixels / 1e6) * self.internal_rate)
+        let input = if quality_plus { 1360.0 * 768.0 / 1e6 } else { out * scale * scale };
+        let internal = (((input - self.internal_pixels / 1e6) * self.internal_rate)
             .round() as i64)
             .clamp(self.internal_min, self.internal_max);
         let mut base = if x {
@@ -391,6 +398,30 @@ mod tests {
                 delta,
                 "{gb} GiB, {budget} MiB, Wine={nvidia_wine}"
             );
+        }
+    }
+
+    #[test]
+    fn quality_plus_budget_matches_supported_size() {
+        for (console, upscaler, resolution, nvidia, extra_mib) in [
+            ("series-s", "dlss", "1920x1080", true, 32),
+            ("series-s", "dlss", "2560x1440", true, 0),
+            ("series-s", "fsr", "1920x1080", true, 0),
+            ("series-s", "xess", "1920x1080", true, 0),
+            ("series-s", "default", "1920x1080", true, 0),
+            ("series-s", "dlss", "1920x1080", false, 0),
+            ("series-x", "dlss", "1920x1080", true, 0),
+        ] {
+            let mut s = Settings {
+                console: console.into(),
+                upscaler: upscaler.into(),
+                resolution: resolution.into(),
+                upscaler_mode: "quality".into(),
+                ..Settings::default()
+            };
+            let quality = model().costs(&s, 8192, adapter(nvidia)).internal;
+            s.upscaler_mode = "quality+".into();
+            assert_eq!(model().costs(&s, 8192, adapter(nvidia)).internal - quality, extra_mib, "{s:?}");
         }
     }
 

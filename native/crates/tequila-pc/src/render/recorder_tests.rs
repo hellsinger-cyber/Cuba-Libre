@@ -46,6 +46,52 @@ fn r18_lazy_raw_preserves_cell_size_and_eager_exceptions() {
 }
 
 #[test]
+fn v28_draw_slots_invalidate_all_references_and_bound_retained_capacity() {
+    for (cells, words, retained) in [(0, 0, false), (8, 3, true), (64, 8, true), (65, 1, false), (1, 9, false)] {
+        let mut t = Table {
+            layout: 75, ready: 44, dirty: false, stamp: 1 << 40, run: 13,
+            cells: vec![Cell { record: 3, ..EMPTY }; cells], words: vec![(true, 22, 33); words],
+        };
+        let old = (t.cells.capacity(), t.words.capacity());
+        assert_eq!(t.clear_draw_slot(), retained);
+        assert!(t.cells.is_empty() && t.words.is_empty());
+        assert_eq!((t.layout, t.ready, t.stamp, t.run, t.dirty), (0, 0, 0, NONE, true));
+        assert_eq!((t.cells.capacity(), t.words.capacity()), if retained { old } else { (0, 0) });
+        assert!(!t.clear_draw_slot());
+        t.cells.resize(4, EMPTY);
+        assert!(t.cells.iter().all(|c| c.record == 0 && !c.pending_raw));
+    }
+    let mut t = Table::default();
+    assert!(!t.clear_draw_slot());
+    assert_eq!(t.run, NONE);
+    assert!(t.dirty);
+}
+
+#[test]
+fn v26_scissor_reuse_matches_full_calculation_and_resets_per_list() {
+    let mut fixed = Fixed::default();
+    let (mut last_view, mut last_rect) = (None, None);
+    let raw = [-1, -3, 500, 300];
+    let view = [10.5f32, 15.0, 320.0, 256.0, 0.0, 1.0].map(f32::to_bits);
+    let mut smaller = view;
+    smaller[2] = 220.0f32.to_bits();
+    for (pass, vp, on, hit) in [
+        (raw, view, true, false), (raw, view, true, true),
+        (raw, smaller, true, false), (raw, smaller, true, true),
+        ([0, 0, 800, 600], smaller, true, false), ([12, 14, 30, 42], smaller, true, false),
+        (raw, view, false, false), (raw, view, false, false),
+    ] {
+        let [x, y, w, h, ..] = vp.map(f32::from_bits);
+        let rect = engine::scissor(pass, [x, y, w, h]);
+        assert_eq!(fixed.clip(pass, vp, on), (last_view != Some(vp), (last_rect != Some(rect)).then_some(rect), hit));
+        last_view = Some(vp);
+        last_rect = Some(rect);
+    }
+    fixed = Fixed::default();
+    assert_eq!(fixed.clip(raw, view, true), (true, last_rect, false));
+}
+
+#[test]
 fn r18_lazy_raw_queries_only_once_even_after_a_slot_was_bound() {
     let address = HIGH + 0x1_fff0;
     let mut c = Cell { record: 42, slot: NONE, short_or_raw: address, pending_raw: true, va: 0x1000, len: 96, ..EMPTY };
@@ -1673,6 +1719,27 @@ fn rows_whose_address_nobody_has_stay_with_the_card() {
     }
     release(object);
 
+    // RC1 e44208d6. Exercise both queue orders and emulate an early graphics readback.
+    for (i, first_compute) in [false, true].into_iter().enumerate() {
+        let place = own + ((7 + i as u64) << 16);
+        let (texture, object) = new(&mut d, place);
+        for n in 0..=UNASKED {
+            write(&mut d, texture, n, false);
+            frame(&mut d);
+        }
+        assert_eq!(found(place), UNASKED - 1);
+        write(&mut d, texture, 500, first_compute);
+        write(&mut d, texture, 501, !first_compute);
+        ask(object);
+        assert!(frame(&mut d));
+        put(place as usize, 500u32);
+        assert!(frame(&mut d));
+        assert_eq!(found(place), 501);
+        assert!(!frame(&mut d));
+        release(object);
+    }
+    println!("v31 compute readbacks verified both orders");
+
     // Asked for before anything was drawn into it: the texture made later knows.
     let place = own + (4 << 16);
     let (texture, object) = new(&mut d, place);
@@ -1744,6 +1811,89 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
 }
 
 #[test]
+fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
+    use super::super::plan::TableView;
+    let Some(mut d) = Desk::new("v29-srv-slices", &[], &[]) else { return };
+    persistent(&d);
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(3, &[], &[], &[]), TABLE_A);
+    let make = |entries: &[u32]| Run {
+        param: 0,
+        count: entries.len() as u32,
+        views: entries.iter().enumerate().map(|(i, &entry)| (i as u32, TableView {
+            shift_index: i as u8, slot: TABLE_A, entry, shape: 11,
+        })).collect(),
+    };
+    let runs = [make(&[0, 1, 2]), make(&[0, 1]), make(&[1, 2]), make(&[0, 2]), make(&[2, 0])];
+    // SAFETY: this test owns the context and every persistent raw view.
+    // The target keys are used only for the shape check, never dereferenced.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.targets_of = Some(([1; 9], 6));
+    let t = &mut d.rec.tables[0][0];
+    t.run = NONE;
+    t.stamp = 1;
+    t.cells = [7, 21, 8].map(|slot| Cell { slot, ..EMPTY }).to_vec();
+    let shifts = [7, 21, 8].map(|slot| d.r.views.shift(slot));
+    let enabled = d.rec.slice_reuse && d.rec.open.as_ref().unwrap().touch.is_none();
+    let mut results = Vec::new();
+    for run in &runs {
+        // SAFETY: all requested entries refer to the table above.
+        results.push(unsafe { d.rec.run(0, &roots, run, &[], false) });
+    }
+    assert_eq!(results[1].1, shifts[0] | shifts[1] << 2);
+    assert_eq!(results[2].1, shifts[1] | shifts[2] << 2);
+    assert_eq!(results[3].1, shifts[0] | shifts[2] << 2);
+    let first = results[0].0;
+    assert_eq!(results[1].0 == first, enabled);
+    assert_eq!(results[2].0 == first + 1, enabled);
+    // The pair 7,8 is already contiguous in the source heap. Reversing
+    // it forces a real miss that must occupy its own two ring slots.
+    assert_eq!(results[3].0, 7);
+    assert_eq!(d.rec.tally.runs_in_place, 1);
+    assert_eq!(results[4].1, shifts[2] | shifts[0] << 2);
+    assert_eq!(results[4].0, first + if enabled { 3 } else { 7 });
+    assert_eq!(d.rec.tally.draw_slice_hits, if enabled { 2 } else { 0 });
+    assert_eq!(d.rec.tally.draw_slice_slots, if enabled { 4 } else { 0 });
+    assert_eq!(d.rec.tally.runs, if enabled { 2 } else { 4 });
+    println!("v29 device SRV slices enabled={enabled} copies={} slots_saved={}", d.rec.tally.runs, d.rec.tally.draw_slice_slots);
+    d.rec.targets_of = None;
+    d.rec.end();
+    d.quiet();
+}
+
+#[test]
+fn v23_wide_graphics_material_uploads_match_across_draws_and_dispatches() {
+    // Same sequence for both caches. Every returned address must refer to
+    // the same frame and full material, including the last word.
+    fn replay(slots: usize) -> usize {
+        let mut hints = [0; 16];
+        let mut cache = vec![WideUpload::default(); slots];
+        let mut uploaded = Vec::new();
+        for frame in 1..=4 {
+            for _ in 0..6 {
+                for n in 0..160u32 {
+                    let mut words = [42; 48];
+                    words[47] = n;
+                    match UploadHints::find(&mut hints, &cache, frame, &words) {
+                        Ok(offset) => assert_eq!(uploaded[offset as usize], (frame, words)),
+                        Err(index) => {
+                            cache[index].remember(frame, uploaded.len() as u64, &words);
+                            uploaded.push((frame, words));
+                        }
+                    }
+                }
+            }
+        }
+        uploaded.len()
+    }
+    assert_eq!(wide_capacity(true), WIDE_BUCKETS);
+    let old = replay(WIDE_BUCKETS);
+    let new = replay(GRAPHICS_WIDE_BUCKETS);
+    println!("v23 synthetic 3840 material tables: old_writes={old} new_writes={new}");
+    assert!(new >= 4 * 160 && new < old);
+}
+
+#[test]
 fn short_and_wide_hints_remain_independent_for_aliasing_lengths() {
     let mut hints = UploadHints::default();
     let mut short = vec![Upload::default(); UPLOAD_BUCKETS];
@@ -1782,6 +1932,7 @@ fn upload_hints_match_full_lookup_under_eviction_and_length_aliases() {
     }
     replay::<SHORT_TABLE>(UPLOAD_BUCKETS);
     replay::<WIDE_TABLE>(WIDE_BUCKETS);
+    replay::<WIDE_TABLE>(GRAPHICS_WIDE_BUCKETS);
     replay::<64>(2);
 }
 

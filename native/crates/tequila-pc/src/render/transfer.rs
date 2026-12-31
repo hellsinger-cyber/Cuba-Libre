@@ -554,7 +554,7 @@ impl Recorder {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
             return false;
         }
-        self.r.textures.brought(t);
+        self.r.textures.brought(t, self.compute_queue);
         if overtaken {
             self.r.shelf.twice.fetch_add(1, Relaxed);
             self.r.textures.once_more(t);

@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::{WaitOnAddress, WakeByAddressAll};
 use super::slow::Slow;
 
 /// Films, menus and the pictures while the game loads have a few hundred draws; the world has thousands.
-const WORLD: u64 = 1000;
+pub(super) const WORLD: u64 = 1000;
 /// How often the log hears of the rate.
 const SAID: Duration = Duration::from_secs(5);
 
@@ -260,8 +260,17 @@ impl Steps {
     }
 }
 
+static OUT_REAL: AtomicU64 = AtomicU64::new(0);
+static OUT_FG: AtomicU64 = AtomicU64::new(0);
+pub(super) fn output_totals() -> (u64, u64) {
+    (OUT_REAL.load(Relaxed), OUT_FG.load(Relaxed))
+}
+
 /// The window was given a picture: one of the engine's, or a generated one between two of them.
 pub(super) fn given(generated: bool) {
+    if super::recovery::enabled() {
+        (if generated { &OUT_FG } else { &OUT_REAL }).fetch_add(1, Relaxed);
+    }
     // (The panels count them as they come.)
     if generated { tequila_overlay::generated_frame() } else { tequila_overlay::frame(DRAWN.load(Relaxed)) }
     let now = Instant::now();
@@ -276,6 +285,10 @@ pub(super) fn given(generated: bool) {
 pub(super) fn given_with(count: u32) {
     if count == 0 {
         return given(false);
+    }
+    if super::recovery::enabled() {
+        OUT_REAL.fetch_add(1, Relaxed);
+        OUT_FG.fetch_add(u64::from(count), Relaxed);
     }
     (0..count).for_each(|_| tequila_overlay::generated_frame());
     tequila_overlay::frame(DRAWN.load(Relaxed));
@@ -300,15 +313,16 @@ pub(super) fn usual() -> Duration {
     SHOWN.usual()
 }
 
-/// It shows another one.
-pub(super) fn shown() {
-    static RATE: Mutex<Option<Rate>> = Mutex::new(None);
+/// Another real frame. If presented synchronously, pass the already timed
+/// host interval, including SDK work around the swap-chain call.
+pub(super) fn shown(present: Option<(Instant, u64)>) {
+    static RATE: Mutex<Option<(Rate, super::recovery::Series)>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
-    let (past, slow, felt) = {
+    let (past, slow, felt, detail, hitch) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
-        let rate = rate.get_or_insert_with(|| {
+        let (rate, trace) = rate.get_or_insert_with(|| {
             loading("first present");
-            Rate::from(now, Duration::ZERO, drawn)
+            (Rate::from(now, Duration::ZERO, drawn), super::recovery::Series::default())
         });
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
@@ -318,11 +332,17 @@ pub(super) fn shown() {
         if world_drawn() {
             crate::engine::jobs::frame(took);
         }
-        let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn());
+        let world = world_drawn();
+        let (felt, hitch) = rate.slow.frame_at(so_far(), took, usual, now, present, world);
         let past = rate.one(now, drawn);
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
-        (past, slow, felt)
+        let detail = if super::recovery::enabled() {
+            trace.sample(now, took, drawn, tequila_input::map_updating())
+        } else { None };
+        (past, slow, felt.filter(|_| world), detail, hitch)
     };
+    if let Some(detail) = detail { detail.report(); }
+    if let Some(hitch) = hitch { hitch.report(); }
     if let Some(line) = felt {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately", super::driver::lately());
@@ -335,6 +355,7 @@ pub(super) fn shown() {
             tracing::info!("with the generated ones {steps}");
         }
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        super::governor::report();
         times_out(past.frames as usize);
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);

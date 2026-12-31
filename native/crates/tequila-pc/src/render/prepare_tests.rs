@@ -612,6 +612,16 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
 #[test]
 #[ignore = "read-only check of the actual migrated cache with TEQUILA_TEST_R7"]
 fn r7_audit_migrated_cache_before_launch() {
+    audit_play_inventory(false);
+}
+
+#[test]
+#[ignore = "read-only check of the actual v1.2 play inventory and Windows cache"]
+fn v12_audit_play_cache() {
+    audit_play_inventory(true);
+}
+
+fn audit_play_inventory(check_all_supported: bool) {
     use crate::render::ahead::Drawn;
     use std::io::Read;
     let base = PathBuf::from(std::env::var_os("TEQUILA_TEST_R7").expect("R7 folder"));
@@ -621,8 +631,31 @@ fn r7_audit_migrated_cache_before_launch() {
     let mut head = [0; compiled::HEAD];
     std::fs::File::open(folder.join(compiled::LIST)).unwrap().read_exact(&mut head).unwrap();
     let identity = [&head[..], OFTEN, seconds().as_bytes(), theirs::named().as_bytes()].concat();
-    let ready = Ready::new(&folder, &native.join("tequila.exe"), &identity, &depends(&places));
-    assert!(ready.has_seed(&head), "no valid R6 inventory and Windows place");
+    let files = depends(&places);
+    let program = native.join("tequila-native.exe");
+    let legacy = Ready::new(&folder, &program, &identity, &files).has_seed(&head);
+    if check_all_supported {
+        // Match before_play's eligible inventory identities. A
+        // focused play record still cannot seed a different installation.
+        let found = |id: u128| {
+            let key = [&identity[..], &id.to_le_bytes()[..]].concat();
+            Ready::new(&folder, &program, &key, &files).has_seed(&head)
+        };
+        // The audit process does not set the game's global Card. Validate
+        // the actual adapter, driver and runtime before using its variant key.
+        let gpu = Gpu::get().expect("D3D12 device for the offline cache audit");
+        let actual = compiled::card(&gpu.device).expect("current adapter and runtime");
+        assert_eq!(head, actual, "disk inventory does not match the test device");
+        let vendor = u32::from_le_bytes(actual[8..12].try_into().unwrap());
+        let target = super::super::pack::r7::audit_identity(vendor);
+        let current = found(target);
+        println!("v2.5 standalone adapter vendor={vendor:04x} native_variants={}", target != 0);
+        let previous = super::super::pack::r7::previous_seeds().any(found);
+        println!("v1.2 matching full inventory: current={current} previous={previous} legacy={legacy}");
+        assert!(current || previous || legacy, "no matching inventory and Windows place for play");
+    } else {
+        assert!(legacy, "no valid R6 inventory and Windows place");
+    }
     // Open a scratch copy as a Drawn reader can compact the file.
     let scratch = test_folder("r7-inventory");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -643,7 +676,7 @@ fn r7_audit_migrated_cache_before_launch() {
         let mut local = drawn.clone();
         let ids = |a: &[crate::render::ahead::Wanted]| a.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
         let mut expected = ids(&local);
-        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_| true), (4, 0));
+        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_, _| true), (4, 0));
         let four = ids(&local[..4]);
         let old_positions: Vec<_> = four.iter().map(|n| expected.iter().position(|v| v == n).unwrap() + 1).collect();
         println!("R12 PSO history: {old_positions:?} to 1..4");
@@ -653,14 +686,14 @@ fn r7_audit_migrated_cache_before_launch() {
         assert_eq!(preserved, expected);
         let mut unseen = local[4..].to_vec();
         let mut without = unseen.clone();
-        assert_eq!(protect(&mut without, 6144, &listed, WarmSet::R11, |_| false), (0, 0));
+        assert_eq!(protect(&mut without, 6144, &listed, WarmSet::R11, |_, _| false), (0, 0));
         assert_eq!(ids(&unseen), ids(&without));
-        assert_eq!(protect(&mut unseen, 6144, &listed, WarmSet::R11, |_| true), (4, 4));
+        assert_eq!(protect(&mut unseen, 6144, &listed, WarmSet::R11, |_, _| true), (4, 4));
         assert_eq!(ids(&unseen), ids(&local));
         local.rotate_left(4);
-        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_| true), (4, 0));
+        assert_eq!(protect(&mut local, 6144, &listed, WarmSet::R11, |_, _| true), (4, 0));
         assert_eq!(ids(&local), ids(&unseen));
-        assert_eq!(protect(&mut local, 0, &listed, WarmSet::R11, |_| true), (0, 0));
+        assert_eq!(protect(&mut local, 0, &listed, WarmSet::R11, |_, _| true), (0, 0));
         println!("R12 PSO history, absent, incompatible, quota and no duplicates verified");
     }
     let wanted = in_order(listed, [drawn, others].concat());

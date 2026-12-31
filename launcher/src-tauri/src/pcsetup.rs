@@ -1433,7 +1433,11 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
-    checks.push(check_shader_replace(config, root));
+    // Native uses its own render pack. Only the old engine uses a loose
+    // replacement directory, so never audit or repair that directory here.
+    if !crate::native::chosen(config) {
+        checks.push(check_shader_replace(config, root));
+    }
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
@@ -1476,6 +1480,9 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 }
             }
             Ok("tequila.exe now runs on the High performance GPU.".into())
+        }
+        "shaders" if crate::native::chosen(config) => {
+            bail!("Native does not use a shader replacement folder")
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
@@ -1880,6 +1887,14 @@ mod tests {
         assert_eq!(dirty.fix, Some("Remove foreign shaders"));
         assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
 
+        // A stale repair request in a Native installation must leave even
+        // the foreign files untouched.
+        assert!(apply("shaders", &cfg, temp.path()).is_err());
+        assert!(dir.join(".shader-pack-version").exists());
+        assert!(dir.join("a53a7977fe762268.compute.dxil").exists());
+
+        // Test the isolated legacy helper with a legacy fixture.
+        cfg.launch.engine = "classic".into();
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
         assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");

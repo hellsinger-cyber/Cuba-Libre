@@ -67,12 +67,7 @@ for (const n of ['tequila_native.dll', 'tequila-native.exe', 'D3D12Core.dll', 'r
 const pins = require('../packaging/runtimes.json')
 for (const [name, hash] of Object.entries(pins)) put('Play/' + name, p.join(runtimes, name), hash)
 put('Play/native/D3D12/D3D12Core.dll', p.join(runtimes, 'D3D12/D3D12Core.dll'), pins['D3D12/D3D12Core.dll'])
-const selection = require('../packaging/shaders.json')
-assert.equal(selection.length, 486)
-for (const name of selection) {
-  assert(/^(?:nvidia-od\/)?[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|interface|views|cbvs|srvs|tsrvs|tuavs)$/.test(name))
-  put('Play/shader-replace/' + name, p.join(host, 'shader-replace', name))
-}
+// Native uses the local render.pack. Build-time Classic replacements stay out of both packages.
 for (const name of ['README.md', 'INSTALL.md', 'BUILD.md', 'LICENSE', 'ATTRIBUTION.md', 'CHANGELOG.md',
   'THIRD-PARTY-NOTICES.md', 'docs/cuba-libre/cover.png', 'docs/cuba-libre/garage.png', 'docs/cuba-libre/quick-settings.png',
   'docs/cuba-libre/setup.png', 'docs/cuba-libre/home.png', 'docs/cuba-libre/intro.png']) {
@@ -91,4 +86,4 @@ for (const name of Array.from(files.keys()).sort()) {
   sums += hash + '  ' + name + '\n'
 }
 fs.writeFileSync(p.join(target, 'FILES.sha256'), sums)
-console.log('Packaged ' + files.size + ' verified files, including ' + selection.length + ' shader files.')
+console.log('Packaged ' + files.size + ' verified files for Native.')

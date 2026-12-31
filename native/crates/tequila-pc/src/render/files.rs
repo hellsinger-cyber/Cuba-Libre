@@ -131,6 +131,12 @@ fn adaptive_idle_limit(base: u64, budget: Option<(u64, u64)>, kept: u64, beside:
     base + (room + above).saturating_sub(margin).min(EXTRA)
 }
 
+// At most one large heap step of additional idle reclamation per turn.
+// Whole entries may cross the target. A stricter DXGI or emergency limit wins.
+fn scene_idle_limit(most: u64, kept: u64, cap: Option<u64>) -> u64 {
+    cap.map_or(most, |c| most.min(c.max(kept.saturating_sub(32 << 20))))
+}
+
 fn kept_asked() -> Option<&'static str> {
     static ASKED: OnceLock<Option<String>> = OnceLock::new();
     ASKED.get_or_init(|| std::env::var("LARP_KEPT_MIPS_MB").ok()).as_deref()
@@ -319,6 +325,8 @@ struct Name {
 struct Stored {
     tex: Arc<Tex>,
     key: Key,
+    /// Set only after a complete, unshifted whole upload has passed its fence.
+    tail_ready: bool,
     /// Handles that have it, or are about to. With none it is kept since then ([`Store::kept`]).
     users: u32,
     since: u64,
@@ -335,6 +343,7 @@ struct Store {
     extra_peak: u64,
     extended: bool,
     idle_hits_while_extended: u64,
+    idle_zero_tail: u64,
     late_shared: u64,
     late_unplaced: u64,
     times: u64,
@@ -377,7 +386,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), key, tail_ready: false, users: 1, since: 0, bytes: 0 });
         Entered::New
     }
 
@@ -394,12 +403,22 @@ impl Store {
     }
 
     /// Lets go of those nobody has, but for so many bytes. How many went.
-    fn trim(&mut self, bytes: u64, mut retired: Option<&mut Vec<Arc<Tex>>>) -> u64 {
+    fn trim(&mut self, bytes: u64, retired: Option<&mut Vec<Arc<Tex>>>) -> u64 {
+        self.trim_bounded(bytes, retired, u64::MAX)
+    }
+
+    fn trim_bounded(&mut self, bytes: u64, mut retired: Option<&mut Vec<Arc<Tex>>>, limit: u64) -> u64 {
         let mut n = 0;
-        while self.kept_bytes > bytes
+        // A handle can leave before placement. Its idle entry then carries a
+        // zero charge even after the upload allocates memory. At zero allowance
+        // detach that tail as well. Jobs, views and in-flight lists keep their
+        // own references. A positive allowance retains the original LRU rule.
+        while n < limit && (self.kept_bytes > bytes || bytes == 0)
             && let Some((_, name)) = self.kept.pop_first()
         {
             if let Some(s) = self.named.remove(&name) {
+                debug_assert_eq!(s.users, 0);
+                self.idle_zero_tail += u64::from(self.kept_bytes == 0);
                 self.kept_bytes -= s.bytes;
                 if let Some(out) = retired.as_mut() {
                     out.push(s.tex);
@@ -472,6 +491,9 @@ struct Record {
     changed: u64,
     /// The first level of the last change.
     target: u32,
+    /// Only for a newly issued Whole range. Its SRV must not expose the
+    /// parent's extra mip, including when a heap move republishes the view.
+    tail_first: Option<u32>,
     /// The texture after every change that is complete, the name it has in the store, and whether nothing is missing in it.
     latest: Option<Arc<Tex>>,
     name: Option<Name>,
@@ -496,6 +518,16 @@ impl Record {
         self.loaded.is_none() && self.own.is_none()
     }
 
+    // Snapshot together with r.shown. No later handle lookup, since that
+    // could refer to a different request by the time the view is returned.
+    fn mip_demand(&self) -> Option<MipDemand> {
+        self.streamed().then_some(MipDemand {
+            target: self.target,
+            open: !self.changes.is_empty(),
+            flying: self.flying != 0,
+        })
+    }
+
     fn new(key: Key, layout: Option<Arc<Layout>>, kind: Kind) -> Record {
         Record {
             key,
@@ -507,6 +539,7 @@ impl Record {
             changes: VecDeque::new(),
             changed: 0,
             target: 0,
+            tail_first: None,
             latest: None,
             name: None,
             whole: false,
@@ -529,7 +562,7 @@ impl Record {
 
     /// Whether what a view with these words shows of `tex` is about to be replaced.
     fn coming(&self, words: Option<&[u32; 10]>, tex: &Tex) -> bool {
-        self.flying > 0 && (self.own.is_some() || finer(words, tex))
+        self.flying > 0 && (self.own.is_some() || words.map_or(0, |w| w[4]) < self.tail_first.unwrap_or(tex.held))
     }
 
     fn mips(&self) -> u32 {
@@ -700,9 +733,19 @@ enum Bytes {
 
 #[derive(Default)]
 struct Counts {
+    tail_checks: AtomicU64,
+    tail_ready: AtomicU64,
+    tail_shared: AtomicU64,
+    tail_published: AtomicU64,
+    tail_bytes: AtomicU64,
+    tail_miss: [AtomicU64; 6],
     /// Valid streamed views returned, including repeated use. One increment per view.
     view_mips: [AtomicU64; 4],
+    detail: MipDetail,
     retired_outside: AtomicU64,
+    scene_limits: AtomicU64,
+    scene_early_entries: AtomicU64,
+    scene_early_bytes: AtomicU64,
     sent_jobs: AtomicU64,
     last_short_views: AtomicU64,
     last_upgrades: AtomicU64,
@@ -750,6 +793,7 @@ pub(crate) struct Files {
     card: Arc<Card>,
     mip_mode: MipMode,
     share_uploads: bool,
+    share_tails: bool,
     books: Mutex<Books>,
     /// Reads whose bytes are not all there, by the address of their memory; how many.
     buffers: RwLock<BTreeMap<usize, Arc<Buffer>>>,
@@ -857,18 +901,73 @@ fn view_mip_bin(asked: u32, base: u32, first: u32) -> usize {
     }
 }
 
-fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, views: Option<&[AtomicU64; 4]>) -> Option<FileTexture> {
-    let view = FileTexture { words: tex.view(words)?, there: tex.there()? };
-    if let Some(views) = views {
-        let bin = view_mip_bin(words.map_or(0, |w| w[4]), tex.base, view.words[4]);
-        views[bin].fetch_add(1, Relaxed);
-    }
-    Some(view)
+// One additional increment only on the two legacy short-view paths. A
+// descriptor beginning at zero can mean "all that is there". A streamed
+// range whose requested first level is 3 already meets that request at 3.
+#[derive(Clone, Copy)]
+struct MipDemand {
+    target: u32,
+    open: bool,
+    flying: bool,
 }
 
-/// A view asks for finer levels than the texture has.
-fn finer(words: Option<&[u32; 10]>, tex: &Tex) -> bool {
-    words.map_or(0, |w| w[4]) < tex.held
+#[derive(Default)]
+struct MipDetail {
+    chosen: AtomicU64,
+    finer_ready: AtomicU64,
+    invalid_target: AtomicU64,
+    // One level short or at least two. State of this handle at lookup:
+    // no pending work, open change, sent for publication, or both.
+    gaps: [[AtomicU64; 4]; 2],
+}
+
+impl MipDetail {
+    #[inline]
+    fn short(&self, request: MipDemand, asked: u32, offered: u32, levels: u32) {
+        debug_assert!(offered > asked);
+        let wanted = asked.max(request.target);
+        let counter = if request.target >= levels {
+            &self.invalid_target
+        } else if offered == wanted {
+            &self.chosen
+        } else if offered < wanted {
+            &self.finer_ready
+        } else {
+            let state = usize::from(request.open) + 2 * usize::from(request.flying);
+            &self.gaps[usize::from(offered - wanted > 1)][state]
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+}
+
+impl std::fmt::Display for MipDetail {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "v33_mip_chosen={} v33_mip_finer_ready={} v33_mip_invalid_target={}",
+            self.chosen.load(Relaxed), self.finer_ready.load(Relaxed), self.invalid_target.load(Relaxed))?;
+        for (gap, row) in ["gap1", "gap2plus"].into_iter().zip(&self.gaps) {
+            for (state, count) in ["idle", "open", "flying", "both"].into_iter().zip(row) {
+                write!(out, " v33_mip_{gap}_{state}={}", count.load(Relaxed))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>, counts: &Counts, demand: Option<MipDemand>, tail: Option<u32>) -> Option<FileTexture> {
+    let adjusted = match tail {
+        Some(first) => tex.view_from(words, first)?,
+        None => tex.view(words)?,
+    };
+    let view = FileTexture { words: adjusted, there: tex.there()? };
+    if let Some(request) = demand {
+        let asked = words.map_or(0, |w| w[4]);
+        let bin = view_mip_bin(asked, tex.base, view.words[4]);
+        counts.view_mips[bin].fetch_add(1, Relaxed);
+        if bin >= 2 {
+            counts.detail.short(request, asked, tex.base.saturating_add(view.words[4]), tex.base.saturating_add(tex.levels));
+        }
+    }
+    Some(view)
 }
 
 impl Files {
@@ -884,6 +983,7 @@ impl Files {
             card: Card::new(device)?,
             mip_mode,
             share_uploads: super::dlss_inputs::says("TEQUILA_R21_UPLOADS"),
+            share_tails: super::dlss_inputs::says("CUBA_V30_TAIL"),
             books: Mutex::new(Books {
                 mips: StreamMips::default(), all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: Leaving::default(),
             }),
@@ -945,10 +1045,45 @@ impl Files {
     // ---- What the engine wants.
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-        let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
-        let found = name.and_then(|n| store.find(n, &r.key));
-        self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
-        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        let mut name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
+        let exact = name.and_then(|n| store.find(n, &r.key));
+        let mut found = exact.is_some();
+        let mut tex = exact.or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        // The engine replaces Whole handles rather than mutating them. Only
+        // this initial immutable range can borrow a live parent's exact tail.
+        // The Store reference is always charged to the physical name, even
+        // when cancelled before issue. Ordinary exact hits still come first.
+        if self.share_tails && !found && r.changed == 0 && r.kind == Kind::Whole
+            && !r.shifted && first > 0 && first < r.mips() && new == (first, r.mips())
+            && r.key[0] == 3 && r.key[7] & 0xffff == 1
+            && let (Some(n), Some(wanted)) = (name, tex.as_ref())
+        {
+            self.counts.tail_checks.fetch_add(1, Relaxed);
+            let parent = Name { first: first - 1, ..n };
+            if let Some(s) = store.named.get_mut(&parent)
+                && s.tail_ready && s.users > 0 && s.key == r.key && s.tex.held == parent.first
+            {
+                self.counts.tail_ready.fetch_add(1, Relaxed);
+                let cost = s.tex.tail_footprint(wanted);
+                if let Err(miss) = cost {
+                    use super::files_card::TailMiss::*;
+                    let reason = match miss {
+                        Failed => 0, Layout => 1, Busy => 2, NotPlaced => 3, UnknownSize => 4, WouldPinMore => 5,
+                    };
+                    self.counts.tail_miss[reason].fetch_add(1, Relaxed);
+                }
+                if let Ok(bytes) = cost {
+                    s.users += 1;
+                    tex = Some(s.tex.clone());
+                    name = Some(parent);
+                    found = true;
+                    r.tail_first = Some(first);
+                    self.counts.tail_shared.fetch_add(1, Relaxed);
+                    self.counts.tail_bytes.fetch_add(bytes, Relaxed);
+                }
+            }
+        }
+        self.counts.found.fetch_add(u64::from(found), Relaxed);
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -961,7 +1096,7 @@ impl Files {
             done: BTreeSet::new(),
             uploads: Vec::new(),
             name,
-            found: found.is_some(),
+            found,
             since: None,
         });
     }
@@ -1383,13 +1518,25 @@ impl Files {
                     by.push(handle);
                 }
             }
-            let Books { all, mips, .. } = &mut *books;
+            let Books { all, mips, store, .. } = &mut *books;
             record(all, handle).map_or(Vec::new(), |r| {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
                 if let Some(t) = tex {
                     if r.streamed() {
-                        mips.published(r.shown.as_ref().map(|old| old.held), t.held, reused);
+                        if self.share_tails && !reused && r.whole && r.kind == Kind::Whole
+                            && !r.shifted && !r.cpu_read && r.changed == 1
+                            && let Some(n) = r.name
+                            && let Some(s) = store.named.get_mut(&n)
+                            && Arc::ptr_eq(&s.tex, t)
+                        {
+                            s.tail_ready = true;
+                        }
+                        // A request can be cancelled before the copy queue publishes it.
+                        if reused && r.tail_first.is_some() {
+                            self.counts.tail_published.fetch_add(1, Relaxed);
+                        }
+                        mips.published(r.shown.as_ref().map(|old| old.held), r.tail_first.unwrap_or(t.held), reused);
                     }
                     r.shown = Some(t.clone());
                 }
@@ -1413,9 +1560,13 @@ impl Files {
         crate::engine::placement::waited_for();
         let mut worker = Worker::default();
         let mut retired = Vec::new();
+        let mut middle: Option<Instant> = None;
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
-                self.trim(&mut retired);
+                middle = self.trim(&mut retired).then(Instant::now);
+            } else if middle.is_some_and(|t| t.elapsed() >= Duration::from_millis(125)) {
+                middle = None;
+                self.trim_early(&mut retired);
             }
             worker.wait(&self.card);
         }
@@ -1498,8 +1649,29 @@ impl Files {
         }
     }
 
+    // During sustained demotion the regular pass already retains zero.
+    // Spread an idle backlog across worker turns without a new wakeup,
+    // a driver poll, or waiting on the handle lock. Keep the newest tail.
+    fn trim_early(&self, retired: &mut Vec<Arc<Tex>>) {
+        debug_assert!(retired.is_empty());
+        if !super::governor::hint().mid_trim { return; }
+        let Ok(mut books) = self.books.try_lock() else { return };
+        let kept = books.store.kept_bytes;
+        if kept < 16 << 20 { return; }
+        let target = kept.saturating_sub(16 << 20).max(4 << 20);
+        let gone = books.store.trim_bounded(target, Some(&mut *retired), 64);
+        let bytes = kept - books.store.kept_bytes;
+        drop(books);
+        retired.clear();
+        self.counts.trimmed.fetch_add(gone, Relaxed);
+        self.counts.retired_outside.fetch_add(gone, Relaxed);
+        self.counts.scene_early_entries.fetch_add(gone, Relaxed);
+        self.counts.scene_early_bytes.fetch_add(bytes, Relaxed);
+    }
+
     /// Textures nobody shows go when the card has no room for them.
-    fn trim(&self, retired: &mut Vec<Arc<Tex>>) {
+    /// Whether a bounded mid-turn cleanup is eligible.
+    fn trim(&self, retired: &mut Vec<Arc<Tex>>) -> bool {
         debug_assert!(retired.is_empty());
         let budget = self.card.budget();
         let (_, spare) = self.card.memory();
@@ -1513,10 +1685,20 @@ impl Files {
         }
         static MORE: OnceLock<bool> = OnceLock::new();
         let asked = kept_asked();
-        let base = kept_most(budget, spare, kept, beside, asked);
-        let allow = asked.is_none() && *MORE.get_or_init(|| super::dlss_inputs::says("TEQUILA_R15_MIPS"))
+        // WDDM only affects the already idle LRU. Do not feed another
+        // reserve into the game, change visible textures or evict twice.
+        let hint = super::governor::hint();
+        let base = if hint.urgent { 0 } else { kept_most(budget, spare, kept, beside, asked) };
+        // While recovering, keep the ordinary idle allowance. Suppress only
+        // its speculative extension, without touching requested mip levels.
+        let allow = !hint.pressure && !hint.idle_guard && asked.is_none() && *MORE.get_or_init(|| super::dlss_inputs::says("TEQUILA_R15_MIPS"))
             && !super::card::short() && !super::card::tight() && super::frames::world_drawn();
-        let most = adaptive_idle_limit(base, budget, kept, beside, allow);
+        let prior = adaptive_idle_limit(base, budget, kept, beside, allow);
+        let automatic = asked.is_none() && budget.is_some() && self.mip_mode != MipMode::Original;
+        let most = scene_idle_limit(prior, kept, if automatic { hint.scene_cap } else { None });
+        if most < prior && kept > most {
+            self.counts.scene_limits.fetch_add(1, Relaxed);
+        }
         let store = &mut books.store;
         let gone = store.trim(most, (self.mip_mode != MipMode::Original).then_some(&mut *retired));
         store.extended = most > base;
@@ -1529,6 +1711,7 @@ impl Files {
             retired.clear();
         }
         self.counts.trimmed.fetch_add(gone, Relaxed);
+        automatic && hint.mid_trim
     }
 
     // ---- Views.
@@ -1555,18 +1738,18 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming, written, streamed) = {
+        let (tex, coming, written, demand, tail) = {
             let mut books = self.books();
             match books.get(handle) {
                 Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there), r.streamed()),
+                    Some(t) => (t.clone(), r.coming(words, t), r.own.as_ref().map_or(0, |p| p.there), r.mip_demand(), r.tail_first),
                     None if r.flying > 0 => return Seen::Coming,
                     None => return Seen::Nothing,
                 },
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words, streamed.then_some(&self.counts.view_mips)), coming, written }
+        Seen::Here { what: shown(&tex, words, &self.counts, demand, tail), coming, written }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1579,7 +1762,7 @@ impl Files {
                     let (writes, left) = ([p.asked, p.read, p.there], p.left);
                     format!(", the title's own at {:#x} (writes told of, read, shown: {writes:?}, left: {left})", p.address)
                 });
-                let shown = r.shown.as_ref().map(|t| t.held);
+                let shown = r.shown.as_ref().map(|t| r.tail_first.unwrap_or(t.held));
                 let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
                 format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
             })
@@ -1601,12 +1784,12 @@ impl Files {
             let _now = self.card.hurry(handle);
             self.wait(limit, ready);
         }
-        let (tex, streamed) = {
+        let (tex, demand, tail) = {
             let mut books = self.books();
             let r = books.get(handle)?;
-            (r.shown.clone()?, r.streamed())
+            (r.shown.clone()?, r.mip_demand(), r.tail_first)
         };
-        shown(&tex, words, streamed.then_some(&self.counts.view_mips))
+        shown(&tex, words, &self.counts, demand, tail)
     }
 
     /// While somebody keeps this, nothing of the handle's is held for a later frame ([`Card::hurry`]).
@@ -1669,11 +1852,11 @@ impl Files {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (there, slots, flying, open, kept, kept_bytes, plain, peak, hits, m, late, unplaced) = {
+        let (there, slots, flying, open, kept, kept_bytes, plain, peak, hits, m, late, unplaced, zero_tail) = {
             let b = self.books();
             let all = b.all.iter().filter_map(|(_, r)| r.as_ref());
             let (there, slots, flying, open) = all.fold((0, 0, 0, 0), |(t, s, f, o), r| (t + 1, s + r.slots.len(), f + r.flying, o + r.changes.len()));
-            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.extra_peak >> 20, b.store.idle_hits_while_extended, b.mips, b.store.late_shared, b.store.late_unplaced)
+            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.extra_peak >> 20, b.store.idle_hits_while_extended, b.mips, b.store.late_shared, b.store.late_unplaced, b.store.idle_zero_tail)
         };
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
         let shown = n(&c.shown).max(1);
@@ -1684,7 +1867,8 @@ impl Files {
              forgotten; {}{}; R15 idle_extra_peak_mib={peak} idle_hits_while_extended={hits}; \
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
-             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}",
+             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={} \
+             v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={} v31_tail_failed={} v31_tail_layout={} v31_tail_busy={} v31_tail_unplaced={} v31_tail_unknown={} v31_tail_larger={}; {}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1719,6 +1903,10 @@ impl Files {
             m.requested_same, m.first_top, m.first_lower, m.coarser, m.same, m.finer, m.back_to_top, m.reused, m.reused_lower,
             n(&c.view_mips[0]), n(&c.view_mips[1]), n(&c.view_mips[2]), n(&c.view_mips[3]),
             n(&c.retired_outside), n(&c.demand_frames), u8::from(self.share_uploads),
+            n(&c.scene_limits), n(&c.scene_early_entries), n(&c.scene_early_bytes),
+            u8::from(self.share_tails), n(&c.tail_checks), n(&c.tail_ready), n(&c.tail_shared), n(&c.tail_bytes), n(&c.tail_published),
+            n(&c.tail_miss[0]), n(&c.tail_miss[1]), n(&c.tail_miss[2]), n(&c.tail_miss[3]), n(&c.tail_miss[4]), n(&c.tail_miss[5]),
+            c.detail,
         )
     }
 }
@@ -1967,3 +2155,65 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[test]
+fn v26_idle_step_never_relaxes_dxgi_or_emergency_limits() {
+    let mib = 1u64 << 20;
+    assert_eq!(scene_idle_limit(256*mib, 200*mib, None), 256*mib);
+    assert_eq!(scene_idle_limit(256*mib, 200*mib, Some(128*mib)), 168*mib);
+    assert_eq!(scene_idle_limit(256*mib, 144*mib, Some(128*mib)), 128*mib);
+    assert_eq!(scene_idle_limit(256*mib, 10*mib, Some(64*mib)), 64*mib);
+    assert_eq!(scene_idle_limit(40*mib, 200*mib, Some(64*mib)), 40*mib);
+    assert_eq!(scene_idle_limit(0, 256*mib, Some(64*mib)), 0);
+}
+
+#[test]
+fn v26_bounded_release_preserves_active_and_newer_textures() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let card = Card::new(&gpu.device).unwrap();
+    let mut store = Store::default();
+    let mut retired = Vec::new();
+    let mut refs = Vec::new();
+    for index in 0..4 {
+        let key = tiles::tests::described(3, 512, 256, 1, 10, 98);
+        let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 2);
+        let name = Name { path: 7, index, first: 2 };
+        assert!(matches!(store.enter(name, key, &tex, false), Entered::New));
+        let placed = tex.there().unwrap();
+        if index != 1 { store.leave(name, &tex); }
+        refs.push((name, tex, placed));
+    }
+    assert!(store.kept_bytes > 1);
+    assert_eq!(store.trim_bounded(1, Some(&mut retired), 2), 2);
+    assert_eq!(retired.len(), 2);
+    assert!(Arc::ptr_eq(&retired[0], &refs[0].1) && Arc::ptr_eq(&retired[1], &refs[2].1));
+    assert!(store.named.contains_key(&refs[1].0) && store.named.contains_key(&refs[3].0));
+    retired.clear();
+    assert!(Arc::ptr_eq(&refs[0].2, &refs[0].1.there().unwrap()));
+    assert_eq!(store.trim(0, None), 1);
+    assert_eq!(store.named.len(), 1);
+    assert!(store.named.contains_key(&refs[1].0));
+}
+
+#[test]
+fn v24_zero_allowance_detaches_only_unclaimed_late_placements() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let card = Card::new(&gpu.device).unwrap();
+    let key = tiles::tests::described(3, 512, 256, 1, 10, 98);
+    let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 2);
+    let name = Name { path: 7, index: 8, first: 2 };
+    let mut store = Store::default();
+    assert!(matches!(store.enter(name, key, &tex, false), Entered::New));
+    let mut retired = Vec::new();
+    assert_eq!(store.trim(0, Some(&mut retired)), 0);
+    store.leave(name, &tex);
+    assert_eq!(store.kept_bytes, 0);
+    let placed = tex.there().unwrap();
+    assert!(tex.bytes() > 0);
+    assert_eq!(store.trim(1, Some(&mut retired)), 0);
+    assert_eq!(store.trim(0, Some(&mut retired)), 1);
+    assert_eq!(store.idle_zero_tail, 1);
+    assert!(store.kept.is_empty() && store.named.is_empty());
+    retired.clear();
+    assert!(Arc::ptr_eq(&placed, &tex.there().unwrap()));
+}

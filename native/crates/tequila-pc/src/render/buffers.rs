@@ -102,6 +102,7 @@ pub(crate) struct Buffers {
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
     moved: Box<dyn Fn(u64, u64) + Send + Sync>,
+    noise: super::long_noise::Noise,
     counts: Counts,
     whys: Mutex<HashMap<String, u64>>,
 }
@@ -139,7 +140,8 @@ fn readable(address: u64, len: u64) -> bool {
 
 impl Buffers {
     pub(crate) fn new(space: Arc<Space>, constants: Box<dyn Fn(usize) + Send + Sync>, moved: Box<dyn Fn(u64, u64) + Send + Sync>) -> Buffers {
-        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, counts: Counts::default(), whys: Mutex::default() }
+        let noise = super::long_noise::Noise::new(super::dlss_inputs::says("LARP_LONG_NOISE"));
+        Buffers { space, books: Mutex::default(), in_place: Mutex::default(), constants, moved, noise, counts: Counts::default(), whys: Mutex::default() }
     }
 
     fn in_place(&self) -> MutexGuard<'_, HashMap<usize, (u64, u64)>> {
@@ -299,8 +301,15 @@ impl Buffers {
         if self.space.in_arena(s.address) {
             // The lock says what was written only of a buffer that was handed out from its first byte; of anything else all is sent.
             let whole = !s.texture() && self.space.pointer(s.address) == Some(from as *mut u8);
-            // SAFETY: the caller's.
-            let part = whole.then(|| s.written_part(unsafe { get::<[u64; 2]>(lock + 0x20) })).flatten().filter(|_| parts_only());
+            let part = whole.then(|| {
+                // SAFETY: the non-texture write lock is open at byte zero of this arena buffer.
+                let range = unsafe { get::<[u64; 2]>(lock + 0x20) };
+                if s.len == super::long_noise::BLOCK {
+                    // SAFETY: only complete writes of this buffer are examined.
+                    unsafe { self.noise.apply(from, object, s.len, range) };
+                }
+                s.written_part(range)
+            }).flatten().filter(|_| parts_only());
             let (at, len) = part.unwrap_or((0, s.len));
             self.space.in_place(s.address + at, len);
             return;
@@ -319,7 +328,12 @@ impl Buffers {
             return;
         }
         // SAFETY: the caller's: what was written, if the engine says it (from the first byte of the whole).
-        let part = s.written_part(unsafe { get::<[u64; 2]>(lock + 0x20) });
+        let range = unsafe { get::<[u64; 2]>(lock + 0x20) };
+        if s.len == super::long_noise::BLOCK {
+            // SAFETY: same open non-texture lock as the upload below. Ignore partial ranges.
+            unsafe { self.noise.apply(from, object, s.len, range) };
+        }
+        let part = s.written_part(range);
         let inside = s.flags & INSIDE != 0;
         let (at, len) = part.unwrap_or((0, s.len));
         self.counts.unlocks.fetch_add(1, Relaxed);
@@ -430,7 +444,7 @@ impl Buffers {
             n(&c.bytes) >> 20,
             n(&c.microseconds) as f64 / 1000.0,
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
-        ) + &rings::line()
+        ) + &rings::line() + &self.noise.line()
     }
 }
 

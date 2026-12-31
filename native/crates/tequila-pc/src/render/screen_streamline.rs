@@ -17,7 +17,7 @@
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use super::super::dlss_inputs::says;
-use super::super::generate::{Generator, Inputs, MOST, View};
+use super::super::generate::{EyePlane, Generator, Inputs, MOST, View};
 use super::super::streamline::{Constants, Extent, Recovery, Tag, Tags};
 use super::generated::copy_all;
 use super::*;
@@ -141,6 +141,14 @@ impl Flow {
             }
             None => Does::Makes,
         }
+    }
+
+    /// With two clean frames required after missing inputs, the first is
+    /// already a real-only present. Its HUD-free copy cannot be used: the
+    /// second guard frame and first generated frame both start with reset.
+    /// Keep the last warm-up tag and the normal display/Frame Warp path.
+    fn awaiting_pair(&self, does: Does) -> bool {
+        does == Does::Alone(Why::Waits) && self.waits != 0
     }
 
     /// A present is over, and Streamline `refused` something of it or not. True: it does so all the time.
@@ -357,7 +365,7 @@ impl Through {
         let picture = &laid.under;
         let mut back = Back::Shown;
         let warping = warp::wanted();
-        let reset = inputs.said.reset || turn.earlier.is_none();
+        let reset = inputs.said.reset || turn.earlier.as_ref().is_none_or(|old| EyePlane::of(old).behind(view));
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
         let own = if !warping {
@@ -375,7 +383,7 @@ impl Through {
             warp.before_generated(device, list, turned, inputs, view, reset, apart, keeps)
         });
         let picture = Part { texture: own.as_ref().unwrap_or(picture.texture), format: picture.format, bright: picture.bright };
-        if turn.does == Does::Alone(Why::Waits) && !streamline::ready_for_tags() {
+        if self.flow.awaiting_pair(turn.does) || (turn.does == Does::Alone(Why::Waits) && !streamline::ready_for_tags()) {
             keeps.push(Box::new((inputs.copies.clone(), own.clone())));
             return (own, back);
         }
@@ -614,6 +622,27 @@ mod tests {
             (Seen { numbered: false, ..WHOLE }, Why::NoNumber),
         ] {
             assert_eq!(does(seen), Does::Alone(why));
+        }
+    }
+
+    #[test]
+    fn v20_streamline_preserves_ordinary_frames_and_last_warmup_after_missing_inputs() {
+        let mut flow = Flow::default();
+        for _ in 0..3 {
+            let gap = flow.decides(Seen { whole: false, ..WHOLE });
+            assert_eq!(gap, Does::Alone(Why::Nothing));
+            assert!(!flow.awaiting_pair(gap));
+            let first = flow.decides(WHOLE);
+            assert_eq!(first, Does::Alone(Why::Waits));
+            assert!(flow.awaiting_pair(first));
+        }
+        let last = flow.decides(WHOLE);
+        assert_eq!(last, Does::Alone(Why::Waits));
+        assert!(!flow.awaiting_pair(last));
+        for _ in 0..60 {
+            let normal = flow.decides(WHOLE);
+            assert_eq!(normal, Does::Makes);
+            assert!(!flow.awaiting_pair(normal));
         }
     }
 

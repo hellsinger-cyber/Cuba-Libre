@@ -1,6 +1,6 @@
 # Third-party notices
 
-Cuba Libre v1.0.0 is a community fork of Tequila Private R21, based on the work credited in [ATTRIBUTION.md](ATTRIBUTION.md). The project source uses [GPL-3.0-or-later](LICENSE). Keep this notice and the original credits with the distribution. Individual dependencies have separate terms.
+Cuba Libre is a community fork of Tequila Private R21, based on the work credited in [ATTRIBUTION.md](ATTRIBUTION.md). The project source uses [GPL-3.0-or-later](LICENSE). Keep this notice and the original credits with the distribution. Individual dependencies have separate terms.
 
 ## Windows package
 

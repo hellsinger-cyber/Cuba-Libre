@@ -84,7 +84,41 @@ pub(crate) fn held_until_start(key: &str) -> Option<&'static str> {
     if key == "async_compute_enabled" { held::async_waits() } else { None }
 }
 
+/// Effective levels passed to the engine, after overrides and safety limits.
+/// A quality of 0 means Low. Only dynamic and particles are on/off switches.
+/// This samples settings, not GPU work or the number of active passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ShadowLevels {
+    rt_sun: Option<i32>,
+    rt_local: Option<i32>,
+    sun: Option<i32>,
+    local: Option<i32>,
+    soft: Option<i32>,
+    dynamic: Option<bool>,
+    particles: Option<bool>,
+}
+
+impl ShadowLevels {
+    fn observe(&mut self, key: &str, value: f64) {
+        match key {
+            "rt_directional_shadows" => self.rt_sun = Some(value as i32),
+            "rt_local_shadows" => self.rt_local = Some(value as i32),
+            "directional_shadow_quality" => self.sun = Some(value as i32),
+            "local_shadow_quality" => self.local = Some(value as i32),
+            "shadow_soft_shadows" => self.soft = Some(value as i32),
+            "rt_dynamic_shadows" => self.dynamic = Some(value != 0.0),
+            "shadow_particle_shadows" => self.particles = Some(value != 0.0),
+            _ => {}
+        }
+    }
+
+    fn changed_from(self, previous: Self) -> Option<Self> {
+        (self != previous).then_some(self)
+    }
+}
+
 struct State {
+    shadows: ShadowLevels,
     path: PathBuf,
     /// Why nothing of what stands in the file counts.
     unread: Option<String>,
@@ -383,7 +417,7 @@ pub fn load(path: PathBuf) {
     crate::session::settings(&path, &now, &later, opts.len());
     opts.iter().for_each(tell);
     crate::render::generate::at_start();
-    *state() = Some(State { path, unread, turned_off, opts, output: None, changed: Vec::new() });
+    *state() = Some(State { path, unread, turned_off, opts, output: None, shadows: ShadowLevels::default(), changed: Vec::new() });
 }
 
 /// The player's own folder: where the settings are, and beside them the saves. (Tequila has no other one: `LARP_DATA_DIR`, which its launcher names,
@@ -445,7 +479,7 @@ fn tell(o: &Opt) {
         Target::HudPlacement => crate::render::laid::set_radar_at_edge(value == Some(1.0)),
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
-        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
+        Target::SharperTextures => engine::finer::want(value.map(|v| v == 1.0)),
         Target::NrPasses => crate::render::neural::ask_passes(value.unwrap_or(1.0) as u32),
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
@@ -470,7 +504,7 @@ fn tell(o: &Opt) {
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => crate::render::samplers::set_bias(value),
         Target::Upscaler => crate::render::upscaler::ask(value.map(|v| v as u32)),
-        Target::UpscalerScale => crate::render::upscaler::ask_part(value),
+        Target::UpscalerScale => crate::render::upscaler::ask_part(value, o.env.is_none()),
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
@@ -827,6 +861,7 @@ fn tell_distance(opts: &[Opt], scale: Option<f64>) {
 /// `block` is a block of the engine's settings, and nobody else is at it.
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
+    let mut shadows = ShadowLevels::default();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
@@ -839,9 +874,12 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             }
             let own = *o.own.get_or_insert(was);
             let now = counts(o.def.key, o.value(), own).or_else(|| at_distance(o.def.key, own, scale?));
+            shadows.observe(o.def.key, now.unwrap_or(was));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
-                ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
+                if first {
+                    ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
+                }
             }
         }
         tell_distance(&s.opts, scale);
@@ -852,9 +890,12 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
             let (w, h) = *s.output.get_or_insert_with(|| chosen.unwrap_or_else(|| shape::listed((w, h))));
             block.takes(o.def.target, size(w, h));
             interface(block, (w, h));
-            ours.push(format!("the picture is {w}x{h}"));
+            if first {
+                ours.push(format!("the picture is {w}x{h}"));
+            }
         }
     }
+    s.shadows = shadows;
     first.then(|| ours.join(", "))
 }
 
@@ -894,11 +935,24 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
     let told = state().as_mut().map(|s| {
         let given = s.opts.iter().any(|o| o.def.at_launch() && o.value().is_some());
+        let previous = s.shadows;
         // SAFETY: the engine's settings, which it is about to copy.
         let said = unsafe { applying(s, Block(block)) };
-        (said, s.output.filter(|_| !given))
+        (said, s.output.filter(|_| !given), s.shadows.changed_from(previous))
     });
-    if let Some((Some(said), output)) = told {
+    if let Some((_, _, Some(sh))) = &told {
+        tracing::info!(
+            v37_rt_sun = sh.rt_sun,
+            v37_rt_local = sh.rt_local,
+            v37_sun = sh.sun,
+            v37_local = sh.local,
+            v37_soft = sh.soft,
+            v37_rt_dynamic = sh.dynamic,
+            v37_particles = sh.particles,
+            "settings: v37_shadows"
+        );
+    }
+    if let Some((Some(said), output, _)) = told {
         tracing::info!("settings: the engine's first ones: {said}");
         // (A size it kept itself is not known before.)
         if let (Some((w, h)), Some(&base)) = (output, BASE.get()) {
@@ -1141,11 +1195,51 @@ mod tests {
     }
 
     #[test]
+    fn v37_shadow_delta_keeps_low_distinct_from_unknown() {
+        let mut sh = ShadowLevels::default();
+        sh.observe("rt_directional_shadows", 0.0);
+        assert_eq!(sh.changed_from(ShadowLevels::default()), Some(sh));
+        assert_eq!(sh.rt_sun, Some(0));
+        assert_eq!(sh.rt_local, None);
+        let before = sh;
+        sh.observe("frame_rate", 60.0);
+        sh.observe("rt_directional_shadows", 0.0);
+        assert_eq!(sh.changed_from(before), None);
+        sh.observe("shadow_particle_shadows", 0.0);
+        assert_eq!(sh.changed_from(before).unwrap().particles, Some(false));
+    }
+
+    #[test]
+    fn v37_shadow_levels_match_engine_block_after_safety_rules() {
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let b = Block(bytes.as_mut_ptr());
+        let mut s = State {
+            path: PathBuf::new(), unread: None, turned_off: None,
+            opts: opts("rt_directional_shadows = ultra\nrt_local_shadows = high\nlocal_shadow_quality = high\n"),
+            output: Some((1920, 1080)), shadows: ShadowLevels::default(), changed: Vec::new(),
+        };
+        // SAFETY: all targets belong to this exclusively owned test block.
+        unsafe {
+            b.takes(setting("rt_local_shadows").target, 1.0);
+            b.takes(setting("shadow_particle_shadows").target, 1.0);
+            assert!(applying(&mut s, b).is_none());
+            let get = |key| b.has(setting(key).target).unwrap();
+            assert_eq!(s.shadows.rt_sun, Some(get("rt_directional_shadows") as i32));
+            assert_eq!(s.shadows.rt_local, Some(get("rt_local_shadows") as i32));
+            assert_eq!(s.shadows.sun, Some(get("directional_shadow_quality") as i32));
+            assert_eq!(s.shadows.local, Some(get("local_shadow_quality") as i32));
+            assert_eq!(s.shadows.soft, Some(get("shadow_soft_shadows") as i32));
+            assert_eq!(s.shadows.dynamic, Some(get("rt_dynamic_shadows") != 0.0));
+            assert_eq!(s.shadows.particles, Some(get("shadow_particle_shadows") != 0.0));
+        }
+    }
+
+    #[test]
     fn native_picture_controls_round_trip_through_settings_ini() {
         let text = file::default_text();
         for (key, default) in [
             ("color_temperature", "0%"), ("darkening_strength", "custom"), ("nr_passes", "1"),
-            ("nr_color_tone", "100%"), ("sharper_textures", "off"),
+            ("nr_color_tone", "100%"), ("sharper_textures", "auto"),
         ] {
             let def = setting(key);
             assert!(text.contains(&format!("{key} = default")));
@@ -1191,7 +1285,7 @@ mod tests {
                 assert_eq!(crate::render::refresh::interval(), interval);
             }
         }
-        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: None, changed: vec!["sync_interval", "scaling_mode"] };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: None, shadows: ShadowLevels::default(), changed: vec!["sync_interval", "scaling_mode"] };
         // SAFETY: the test owns the block.
         unsafe {
             changing(&mut s, block);
@@ -1227,7 +1321,7 @@ mod tests {
         for key in ["depth_of_field", "vignette", "dark_edges", "heat_haze", "frame_rate"] {
             assert!(opt(&mut all, key).select(Some(0)));
         }
-        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: Some((1920, 1080)), changed: vec!["frame_rate"] };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: all, output: Some((1920, 1080)), shadows: ShadowLevels::default(), changed: vec!["frame_rate"] };
         let mut bytes = vec![0u8; BLOCK_SIZE];
         let block = Block(bytes.as_mut_ptr());
         // SAFETY: the test owns the whole settings block.
@@ -1249,7 +1343,7 @@ mod tests {
         let initial = "global_illumination_quality = medium\n";
         std::fs::write(&path, initial).unwrap();
         let before = state().replace(State {
-            path: path.clone(), unread: None, turned_off: None, opts: opts(initial), output: Some((1920, 1080)), changed: Vec::new(),
+            path: path.clone(), unread: None, turned_off: None, opts: opts(initial), output: Some((1920, 1080)), shadows: ShadowLevels::default(), changed: Vec::new(),
         });
         let high = named(key, "high").unwrap();
         choose(key, high).unwrap();
@@ -1383,6 +1477,15 @@ mod tests {
         let mut want: Vec<&str> = vec![];
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
+    }
+
+    #[test]
+    fn v36_quality_plus_ini_and_sharpening_are_independent() {
+        let mut all = opts("[picture]\nupscaler = dlss\nupscaler_mode = quality+\nupscaler_sharpening = 0.3\nframe_generator = xess\nframe_generation = 2x\n");
+        assert_eq!(opt(&mut all, "upscaler_mode").value(), Some(0.71));
+        assert_eq!(opt(&mut all, "upscaler_sharpening").value(), Some(0.3));
+        assert_eq!(opt(&mut all, "frame_generation").value(), Some(1.0));
+        assert_eq!(opt(&mut all, "frame_generator").value(), Some(3.0));
     }
 
     /// One file for both ways to run the game: what this program does not know stays as it is, and so does the size of the picture.
@@ -1544,7 +1647,7 @@ mod tests {
                 b.put(0x638, Kind::Bool, 0.0);
             };
             fill();
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, changed: Vec::new() };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\ngrass_lod = default\n"), output: None, shadows: ShadowLevels::default(), changed: Vec::new() };
             opt(&mut s.opts, "draw_scale").env = Some(0.5);
             let said = applying(&mut s, b).unwrap();
             assert!(said.contains("frame_rate = 60 (it had 30)") && said.contains("the picture is 1920x1080"), "{said}");
@@ -1562,7 +1665,7 @@ mod tests {
             near(b.get(lod.0, lod.1), 0.5);
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
             // As large as the interface's picture: it needs none.
-            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new() };
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, shadows: ShadowLevels::default(), changed: Vec::new() };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
@@ -1598,7 +1701,7 @@ mod tests {
         put("frame_rate", 30.0);
         put("lod_scale", 1.0);
         put("small_cull_threshold", 1.0);
-        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), changed: Vec::new() };
+        let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts("frame_rate = 60\n"), output: Some((2560, 1440)), shadows: ShadowLevels::default(), changed: Vec::new() };
         // SAFETY: as above.
         let turn = |s: &mut State| unsafe { changing(s, block) };
         // (What the engine had by itself is known from its first settings.)

@@ -1,10 +1,8 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP, scratch};
 use super::super::records;
 use super::*;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
-const BENCH: u64 = 32 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -16,6 +14,8 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    ticket: scratch::Ticket,
+    splits: scratch::SplitHistory,
 }
 
 /// A structure the engine wants built.
@@ -27,6 +27,7 @@ struct Job {
     /// The engine's buffer that takes the size it can be made smaller to (0: none).
     size_to: usize,
     of_file: bool,
+    record: usize,
 }
 
 /// One of our programs, with what it reads and writes.
@@ -52,6 +53,7 @@ struct Taken {
 struct Batch {
     /// Its builds may run apart ([`Recorder::goes_apart`]): all they read is on the bench.
     apart: bool,
+    small_first: bool,
     taken: Vec<Taken>,
     unpacking: Vec<Run>,
     last_unpack: [Option<(usize, u64)>; 2],
@@ -64,9 +66,19 @@ struct Batch {
     // R15: only producers displaced from the address hints above. Each entry
     // is an index and a byte count. Zero bytes denotes an empty slot.
     keep_displaced: bool,
-    displaced: [[(u32, u32); 32]; 2],
+    // v1.8: a second way for collisions. Only immutable unpacking indices
+    // survive here, never a GPU address or a reference to another batch.
+    spare: bool,
+    // v2.5 adds a bounded victim slot. The third index is looked up only after
+    // both previous candidates miss. All three are local to this batch.
+    displaced: [[[(u32, u32); 3]; 32]; 2],
+    third: bool,
+    third_unpacks: u64,
+    third_bytes: u64,
     recovered: u64,
     recovered_bytes: u64,
+    spare_unpacks: u64,
+    spare_bytes: u64,
     corner_prefixes: bool,
     prefix_unpacks: u64,
     prefix_bytes: u64,
@@ -101,7 +113,29 @@ fn corner_prefixes() -> bool {
     *ON.get_or_init(|| keep_displaced() && super::super::dlss_inputs::says("TEQUILA_R17_DXR_PREFIX"))
 }
 
+fn spare_unpacks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = keep_displaced() && super::super::dlss_inputs::says("CUBA_V18_DXR_REUSE");
+        tracing::info!("Cuba Libre 1.8: second DXR geometry slot within a batch = {on} (CUBA_V18_DXR_REUSE)");
+        on
+    })
+}
+
+fn third_unpack_slot() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| spare_unpacks() && std::env::var("CUBA_V25_DXR_REUSE").map_or(true, |s| s.trim() != "0"))
+}
+
 impl Batch {
+    fn take_finished(&mut self) -> Self {
+        let next = Self {
+            apart: self.apart, extended: self.extended, keep_displaced: self.keep_displaced,
+            spare: self.spare, third: self.third, corner_prefixes: self.corner_prefixes, ..Default::default()
+        };
+        std::mem::replace(self, next)
+    }
+
     fn bucket(from: u64) -> usize {
         // A hint only: never let a collision decide equality.
         (from.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize
@@ -124,7 +158,12 @@ impl Batch {
                 && let (Ok(n), Ok(bytes)) = (u32::try_from(i), u32::try_from(len))
             {
                 let p = &self.unpacking[i];
-                self.displaced[slot][Self::displaced_bucket(p.from[0], &p.words)] = (n, bytes);
+                let ways = &mut self.displaced[slot][Self::displaced_bucket(p.from[0], &p.words)];
+                if self.spare {
+                    if self.third { ways[2] = ways[1]; }
+                    ways[1] = ways[0];
+                }
+                ways[0] = (n, bytes);
             }
             self.older[slot][key] = (old, size);
         }
@@ -143,21 +182,47 @@ impl Batch {
             return Some(to);
         }
         if !self.extended { return None; }
-        let older = self.older[slot][Self::bucket(from)];
+        let key = Self::bucket(from);
+        let older = self.older[slot][key];
         if let Some(to) = matching(older) {
+            // Remove before promotion. Otherwise remember can demote this
+            // same producer into a slot needed by an unrelated geometry.
+            if self.spare {
+                self.older[slot][key] = (0, 0);
+            }
             self.remember(slot, older.0, bytes);
             self.nonadjacent += 1;
             self.nonadjacent_bytes += bytes;
             return Some(to);
         }
         if !self.keep_displaced { return None; }
-        let (index, size) = self.displaced[slot][Self::displaced_bucket(from, words)];
-        let to = matching((index as usize, u64::from(size)))?;
-        // Promote after checking the original Run. Its output is immutable
-        // until finish replaces this entire Batch, including both hint tables.
+        let ways = &mut self.displaced[slot][Self::displaced_bucket(from, words)];
+        let [(first, a), (second, b), (third, c)] = *ways;
+        // Full producer equality is mandatory even on a double hash hit.
+        // Remove the hit first: remember may need this same bucket again.
+        let (index, to) = if let Some(to) = matching((first as usize, u64::from(a))) {
+            if self.spare {
+                *ways = [ways[1], ways[2], (0, 0)];
+            }
+            self.recovered += 1;
+            self.recovered_bytes += bytes;
+            (first, to)
+        } else if self.spare && let Some(to) = matching((second as usize, u64::from(b))) {
+            ways[1] = ways[2];
+            ways[2] = (0, 0);
+            self.spare_unpacks += 1;
+            self.spare_bytes += bytes;
+            (second, to)
+        } else if self.third && self.spare && c != 0 {
+            let to = matching((third as usize, u64::from(c)))?;
+            ways[2] = (0, 0);
+            self.third_unpacks += 1;
+            self.third_bytes += bytes;
+            (third, to)
+        } else {
+            return None;
+        };
         self.remember(slot, index as usize, bytes);
-        self.recovered += 1;
-        self.recovered_bytes += bytes;
         Some(to)
     }
 
@@ -290,6 +355,109 @@ fn r15_displaced_unpacks_require_exact_inputs_even_when_both_hashes_collide() {
     }
 }
 
+#[cfg(test)]
+mod v18_tests {
+    use super::*;
+
+    // Five 16-byte aligned, distinct sources with identical R14 and R15 hashes.
+    const SOURCES: [u64; 5] = [0x8100, 0xab10, 0xaf90, 0xb260, 0xb6e0];
+    const WORDS: [u32; 5] = [12, 4, 1024, 30, 0];
+
+    fn fill(batch: &mut Batch, n: usize) {
+        for (i, &from) in SOURCES[..n].iter().enumerate() {
+            assert_eq!(Batch::bucket(from), Batch::bucket(SOURCES[0]));
+            assert_eq!(Batch::displaced_bucket(from, &WORDS), Batch::displaced_bucket(SOURCES[0], &WORDS));
+            batch.remember(0, i, 256);
+            batch.unpacking.push(Run {
+                step: Step::Triangles, words: WORDS.to_vec(), from: [from; 2], to: (i as u64 + 1) * 256, beside: 0, groups: 1,
+            });
+        }
+    }
+
+    fn lookup(batch: &mut Batch, i: usize) -> Option<u64> {
+        batch.previous(0, Step::Triangles, SOURCES[i], &WORDS, 256, 1)
+    }
+
+    #[test]
+    fn v25_reuses_only_exact_geometry_after_a_double_collision() {
+        for third in [false, true] {
+            let mut batch = Batch { extended: true, keep_displaced: true, spare: true, third, ..Default::default() };
+            fill(&mut batch, 5);
+            let from = SOURCES[0];
+            for i in 0..5 {
+                let mut changed = WORDS;
+                changed[i] ^= 1;
+                assert_eq!(batch.previous(0, Step::Triangles, from, &changed, 256, 1), None);
+            }
+            assert_eq!(batch.previous(0, Step::Corners, from, &WORDS, 256, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 512, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 256, 2), None);
+            batch.unpacking[0].from[1] += 16;
+            assert_eq!(lookup(&mut batch, 0), None);
+            batch.unpacking[0].from[1] = from;
+            assert_eq!(lookup(&mut batch, 0), third.then_some(256));
+            assert_eq!((batch.third_unpacks, batch.third_bytes), if third { (1, 256) } else { (0, 0) });
+            if third {
+                for i in [3, 2, 4, 1, 0, 1, 4, 2, 0, 3] {
+                    assert_eq!(lookup(&mut batch, i), Some((i as u64 + 1) * 256));
+                }
+            }
+            let done = batch.take_finished();
+            assert_eq!(done.unpacking.len(), 5);
+            assert_eq!((batch.third_unpacks, batch.third_bytes), (0, 0));
+            assert_eq!(batch.third, third);
+            fill(&mut batch, 1);
+            for i in 1..5 { assert_eq!(lookup(&mut batch, i), None); }
+        }
+    }
+
+    #[test]
+    fn v18_dxr_collision_promotions_leave_both_other_producers_intact() {
+        let mut batch = Batch { extended: true, keep_displaced: true, spare: true, ..Default::default() };
+        fill(&mut batch, 4);
+        // D most recent, C older, B and A displaced. Promoting C must not evict A.
+        assert_eq!(lookup(&mut batch, 2), Some(768));
+        assert_eq!(lookup(&mut batch, 0), Some(256));
+        assert_eq!(lookup(&mut batch, 3), Some(1024));
+        assert_eq!(lookup(&mut batch, 1), Some(512));
+        assert_eq!(lookup(&mut batch, 1), Some(512));
+        assert_eq!((batch.nonadjacent, batch.shared_unpacks), (1, 1));
+        assert_eq!((batch.recovered, batch.recovered_bytes), (1, 256));
+        assert_eq!((batch.spare_unpacks, batch.spare_bytes), (2, 512));
+        let done = batch.take_finished();
+        assert_eq!(done.unpacking.len(), 4);
+        assert!(batch.extended && batch.keep_displaced && batch.spare);
+        assert_eq!((batch.spare_unpacks, batch.spare_bytes), (0, 0));
+        fill(&mut batch, 1);
+        assert_eq!(lookup(&mut batch, 1), None);
+        assert_eq!(lookup(&mut batch, 2), None);
+        assert_eq!(lookup(&mut batch, 3), None);
+    }
+
+    #[test]
+    fn v18_dxr_spare_is_bounded_and_requires_an_exact_match() {
+        for spare in [false, true] {
+            let mut batch = Batch { extended: true, keep_displaced: true, spare, ..Default::default() };
+            fill(&mut batch, 5);
+            let from = SOURCES[1];
+            assert_eq!(lookup(&mut batch, 0), None, "A has fallen out of both ways");
+            for i in 0..5 {
+                let mut other = WORDS;
+                other[i] += 1;
+                assert_eq!(batch.previous(0, Step::Triangles, from, &other, 256, 1), None);
+            }
+            assert_eq!(batch.previous(0, Step::Corners, from, &WORDS, 256, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 512, 1), None);
+            assert_eq!(batch.previous(0, Step::Triangles, from, &WORDS, 256, 2), None);
+            batch.unpacking[1].from[1] += 16;
+            assert_eq!(lookup(&mut batch, 1), None);
+            batch.unpacking[1].from[1] = from;
+            assert_eq!(lookup(&mut batch, 1), spare.then_some(512));
+            assert_eq!((batch.spare_unpacks, batch.spare_bytes), (u64::from(spare), 256 * u64::from(spare)));
+        }
+    }
+}
+
 pub(super) struct Build {
     to: u64,
     of: Inputs,
@@ -360,7 +528,7 @@ impl Recorder {
             // SAFETY: the caller's.
             let (of, size_to) = unsafe { (get::<Inputs>(record + 0x28), get::<usize>(record + 0x20)) };
             let small = !again && of.kind != TOP && of.flags & ALLOW_COMPACTION != 0;
-            Job { of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
+            Job { record, of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
         };
         let jobs: Vec<Job> = records.iter().zip(to).enumerate().map(job).collect();
         // SAFETY: the caller's.
@@ -375,7 +543,7 @@ impl Recorder {
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         // SAFETY: the caller's.
         let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+            known.map(|(&record, &to)| Job { record, of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -404,7 +572,7 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    self.structures(&[Job { record: 0, of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -474,9 +642,11 @@ impl Recorder {
                 }
             }
             let r = self.shared();
+            let apart = self.goes_apart();
             let mut batch = Batch {
-                apart: self.goes_apart(), extended: extended_unpacks(), keep_displaced: keep_displaced(),
-                corner_prefixes: corner_prefixes(), ..Default::default()
+                small_first: self.bench.is_none() && !apart && jobs.len() <= 4 && scratch::enabled(),
+                apart, extended: extended_unpacks(), keep_displaced: keep_displaced(),
+                spare: spare_unpacks(), third: third_unpack_slot(), corner_prefixes: corner_prefixes(), ..Default::default()
             };
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
@@ -486,7 +656,13 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        // With dynamic lamp views a failed TLAS must never turn into a geometry BLAS.
+                        // prepare() still validates the required room for the empty structure.
+                        let mut of = Inputs::of_nothing();
+                        if r.views.rt_lights && job.of.kind == TOP {
+                            of.kind = TOP;
+                        }
+                        let _ = self.prepare(&mut batch, &Job { record: 0, of, to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }
@@ -623,13 +799,23 @@ impl Recorder {
         let taken = |g: &Geometry, i: usize| if apart && g.unpacked()[i] == 0 { g.bytes()[i].next_multiple_of(256) } else { 0 };
         let taken_bytes: u64 = geometries.iter().map(|g| taken(g, 0) + taken(g, 1)).sum();
         let needs = notes + 512 + descriptions + taken_bytes + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
+        all.scratch.requested(needs, notes);
         // SAFETY: the caller's.
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept, top);
+        let event = if !all.observe_blas || top || again {
+            rays::blas::Event::Skip
+        } else if job.again || job.record == 0 {
+            rays::blas::Event::Full
+        } else {
+            rays::blas::identify(job.record, job.of_file, is.flags, &geometries, |a, n| {
+                r.space.stamp(r.space.title_address(a), n)
+            })
+        };
+        let place = all.built_observed(job.to, is, kept, top, event);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -695,6 +881,9 @@ impl Recorder {
         if job.size_to != 0 {
             build.size = Some((self.bench(8), job.size_to));
         }
+        if let Some(b) = &self.bench {
+            all.scratch.used(b.used);
+        }
         batch.builds.push(build);
 
         let c = &all.counts;
@@ -746,22 +935,40 @@ impl Recorder {
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
     unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
+        let small_first = batch.small_first && self.bench.is_none();
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
-        if full || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to) {
+        let same_target = || batch.builds.iter().chain(self.apart.iter().flatten()).any(|b| b.to == to);
+        // Only a capacity split that would not happen with the old floor
+        // counts. Do not introduce any sharing between recorders or queues.
+        let upgrade = full && self.bench.as_ref().is_some_and(|b| b.bytes == scratch::SMALL)
+            && !same_target() && self.bench.as_mut().is_some_and(|b| {
+                b.splits.consider(b.bytes, b.used, bytes, super::super::card::short() || super::super::governor::hint().pressure, &self.r.rays.scratch)
+            });
+        if full || same_target() {
             // SAFETY: the caller's.
             unsafe {
                 self.finish(batch);
                 self.build_here(false);
             }
         }
-        if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
+        if upgrade || self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
-            let buffer = rays::own_buffer(&r.device, bytes)?;
+            let bytes = scratch::capacity(small_first, bytes);
+            let buffer = match rays::own_buffer(&r.device, bytes) {
+                Ok(buffer) => buffer,
+                Err(why) if upgrade => {
+                    // The preceding flush freed the existing range for this job.
+                    tracing::warn!("Cuba Libre 2.2: retaining private DXR bench after optional growth failed: {why}");
+                    return Ok(());
+                }
+                Err(why) => return Err(why),
+            };
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
+            let ticket = r.rays.scratch.allocated(self.compute_queue, bytes);
+            let next = Bench { buffer, va, bytes, used: 0, ticket, splits: Default::default() };
+            if let Some(old) = self.bench.replace(next) {
+                r.rays.no_longer(old.buffer, old.ticket);
             }
         }
         Ok(())
@@ -856,11 +1063,7 @@ impl Recorder {
 
     /// Records everything of a batch but its builds. Those wait for the list's end, or come right behind it.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let next = Batch {
-            apart: batch.apart, extended: batch.extended, keep_displaced: batch.keep_displaced,
-            corner_prefixes: batch.corner_prefixes, ..Default::default()
-        };
-        let batch = std::mem::replace(batch, next);
+        let batch = batch.take_finished();
         if batch.builds.is_empty() {
             return;
         }
@@ -926,6 +1129,14 @@ impl Recorder {
                 if batch.recovered != 0 {
                     r.rays.counts.recovered.fetch_add(batch.recovered, Relaxed);
                     r.rays.counts.recovered_bytes.fetch_add(batch.recovered_bytes, Relaxed);
+                }
+                if batch.spare_unpacks != 0 {
+                    r.rays.counts.spare_unpacks.fetch_add(batch.spare_unpacks, Relaxed);
+                    r.rays.counts.spare_bytes.fetch_add(batch.spare_bytes, Relaxed);
+                }
+                if batch.third_unpacks != 0 {
+                    r.rays.counts.third_unpacks.fetch_add(batch.third_unpacks, Relaxed);
+                    r.rays.counts.third_bytes.fetch_add(batch.third_bytes, Relaxed);
                 }
                 if batch.prefix_unpacks != 0 {
                     r.rays.counts.prefix_unpacks.fetch_add(batch.prefix_unpacks, Relaxed);
@@ -1034,3 +1245,15 @@ pub(super) fn beside_on() -> bool {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
+
+#[cfg(test)]
+impl Recorder {
+    /// Exercise both classes on a real command list without creating a game device.
+    pub(super) fn v22_test_reserve(&mut self, request: u64) -> u64 {
+        assert!(self.open.is_some() && self.apart.is_empty());
+        let mut batch = Batch { small_first: true, ..Default::default() };
+        // SAFETY: a live test list and an empty batch with no outstanding builds.
+        unsafe { self.make_room(&mut batch, request, 0) }.expect("DXR workspace");
+        self.bench.as_ref().unwrap().bytes
+    }
+}

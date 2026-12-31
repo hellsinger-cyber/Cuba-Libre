@@ -26,7 +26,7 @@ use super::on256;
 use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
-use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
+use super::recorder::{Inbox, Recorder, Renderer, Said, Work, append_waiting, spare_barriers};
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
@@ -89,6 +89,23 @@ struct State {
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
+
+pub(super) fn trace_resources(line: &mut String) {
+    use std::fmt::Write;
+    let Some(s) = STATE.get() else { return };
+    let c = &s.r.counts;
+    let _ = write!(line, " sum_left_out={} sum_bind_checks={} sum_bind_skips={} sum_copy_saved={}",
+        c.left_out.load(Relaxed), c.colour_checks.load(Relaxed), c.colour_skipped.load(Relaxed), c.draw_copy_calls_saved.load(Relaxed));
+    let _ = write!(line, " sum_v28_empty={} sum_v28_retained={} sum_v28_walks={}",
+        c.draw_table_empty.load(Relaxed), c.draw_table_retained.load(Relaxed), c.draw_target_walks_saved.load(Relaxed));
+    let _ = write!(line, " sum_v29_slice_checks={} sum_v29_slice_hits={} sum_v29_slice_slots={}",
+        c.draw_slice_checks.load(Relaxed), c.draw_slice_hits.load(Relaxed), c.draw_slice_slots.load(Relaxed));
+    let space = &s.r.space.counts;
+    let _ = write!(line, " sum_v32_piece_calls={} sum_v32_piece_bytes={} sum_v32_piece_us={} sum_v32_piece_failed={}",
+        space.v32_piece_calls.load(Relaxed), space.v32_piece_bytes.load(Relaxed),
+        space.v32_piece_us.load(Relaxed), space.v32_piece_failed.load(Relaxed));
+    s.r.textures.trace_retirement(line);
+}
 
 /// Where the engine's program is mapped, once its functions are ours.
 pub(super) fn base() -> Option<usize> {
@@ -295,17 +312,50 @@ unsafe fn through_queries(walk: usize, each: ForQuery, r: &mut Recorder, ctx: us
 /// publishes: every texture is at home at both ends of every list of ours.
 extern "system" fn nothing() {}
 
+// Take ownership for the duration of a flush. Reentrant calls get a separate
+// vector, even on this same thread. During TLS teardown use a temporary instead.
+fn with_barrier_scratch(f: impl FnOnce(&mut Vec<Said>)) {
+    thread_local! {
+        static SPARE: Cell<Vec<Said>> = const { Cell::new(Vec::new()) };
+    }
+    let mut batch = SPARE.try_with(Cell::take).unwrap_or_default();
+    f(&mut batch);
+    let _ = SPARE.try_with(|slot| slot.set(spare_barriers(batch)));
+}
+
+#[test]
+fn v21_barrier_hook_reentry_keeps_the_outer_batch() {
+    let mut outer_storage = std::ptr::null();
+    with_barrier_scratch(|outer| {
+        assert!(outer.is_empty());
+        outer.push(Said::Everything);
+        outer_storage = outer.as_ptr();
+        with_barrier_scratch(|inner| {
+            assert!(inner.is_empty());
+            inner.push(Said::Memory { sync: [1, 2], access: [3, 4] });
+            assert_ne!(outer_storage, inner.as_ptr());
+        });
+        assert_eq!(outer.as_slice(), &[Said::Everything]);
+    });
+    with_barrier_scratch(|next| {
+        assert!(next.is_empty());
+        assert_eq!(next.as_ptr(), outer_storage);
+    });
+}
+
 /// The barriers that wait go to the recorder, whatever it is doing.
 fn barriers(b: usize, back: usize) {
     // SAFETY: a call of the engine's with a block of a context this thread has.
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
-    // SAFETY: as above.
-    let said: Vec<Said> = unsafe { waiting(b) };
-    if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
-        c.inbox.put(said);
-    }
+    with_barrier_scratch(|said| {
+        // SAFETY: as above. Consume even if the context has gone away.
+        unsafe { append_waiting(b, said) };
+        if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+            c.inbox.put(said.drain(..));
+        }
+    });
 }
 
 extern "system" fn flush(b: usize) {
@@ -975,6 +1025,7 @@ extern "system" fn frame_ends() -> u64 {
         }
         super::work::frame();
         s.forgotten();
+        s.r.rays.blas_frame();
         if s.frame_end.says() {
             let began = std::time::Instant::now();
             s.say();

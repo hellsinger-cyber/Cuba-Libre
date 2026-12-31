@@ -1,9 +1,19 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v1.0.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v3.7.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
+
+## Rain Fidelity
+
+The paired precipitation adjustment builds on the existing rain fix by Enlil, kGierek and KetcappDev. See the original credits and license references in `native/crates/tequila-pc/src/engine/rain.rs` in the source tree. The wet image variant extends the existing AMD FidelityFX RCAS path and preserves the shader attribution.
+
+## References for the 1.1.0 changes
+
+- TrustNo1’s Darner [texture residency](https://git.gtahub.st/TrustNo1/Darner/commit/529881de4a94c01b522971e79053730cd2843e4e) and [heap reuse](https://git.gtahub.st/TrustNo1/Darner/commit/738fa445bb6b646a024bc0aa9401339d7f14f081) work informed the bounded texture path.
+- DKSuspect’s [Suspect v3.1.1](https://github.com/DKSus17/Suspect/releases/tag/v3.1.1), Native patches f4a069e3 and 356524d6, informed the opt-in local light descriptor handling.
+- [Tequila PR #271](https://github.com/recompdev/tequila/pull/271) informed the independent memory diagnostics. Cuba Libre retains its existing budget policy.
 
 ## Upstream Projects
 - **VODKA** (`skuza-oss/vodka`, up to v0.8.1, GPL-3.0-or-later): base runtime, D3D12 translation layer, shader translator, launcher foundation and its translation system, v0.8.0/v0.8.1 memory, CPU and audio work, 8–10 GB VRAM pool and copy-slab fixes, non-blocking logging, and frame-limit defaults.
@@ -53,3 +63,19 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Darner / TrustNo1 and PengVIn (Panzanella)** ([7eff0099](https://git.gtahub.st/TrustNo1/Darner/src/commit/7eff00991daebd878f74a6fe1694925d005a0aa9/native/crates/darner-pc/src/render/smooth/water.rs), GPL-3.0-or-later) — water reflection gather, shader and tests, adapted for Private R4.
 - **Sebastiannnnnnnnnnnnnnnn** ([#176](https://github.com/recompdev/tequila/pull/176), [#177](https://github.com/recompdev/tequila/pull/177), GPL-3.0-or-later) — Max RT distance checks during pauses and decommit retries around refused pages.
 - **Sebastiannnnnnnnnnnnnnnn** ([#182](https://github.com/recompdev/tequila/pull/182), [#183](https://github.com/recompdev/tequila/pull/183), GPL-3.0-or-later) — empty-text handling and typed null descriptors, adapted to Private R5 lazy depth views.
+
+## v2.1.0 Native performance work
+
+The bounded barrier storage and descriptor sweep draw on [Tequila Native PR #392](https://github.com/recompdev/tequila/pull/392) by MagdalenaBaie, reviewed at 78a0b9b7. The local implementations retain Cuba Libre's descriptor types and resource lifetime checks. The worker state restoration follows the [prior upstream wait logic](https://github.com/recompdev/tequila/blob/dc9231d5cbbde13a357e1c938f038ff3d7272c9a/native/crates/tequila-pc/src/engine/futex.rs#L438-L474). The Tequila license and existing notices continue to apply.
+
+## Cuba Libre v3.1.0
+
+Adapted from [Tequila Native v1.0.1-rc1](https://github.com/Ememas07/tequila/releases/tag/v1.0.1-rc1), GPL-3.0-or-later.
+
+- [freshdyn0, PR 87](https://github.com/Ememas07/tequila/pull/87), after LarpSandwich Native. The temporal index for hair, foliage and soft shadow edges is extended on identified full writes in long_noise.rs.
+- [Compute readbacks](https://github.com/Ememas07/tequila/commit/e44208d6), originally 600fda25. Separate counters for compute and graphics queues, including both queue orders in recorder tests.
+- [RR surface lifetime](https://github.com/Ememas07/tequila/commit/92369937), adapted from Darner fdfb78aa by trustno1-coder. The retirement guard covers Cuba Libre's map handoff as well.
+
+## Native rendering in v3.5.0
+
+The optional hair translator, distance stability for RT reflections and indirect lighting are adapted from [Tequila v1.1.0](https://github.com/recompdev/tequila/tree/v1.1.0) under GPL-3.0-or-later. The indirect-light shader credits [Beer-XOF](https://git.gtahub.st/Beer-XOF/Beer) and the original contributors in its source. Cuba Libre adds local pack compatibility checks, a separate hair file, controls and tests.

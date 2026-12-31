@@ -52,6 +52,14 @@ export interface LaunchOptions {
   asyncCompute: boolean
   weatherFix: boolean
   fidelityWater: boolean
+  adaptiveHeaps: boolean
+  rtLightFix: boolean
+  rainFidelity: boolean
+  daylightEdges: boolean
+  paintReflections: boolean
+  finerHair: boolean
+  steadyIndirect: boolean
+  distanceShadows: boolean
   privateLight: 'r15' | 'smooth' | 'high'
   dsTriggers: boolean
   dsTriggerStrength: string

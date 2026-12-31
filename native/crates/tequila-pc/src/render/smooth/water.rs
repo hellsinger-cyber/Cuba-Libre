@@ -39,6 +39,8 @@ const WEIGHT: u64 = 0x90;
 
 const PREVIOUS: &[u8] = include_bytes!("../../../shaders/water_gather.dxil");
 const FIDELITY: &[u8] = include_bytes!("../../../shaders/water_fidelity.dxil");
+const WATER_15: &[u8] = include_bytes!("../../../shaders/water_15.dxil");
+const WATER_16: &[u8] = include_bytes!("../../../shaders/water_16.dxil");
 #[cfg(test)]
 const DRY_TILES: &[u8] = include_bytes!("../../../shaders/water_r10.dxil");
 fn fidelity_enabled() -> bool {
@@ -258,13 +260,25 @@ fn make_pass(device: &ID3D12Device, shader: &[u8]) -> Result<Pass, String> {
     Pass::with_buffers(device, shader, WORDS as u32, 8, 2, 1)
 }
 
+// Use the same choice at warmup and at first draw. Retain the proven
+// v1.5 and v1.4 programs in case a driver rejects the new pipeline.
+fn make_fidelity(device: &ID3D12Device) -> Result<Pass, String> {
+    make_pass(device, WATER_16).or_else(|why| {
+        tracing::warn!(why, "Cuba Libre 1.6: water shader rejected, using v1.5 Fidelity");
+        make_pass(device, WATER_15)
+    }).or_else(|why| {
+        tracing::warn!(why, "Cuba Libre 1.6: v1.5 water shader rejected, using v1.4 Fidelity");
+        make_pass(device, FIDELITY)
+    })
+}
+
 pub(super) fn warm_fidelity(device: &ID3D12Device) {
     if !fidelity_enabled() { return; }
     let started = Instant::now();
-    match try_warm(&KEPT, || make_pass(device, FIDELITY)) {
+    match try_warm(&KEPT, || make_fidelity(device)) {
         Ok(installed) => tracing::info!(installed, ms = started.elapsed().as_millis() as u64,
-            "Private R21: Fidelity water program warmup"),
-        Err(why) => tracing::warn!(why, "Private R21: Fidelity water warmup failed, retrying on demand"),
+            "Cuba Libre 1.6: Fidelity water program warmup"),
+        Err(why) => tracing::warn!(why, "Cuba Libre 1.6: Fidelity water warmup failed, retrying on demand"),
     }
 }
 
@@ -309,13 +323,14 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w
         kept.history = Some(History { size: of, pictures: [a?, b?], turn: 0, last: None });
     }
     if kept.pass.is_none() {
-        let fidelity = fidelity_enabled();
-        // Keep R9 Fidelity. The dry-group candidates cost more on a wet 1080p frame.
-        let shader = if fidelity { FIDELITY } else { PREVIOUS };
-        kept.pass = Some(make_pass(device, shader)?);
+        kept.pass = Some(if fidelity_enabled() {
+            make_fidelity(device)?
+        } else {
+            make_pass(device, PREVIOUS)?
+        });
     }
     if first_history {
-        tracing::info!("Private R21 water history: {}", if fidelity_enabled() { "Fidelity" } else { "R5" });
+        tracing::info!("Cuba Libre 1.6 water history: {} {}x{}", if fidelity_enabled() { "Fidelity" } else { "R5" }, of[0], of[1]);
     }
     let (Some(pass), Some(history)) = (&mut kept.pass, &mut kept.history) else { return Err("no program".into()) };
 
@@ -355,6 +370,33 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w
 #[cfg(test)]
 pub(super) fn select_for_test(device: &ID3D12Device, fidelity: bool) {
     select_program(device, if fidelity { FIDELITY } else { PREVIOUS });
+}
+
+// The benchmark alternates two isolated passes in one command list. Keep
+// both descriptor rings and both history pairs alive until its fence signals.
+#[cfg(test)]
+pub(super) struct Alternate(Kept);
+
+#[cfg(test)]
+impl Alternate {
+    pub(super) fn new(device: &ID3D12Device, v16: bool) -> Self {
+        let shader = if v16 { WATER_16 } else { WATER_15 };
+        Self(Kept { pass: Some(make_pass(device, shader).unwrap()), history: None, left: Vec::new() })
+    }
+
+    pub(super) fn exchange(&mut self) {
+        std::mem::swap(&mut self.0, &mut *held(&KEPT));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn select_v16_for_test(device: &ID3D12Device, newer: bool) {
+    select_program(device, if newer { WATER_16 } else { WATER_15 });
+}
+
+#[cfg(test)]
+pub(super) fn select_v15_for_test(device: &ID3D12Device, newer: bool) {
+    select_program(device, if newer { WATER_15 } else { FIDELITY });
 }
 
 #[cfg(test)]

@@ -575,3 +575,85 @@ fn r15_displaced_dxr_geometry_keeps_separate_hits_and_refreshes() {
     s.d.quiet();
     println!("R15 DXR A/B/C/A: {}", s.d.r.rays.line());
 }
+
+// Construct collisions from actual GPU addresses. All five BLAS are built.
+// A, B, C, D share the R14 hint. A and B also share the R15 hint, so
+// A/B/C/D/A needs the extra slot to avoid the final unpack.
+#[test]
+fn v18_dxr_repeated_geometry_keeps_five_hits_across_a_double_collision() {
+    let mut s = Scene::new().expect("DXR test device and ray query");
+    let mut primary: [Vec<(u64, u64)>; 8] = Default::default();
+    for at in (HIGH + 0x5000..HIGH + 0xf000).step_by(64) {
+        let va = s.d.r.space.va(s.d.r.space.title_address(at));
+        assert_ne!(va, 0);
+        assert_eq!(va & 15, 0);
+        let bucket = va.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61;
+        let key = (va >> 4) ^ (3u64 << 32) ^ 8;
+        primary[bucket as usize].push((at, key.wrapping_mul(0xd6e8_feb8_6659_fd93) >> 59));
+    }
+    let candidates = primary.iter().max_by_key(|v| v.len()).unwrap();
+    let (a, b) = candidates.iter().find_map(|&(a, hint)| candidates.iter()
+        .find(|&&(b, h)| a != b && h == hint).map(|&(b, _)| (a, b))).unwrap();
+    let mut others = candidates.iter().map(|p| p.0).filter(|&p| p != a && p != b);
+    let bases = [a, b, others.next().unwrap(), others.next().unwrap(), a];
+    let records = bases.map(|addr| {
+        let g = s.geometry([0, 16], [0, 3], 0, 0, addr + 32, 8);
+        s.record(4, &[g], 0)
+    });
+    let dest = records.map(|(_, at)| at);
+    let enabled = ["TEQUILA_R14_DXR_REUSE", "TEQUILA_R15_DXR_REUSE", "CUBA_V18_DXR_REUSE"]
+        .iter().all(|key| std::env::var(key).map_or(true, |v| matches!(v.trim(), "1" | "yes" | "true" | "on")));
+    for (round, depth) in [2.0f32, 12.0].into_iter().enumerate() {
+        for (i, &at) in bases[..4].iter().enumerate() {
+            let one = 1.0f32.to_bits();
+            s.d.write(at, &[0, 0, (depth + i as f32).to_bits(), 2, one, one, one, 0]);
+            s.d.write(at + 32, &[0, 0, 1 << 8, 0, 1, 0]);
+        }
+        // SAFETY: five distinct live destinations, all records owned by this scene.
+        unsafe { s.d.rec.build(&records.map(|(r, _)| r), &dest, &[0; 5]) };
+        let instances: [_; 5] = std::array::from_fn(|i| (2.0 * i as f32, 1 + i as u32, dest[i]));
+        s.top(&instances);
+        let hits = s.hits();
+        for (i, &dz) in [0.0, 1.0, 2.0, 3.0, 0.0].iter().enumerate() {
+            assert_eq!(hits[i], hit((1 + i as u32) * 10000, depth + dz, 1, 0.0));
+        }
+        assert!(hits[5..].iter().all(|h| h == &MISS));
+        let counts = &s.d.r.rays.counts;
+        let batches = round as u64 + 1;
+        let saved = u64::from(enabled) * batches;
+        assert_eq!(counts.spare_unpacks.load(Relaxed), saved);
+        assert_eq!(counts.spare_bytes.load(Relaxed), 256 * saved);
+        assert_eq!(counts.unpacked.load(Relaxed), 5 * batches - saved);
+    }
+    s.d.rec.segment();
+    s.d.quiet();
+    println!("v18 DXR A/B/C/D/A: {}", s.d.r.rays.line());
+}
+
+#[test]
+fn v22_real_dxr_scratch_growth_keeps_the_first_build_alive() {
+    let mut scene = Scene::new().expect("DXR device and ray query");
+    let plain = HIGH + 0x100;
+    let g = scene.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+    let (a, at) = scene.record(ALLOW_UPDATE | 4, &[g], 0);
+    let vertices: Vec<_> = corners(0.0, 5.0).into_iter().flatten().map(f32::to_bits).collect();
+    scene.d.write(plain, &vertices);
+    // SAFETY: dedicated test context, inline builds in a single direct list.
+    assert!(unsafe { scene.d.rec.begin() });
+    assert_eq!(scene.d.rec.v22_test_reserve(1 << 20), 16 << 20);
+    scene.d.rec.compute_queue = true;
+    // SAFETY: live geometry and valid addresses owned by the test.
+    unsafe { scene.d.rec.build(&[a], &[at], &[0]) };
+    // Grow after recording the BLAS, before submitting it or recording the TLAS.
+    assert_eq!(scene.d.rec.v22_test_reserve(17 << 20), 32 << 20);
+    let stats = scene.d.r.rays.scratch.line();
+    assert!(stats.contains("v22_scratch_live_mib=48 peak_mib=48 retired_mib=16"), "{stats}");
+    scene.top(&[(2.0, 4, at)]);
+    scene.d.rec.compute_queue = false;
+    let mut expected = [MISS; 8];
+    expected[1] = hit(40000, 5.0, 1, 0.0);
+    assert_eq!(scene.hits(), expected);
+    scene.d.rec.segment();
+    scene.d.quiet();
+    println!("DXR scratch GPU readback verified across growth, {stats}");
+}

@@ -1014,6 +1014,24 @@ mod tests {
     }
 
     #[test]
+    fn quality_plus_setting_roundtrips() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let key = "upscaler_mode";
+        assert!(valid_choice(key, "quality+"));
+        let changes = Values::from([
+            (key.into(), "quality+".into()),
+            ("upscaler_sharpening".into(), "0.3".into()),
+            ("frame_generator".into(), "xess".into()),
+        ]);
+        assert_eq!(save(dir, &changes).unwrap(), changes);
+        assert!(fs::read_to_string(path(dir)).unwrap().contains("upscaler_mode = quality+"));
+        assert_eq!(load(dir).unwrap(), changes);
+        assert_eq!(parse("[picture]\nupscaler_mode = 0.71\n")[key], "quality+");
+        assert_eq!(parse("[picture]\nupscaler_mode = quality\n")[key], "quality");
+    }
+
+    #[test]
     fn upscaler_mode_native_loads_by_text_and_number() {
         for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
             let temp = tempfile::tempdir().unwrap();

@@ -397,9 +397,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
         // R6 did not have the additional embedded-program identity. Accept that
         // inventory only as a seed. Every PSO is still checked with its R7 name.
         // An R19 inventory is also usable as a candidate. The new ready marker
-        // is always path-, driver- and R20-specific. PSO names include the actual
+        // is always path-, driver- and variant-specific. PSO names include the actual
         // DXIL mark, so the former probe state cannot satisfy the new request.
-        let previous = || super::pack::r7::previous_seed().is_some_and(|identity| {
+        let previous = || super::pack::r7::previous_seeds().any(|identity| {
             let old = [&base[..], &identity.to_le_bytes()[..]].concat();
             Ready::new(&folder, &program, &old, &files).has_seed(&head)
         });

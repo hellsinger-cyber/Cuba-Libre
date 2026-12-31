@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::passes::{Is, Pass, plain, texture, turn};
+use super::passes::{Pass, plain, texture};
+#[cfg(test)]
+use super::passes::{Is, turn};
 use super::textures::Tex;
 
 /// How strong if nothing is said.
@@ -48,7 +50,7 @@ pub(super) fn strength() -> f32 {
 }
 
 /// RCAS, CAS, NIS; then the tiled and highlight-protected variants of linear RCAS.
-const PROGRAMS: [&[u8]; 11] = [
+const PROGRAMS: [&[u8]; 13] = [
     include_bytes!("../../shaders/rcas.dxbc"),
     include_bytes!("../../shaders/rcas_hdr.dxbc"),
     include_bytes!("../../shaders/cas.dxbc"),
@@ -63,6 +65,10 @@ const PROGRAMS: [&[u8]; 11] = [
     include_bytes!("../../shaders/rcas_hdr_light16.dxbc"),
     // Same as LIGHT with /D TEQUILA_R17_WIDE=1 /Fo rcas_hdr_light17.dxbc
     include_bytes!("../../shaders/rcas_hdr_light17.dxbc"),
+    // As WIDE with /D CUBA_DAYLIGHT_EDGES=1 /D CUBA_CLARITY=1 /Fo rcas_hdr_day14.dxbc
+    include_bytes!("../../shaders/rcas_hdr_day14.dxbc"),
+    // Same command as DAY with /D CUBA_RAIN_FIDELITY=1 /Fo rcas_hdr_rain14.dxbc
+    include_bytes!("../../shaders/rcas_hdr_rain14.dxbc"),
 ];
 
 /// RCAS for light that reads each pixel once for a group of 8 by 8 and shares it: the same picture. Off as in Tequila (`LARP_SHARPEN_RCAS_TILE=1`).
@@ -76,9 +82,45 @@ const PEAKS: usize = 7;
 const PEAKS_TILE: usize = 8;
 const LIGHT: usize = 9;
 const WIDE: usize = 10;
+const DAY: usize = 11;
+const RAIN: usize = 12;
+
+// The replacement is a constant-only tuning of the existing five-tap
+// program. Use the same slot, dispatch, descriptors and weather constant.
+// The old shader is still available if the driver declines the new one.
+fn detail_code(which: usize) -> &'static [u8] {
+    match which {
+        DAY => include_bytes!("../../shaders/rcas_hdr_day20.dxbc"),
+        RAIN => include_bytes!("../../shaders/rcas_hdr_rain20.dxbc"),
+        _ => unreachable!("only the daylight pair"),
+    }
+}
+
+fn detail_pass(device: &ID3D12Device, which: usize) -> Result<Pass, String> {
+    if std::env::var("CUBA_V20_DETAIL").as_deref() != Ok("0") {
+        match Pass::new(device, detail_code(which), 4, 1, 1) {
+            Ok(pass) => {
+                tracing::info!("Cuba Libre 2.0: detail guard ready, rain={}", which == RAIN);
+                return Ok(pass);
+            }
+            Err(why) => tracing::warn!("Cuba Libre 2.0: retaining 1.9 edge filter: {why}"),
+        }
+    }
+    Pass::new(device, PROGRAMS[which], 4, 1, 1)
+}
+
+/// Only the known Daylight path uses the 16x8 rain shader. The actual
+/// dry Daylight pass stays active without rain. DLAA and RR keep their own routes.
+fn wet_program(program: usize, amount: f32, ready: bool) -> (usize, f32) {
+    if program == DAY && ready && amount.is_finite() && amount > 0.0 {
+        (RAIN, amount.min(1.0))
+    } else {
+        (program, 0.0)
+    }
+}
 
 fn groups_for(kind: Kind, program: usize, size: [u32; 2]) -> [u32; 2] {
-    if program == WIDE {
+    if matches!(program, WIDE | DAY | RAIN) {
         [size[0].div_ceil(16), size[1].div_ceil(8)]
     } else {
         size.map(|s| s.div_ceil(block(kind)))
@@ -86,7 +128,7 @@ fn groups_for(kind: Kind, program: usize, size: [u32; 2]) -> [u32; 2] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Route { Ordinary, Tiled, Light }
+pub(super) enum Route { Ordinary, Tiled, Light, Day, QualityDay, QualityPlusDay }
 
 fn select_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool) -> Route {
     if light && render == [1472, 832] && output == [1920, 1080] && quality == 2 {
@@ -98,10 +140,42 @@ fn select_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool) -
     }
 }
 
+// Quality, Quality+ and Ultra Quality share DLSS mode 2. Daylight reads
+// the upscaled surface so each can reuse the existing dry and wet programs.
+// Keep the original route per preset if the driver declines the pair.
+fn fidelity_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool, day: bool, quality_day: bool) -> Route {
+    let old = select_route(render, output, quality, light);
+    if !day || !light || quality != 2 { return old; }
+    match (render, output) {
+        ([1280, 720], [1920, 1080]) | ([1712, 960], [2560, 1440]) if quality_day => Route::QualityDay,
+        ([1360, 768], [1920, 1080]) if quality_day => Route::QualityPlusDay,
+        _ if matches!(old, Route::Light | Route::Tiled) => Route::Day,
+        _ => old,
+    }
+}
+
+fn original_route(route: Route, output: [u32; 2]) -> Route {
+    match (route, output) {
+        (Route::Day, [1920, 1080]) => Route::Light,
+        (Route::Day, [2560, 1440]) => Route::Tiled,
+        (Route::Day | Route::QualityDay | Route::QualityPlusDay, _) => Route::Ordinary,
+        _ => route,
+    }
+}
+
 pub(super) fn route(render: [u32; 2], output: [u32; 2], quality: i32) -> Route {
     static LIGHT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = LIGHT_ON.get_or_init(|| matches!(std::env::var("TEQUILA_R16_LIGHT").as_deref(), Ok("smooth" | "high")));
-    select_route(render, output, quality, *on)
+    static DAY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let day = DAY_ON.get_or_init(|| super::dlss_inputs::says("CUBA_LIBRE_V12_DAYLIGHT")
+        && wide_light(
+            std::env::var("TEQUILA_R16_LIGHT").ok().as_deref(),
+            super::dlss_inputs::says("TEQUILA_R17_WIDE"),
+            super::dlss_inputs::says("TEQUILA_R18_SMOOTH_WIDE"),
+        ));
+    static QUALITY_DAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let quality_day = QUALITY_DAY.get_or_init(|| super::dlss_inputs::says("CUBA_V31_QUALITY_DAY"));
+    fidelity_route(render, output, quality, *on, *day, *quality_day)
 }
 
 // Both profiles run the same light shader. Keep the global opt-out and
@@ -192,8 +266,10 @@ struct All {
     tile_failed: bool,
     light_failed: bool,
     wide_failed: bool,
+    day_failed: bool,
+    rain_failed: bool,
     broken: bool,
-    said: Option<usize>,
+    said: Option<(usize, [u32; 2], Route)>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -232,6 +308,34 @@ impl All {
         let enabled = enabled && (size != [2560, 1440] || *QHD.get_or_init(|| super::dlss_inputs::says("TEQUILA_R12_RCAS")));
         let normal = active(kind, hdr);
         let nvidia = super::is_nvidia();
+        if matches!(route, Route::Day | Route::QualityDay | Route::QualityPlusDay) && normal == PEAKS && nvidia && enabled && !self.day_failed
+            && matches!(size, [1920, 1080] | [2560, 1440])
+        {
+            if self.passes[DAY].is_none() {
+                match detail_pass(device, DAY) {
+                    Ok(pass) => self.passes[DAY] = Some(pass),
+                    Err(why) => {
+                        self.day_failed = true;
+                        tracing::warn!("Cuba Libre 3.1: Daylight unavailable for {route:?}, restoring previous filter: {why}");
+                    }
+                }
+            }
+            if self.passes[DAY].is_some() {
+                // Warm the sibling PSO alongside the dry path, before the
+                // first storm. A driver refusal must not disable Daylight.
+                if !self.rain_failed && self.passes[RAIN].is_none() && crate::engine::rain::rain_fidelity() {
+                    match detail_pass(device, RAIN) {
+                        Ok(pass) => self.passes[RAIN] = Some(pass),
+                        Err(why) => {
+                            self.rain_failed = true;
+                            tracing::warn!("Cuba Libre 1.4: wet PSO unavailable, keeping Daylight edges: {why}");
+                        }
+                    }
+                }
+                return DAY;
+            }
+        }
+        let route = original_route(route, size);
         if route == Route::Light && normal == PEAKS && nvidia && enabled && !self.light_failed {
             // The same light/shadow math and precision as LIGHT. Keep the 8x8
             // program for explicit opt-out or a rejected 16x8 PSO.
@@ -299,7 +403,8 @@ pub(super) fn ahead(device: &ID3D12Device, hdr: bool, size: [u32; 2], route: Rou
     }
 }
 
-/// Sharpens what [`between`] gave out, which shaders have just written, into `out`, which they write next. It is at home afterwards.
+/// The caller binds the intermediate for reading and the output for writing,
+/// then transitions both home together after the dispatch.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &ID3D12Resource, out: &Tex, size: [u32; 2], hdr: bool, route: Route) {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
@@ -309,8 +414,9 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         all.passes[PEAKS] = Pass::new(device, PROGRAMS[PEAKS], 4, 1, 1).ok();
         if all.passes[PEAKS].is_none() { which = 1; }
     }
-    let constants = constants(kind, strength(), size, hdr);
-    turn(list, from, Is::Written, Is::Read);
+    let (which, wet) = wet_program(which, crate::engine::rain::wet_strength(), all.passes[RAIN].is_some());
+    let mut constants = constants(kind, strength(), size, hdr);
+    if which == RAIN { constants[3] = wet.to_bits(); }
     if all.passes[which].is_none() {
         match Pass::new(device, PROGRAMS[which], constants.len() as u32, 1, 1) {
             Ok(pass) => all.passes[which] = Some(pass),
@@ -320,7 +426,18 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     if let Some(pass) = &mut all.passes[which] {
         let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
         pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], groups_for(kind, which, size));
-        if all.said.replace(which) != Some(which) {
+        if all.said.replace((which, size, route)) != Some((which, size, route)) {
+            let mode = match route {
+                Route::QualityDay => "Quality",
+                Route::QualityPlusDay => "Quality+",
+                _ => "Ultra Quality",
+            };
+            if which == RAIN {
+                tracing::info!("Cuba Libre 3.1: Rain Fidelity active with Daylight edges, DLSS {mode} {}x{}, wet_strength={wet:.3}", size[0], size[1]);
+            }
+            if which == DAY {
+                tracing::info!("Cuba Libre 3.1: Daylight edges active with Image Clarity, DLSS {mode} {}x{}, HDR RCAS 16x8", size[0], size[1]);
+            }
             if which == PEAKS { tracing::info!("Private R21: RCAS isolated highlight guard active"); }
             if which == WIDE { tracing::info!("Private R21: 1080p Ultra Quality HDR shadow and light guard active (16x8)"); }
             if which == LIGHT { tracing::info!("Private R21: 1080p Ultra Quality HDR shadow and light guard active"); }
@@ -332,7 +449,6 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
             tracing::info!("sharpening: {} at {:.1} on a picture of {of}, {}x{}", format!("{kind:?}").to_uppercase(), strength(), size[0], size[1]);
         }
     }
-    turn(list, from, Is::Read, Is::Home);
 }
 
 #[cfg(test)]

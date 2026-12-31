@@ -123,18 +123,55 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     // A continuous edge has at least one neighbour as bright as the centre.
     float highest = max(max(bL, dL), max(fL, hL));
     float lowest = min(min(bL, dL), min(fL, hL));
-    float isolated = saturate((eL - highest - 0.008) * rcp(0.030 + (highest - lowest)));
+#if defined(CUBA_CLARITY) && defined(CUBA_DAYLIGHT_EDGES)
+    // Under UQ, faint subpixel peaks can change contrast between frames.
+    // Reuse both existing RCAS gates. Continuous lines have a matching tap
+    // and ramps straddle the centre, so neither loses its sharpening here.
+#if defined(CUBA_DETAIL_20)
+    // Keep an isolated, low-amplitude extremum (distant road grain or a
+    // spoke) closer to its reconstructed value as it crosses pixels. The
+    // change is to the *negative* RCAS lobe only. No temporal history.
+    const float noiseFloor = 0.0015;
+    const float noiseSpan = 0.013;
+#else
+    const float noiseFloor = 0.0025;
+    const float noiseSpan = 0.022;
+#endif
+#else
+    const float noiseFloor = 0.008;
+    const float noiseSpan = 0.030;
+#endif
+    float isolated = saturate((eL - highest - noiseFloor) * rcp(noiseSpan + (highest - lowest)));
     nz *= 1.0 - 0.875 * isolated;
 #if defined(TEQUILA_R16_LIGHT)
     // Only attenuate *added* contrast, never blur the underlying DLSS image.
     // The extrema are in log-compressed HDR space. Limit opposite halos
     // around intense lights and dark outliers inside a shadow. Ordinary
     // midtone edges and constant surfaces keep the R15 sharpening.
-    float valley = saturate((lowest - eL - 0.008) * rcp(0.030 + highest - lowest));
+    float valley = saturate((lowest - eL - noiseFloor) * rcp(noiseSpan + highest - lowest));
     float jump = saturate((maxL - minL - 0.075) * 8.0);
     float dark = saturate((0.145 - eL) * 10.0);
     float light = saturate((eL - 0.31) * 8.0);
     float guard = max(valley, jump * max(dark, light));
+#if defined(CUBA_DAYLIGHT_EDGES)
+    // An axial edge has a quiet axis. A ramp has neighbours on both sides
+    // of the centre value. A stair corner has two perpendicular steps of
+    // the same sign. Reduce the RCAS boost there using the existing taps.
+    // The thresholds use log-compressed HDR luma, not absolute scene nits.
+    float crossStep = min(abs(bL - hL), abs(dL - fL));
+    float ramp = min(maxL - eL, eL - minL);
+#if defined(CUBA_DETAIL_20)
+    // Include shallow stair steps and darker contact regions. On a
+    // continuous seam, including a garment edge or lane marking, one
+    // axis is quiet. Symmetric ramps still fail the two-axis test.
+    float corner = saturate((crossStep - 2.0 * ramp - 0.004) * 40.0);
+    float mid = saturate(min(eL - 0.045, 0.39 - eL) * 18.0);
+#else
+    float corner = saturate((crossStep - 2.0 * ramp - 0.012) * 20.0);
+    float mid = saturate(min(eL - 0.085, 0.39 - eL) * 15.0);
+#endif
+    guard = max(guard, corner * mid);
+#endif
     nz *= 1.0 - 0.75 * guard;
 #endif
 #endif
@@ -148,6 +185,24 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
 
     // RCAS limit: 0.25 - 1/16 = 0.1875.
     float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
+#if defined(CUBA_RAIN_FIDELITY) && defined(CUBA_DAYLIGHT_EDGES)
+    // No material ID. Retain the single dark speckle rule, but never
+    // turn an isolated bright glint or a one-pixel rain streak into blur.
+#if defined(CUBA_CLARITY)
+    // Symmetric corners: the larger excursion can be either a pale plume
+    // or a dark block. Two perpendicular steps must beat the local ramp.
+    float cluster = min(crossStep - 2.0 * ramp, (maxL - minL) - 3.0 * ramp);
+#else
+    float cluster = min(crossStep, maxL - eL) - 2.0 * (eL - minL);
+#endif
+    float drop = saturate((max(lowest - eL, cluster) - 0.003) * 64.0);
+    float tones = saturate(min(min(eL - 0.025, 0.30 - eL), 0.115 - (maxL - minL)) * 24.0);
+    float wet = saturate(asfloat(g_pad)) * drop * tones;
+    // At full response, reverse RCAS undershoot with a bounded positive
+    // weight per neighbour (at most 1/7 for all four after normalization).
+    // No new taps, history buffer, dispatch, or change to the alpha channel.
+    lobe = lerp(lobe, 1.0 / 24.0, wet);
+#endif
     return (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
 }
 #endif

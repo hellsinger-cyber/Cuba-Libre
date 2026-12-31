@@ -357,6 +357,36 @@ impl View {
 
 // ---- What a frame gives --------------------------------------------------------------------------------------------------------------------
 
+/// Eye plane of the last valid FG camera. No travel or speed threshold:
+/// even a long translation may keep the scene in view.
+#[derive(Clone, Copy)]
+pub(super) struct EyePlane {
+    back: [f64; 4],
+    eye: [f64; 4],
+}
+
+impl EyePlane {
+    pub(super) fn of(view: &View) -> Self {
+        Self { back: view.to_world[2], eye: view.to_world[3] }
+    }
+
+    /// Sufficient, deliberately conservative test for a camera cut. The
+    /// entire new frustum must be behind the previous camera. In the new
+    /// camera, rays through the corners point along -Z +/- X/sx +/- Y/sy.
+    /// The minimum dot with the old back axis occurs at one of the corners.
+    #[inline]
+    pub(super) fn behind(self, next: &View) -> bool {
+        let project = |v: [f64; 4]| self.back[0] * v[0] + self.back[1] * v[1] + self.back[2] * v[2];
+        let forward = -project(next.to_world[2]);
+        if forward <= 0.0 {
+            return false;
+        }
+        let across = project(next.to_world[0]).abs() * next.from_clip[0][0];
+        let up = project(next.to_world[1]).abs() * next.from_clip[1][1];
+        forward > across + up && project(next.to_world[3]) >= project(self.eye)
+    }
+}
+
 /// What the engine says to its upscaler of a frame.
 #[derive(Clone, Copy)]
 pub(super) struct Said {

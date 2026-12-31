@@ -34,6 +34,7 @@ use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, Seen, Shows};
 use super::places::Places;
+use super::rays::Rays;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
 use super::samplers::{self, Samplers};
@@ -296,6 +297,39 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 enum Keep {
     Ours(Arc<Tex>, Own),
     File(FileTexture),
+    /// An SRV of a structure. Its memory is retired by Rays, independently of this slot.
+    Lamp,
+}
+
+// Cuba Libre v1.1.0, adapted from DKSuspect's Suspect 3.1.1 Native patches
+// f4a069e3 and 356524d6. See shows_structure in trace_shadow_rays.hlsli.
+// Only the GPU shift table gets this tag. It must never enter a CPU buffer offset.
+const LIGHT_TLAS: u32 = 0x80;
+
+struct LampSlot {
+    slot: u32,
+    turn: u32,
+    address: u64,
+    epoch: Option<u64>,
+    since: u64,
+    prepared: bool,
+    visible: bool,
+}
+
+impl LampSlot {
+    fn accepts(slot: u32, address: u64) -> bool {
+        slot < TITLE && address != 0 && address % super::field::ALIGN == 0
+    }
+
+    /// The descriptor must be valid for every list that can see the tag, even after
+    /// address reuse. Count from first observation, not the age of the underlying TLAS.
+    fn ready(&mut self, epoch: Option<u64>, now: u64) -> bool {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.since = now;
+        }
+        epoch.is_some() && now.saturating_sub(self.since) >= FRAMES
+    }
 }
 
 /// What a view of a texture of ours was asked for with ([`Views::own`]): it is asked for once more when that texture goes to rest.
@@ -395,6 +429,9 @@ pub(crate) struct Counts {
     copied: AtomicU64,
     copied_bytes: AtomicU64,
     changed: AtomicU64,
+    lamps_seen: AtomicU64,
+    lamps_visible: AtomicU64,
+    lamps_published: AtomicU64,
 }
 
 /// See the module.
@@ -406,6 +443,8 @@ pub(crate) struct Views {
     /// Formats the card reads buffers in, and those shaders write them in: a bit for each. (A view in another takes the card down.)
     texels: [u128; 2],
     shifts: Mapped,
+    pub(super) rt_lights: bool,
+    lamps: Mutex<Vec<LampSlot>>,
     strides: Mapped,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
@@ -466,6 +505,58 @@ pub(crate) struct Views {
 
 const SHARDS: usize = 64;
 
+// Cuba Libre 2.1, adapted from Tequila #392. One bit per slot in this
+// frame's sweep. No allocator or shared scratch in the normal case.
+const SWEEP_SIZE: usize = TITLE.div_ceil(ROUND) as usize;
+const SWEEP_WORDS: usize = SWEEP_SIZE.div_ceil(SHARDS).div_ceil(64);
+type SweepBits = [u64; SWEEP_WORDS];
+
+fn occupied_by_shard(first: usize, slots: &[AtomicUsize]) -> [SweepBits; SHARDS] {
+    debug_assert!(slots.len() <= SWEEP_SIZE);
+    let mut groups = [[0; SWEEP_WORDS]; SHARDS];
+    for (offset, place) in slots.iter().enumerate() {
+        if place.load(Acquire) != 0 {
+            let row = offset / SHARDS;
+            groups[(first + offset) % SHARDS][row / 64] |= 1u64 << (row % 64);
+        }
+    }
+    groups
+}
+
+// A sweep can start in the middle of a shard cycle. Each row represents
+// SHARDS slots counted from first, so a shard occurs at most once per row.
+fn occupied_slots(first: usize, shard: usize, bits: SweepBits) -> impl Iterator<Item = u32> {
+    let base = first + (shard + SHARDS - first % SHARDS) % SHARDS;
+    bits.into_iter().enumerate().flat_map(move |(word, mut mask)| {
+        std::iter::from_fn(move || {
+            if mask == 0 { return None }
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some((base + (word * 64 + bit) * SHARDS) as u32)
+        })
+    })
+}
+
+// A new, fragmented draw table used to need one CopyDescriptorsSimple
+// call per contiguous source range. Keep the same ranges and their order.
+// Bound temporary storage and leave one- and two-range copies alone.
+const DRAW_COPY_LIMIT: usize = 16;
+
+fn draw_ranges(from: &[u32], starts: &mut [u32; DRAW_COPY_LIMIT], sizes: &mut [u32; DRAW_COPY_LIMIT]) -> usize {
+    if !(3..=DRAW_COPY_LIMIT).contains(&from.len()) { return 0 }
+    let mut n = 0;
+    for &slot in from {
+        if n > 0 && slot == starts[n - 1] + sizes[n - 1] {
+            sizes[n - 1] += 1;
+        } else {
+            starts[n] = slot;
+            sizes[n] = 1;
+            n += 1;
+        }
+    }
+    n
+}
+
 impl Views {
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
     pub(crate) fn new(
@@ -475,7 +566,14 @@ impl Views {
         tables: Arc<Mapped>,
         files: Arc<Files>,
     ) -> Result<Arc<Views>, String> {
-        let copies = space.near(COPIES)?;
+        let requested = std::env::var("CUBA_LIBRE_V11_RT_LIGHTS").is_ok_and(|v| v.trim() == "1");
+        let rt_lights = requested && super::rays::of_nvidia(device) && super::card::rays_of(device) >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
+        if requested && !rt_lights {
+            tracing::warn!("Cuba Libre v1.1: local RT light views unavailable (require NVIDIA, DXR 1.1 and active RT), using standard views");
+        } else {
+            tracing::info!("Cuba Libre v1.1: local RT light views enabled={rt_lights}, original quality limits retained");
+        }
+        let copies = space.near_constant_backup(COPIES)?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
@@ -484,6 +582,8 @@ impl Views {
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
             shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
+            rt_lights,
+            lamps: Mutex::default(),
             strides: Mapped::new(device, u64::from(LISTED) * 4)?,
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
@@ -996,7 +1096,11 @@ impl Views {
         };
         drop(shard);
         if let Some(k) = before {
-            self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+            if matches!(k, Keep::Lamp) {
+                self.shifts.put(slot, 0);
+            } else {
+                self.past(k);
+            }
         }
         turn
     }
@@ -1080,39 +1184,75 @@ impl Views {
         }
     }
 
-    /// Whether the slot shows a texture that it does not keep alive.
-    fn is_stale(&self, slot: u32) -> bool {
-        let stands = || self.stands_in[slot as usize].load(Acquire);
-        if stands() == 0 {
-            return false;
-        }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
+    // The RT light slot is not a texture owner. Rays retires its TLAS,
+    // and publishing the view leaves stands_in at zero.
+    #[inline]
+    fn stale_in(&self, slot: u32, shard: &HashMap<u32, Keep>) -> bool {
+        let stood = self.stands_in[slot as usize].load(Acquire);
+        if stood == 0 { return false }
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == stood;
         !match shard.get(&slot) {
             Some(Keep::Ours(t, _)) => is(&t.resource) || (0..2).filter_map(|plane| t.twin(plane)).any(is),
             Some(Keep::File(t)) => is(t.resource()),
-            None => false,
+            Some(Keep::Lamp) | None => false,
         }
     }
 
-    /// Looks through some of the slots in each frame, through all in [`ROUND`]: one that shows a texture it does not keep would have the card read
-    /// memory that is gone, and lose the device. It shows nothing instead, and the log hears of it.
+    fn is_stale(&self, slot: u32) -> bool {
+        if self.stands_in[slot as usize].load(Acquire) == 0 { return false }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        self.stale_in(slot, &shard)
+    }
+
+    fn evict_if_stale(&self, slot: u32) {
+        // Writers take the place first. Recheck under that same guard
+        // in case a descriptor was replaced since the sweep observed it.
+        let _making = self.places.making(slot);
+        if self.is_stale(slot) {
+            if self.counts.stale.fetch_add(1, Relaxed) < 32 {
+                tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+            }
+            self.turn(slot, None);
+            self.null(slot, 4);
+        }
+    }
+
+    /// Check every persistent slot once per ROUND frames. Showing a texture
+    /// after its lifetime ends can cause device removal.
     fn look_through(&self, now: u64) {
-        let each = TITLE.div_ceil(ROUND);
-        let first = (now % u64::from(ROUND)) as u32 * each;
-        for slot in first..(first + each).min(TITLE) {
-            if !self.is_stale(slot) {
-                continue;
-            }
-            // (Whoever writes it has this, and may have been between the two.)
-            let _making = self.places.making(slot);
-            if self.is_stale(slot) {
-                if self.counts.stale.fetch_add(1, Relaxed) < 32 {
-                    tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+        static BATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let grouped = *BATCHED.get_or_init(|| super::dlss_inputs::says("CUBA_LIBRE_V21_VIEWS_SWEEP"));
+        self.look_through_with(now, grouped);
+    }
+
+    fn look_through_with(&self, now: u64, grouped: bool) {
+        let first = (now % u64::from(ROUND)) as usize * SWEEP_SIZE;
+        let end = (first + SWEEP_SIZE).min(TITLE as usize);
+        if first >= end { return }
+        if !grouped {
+            for slot in first as u32..end as u32 {
+                if self.is_stale(slot) {
+                    self.evict_if_stale(slot);
                 }
-                self.turn(slot, None);
-                self.null(slot, 4);
             }
+            return;
+        }
+        let groups = occupied_by_shard(first, &self.stands_in[first..end]);
+        let mut stale = Vec::new();
+        for (index, &bits) in groups.iter().enumerate() {
+            if bits == [0; SWEEP_WORDS] { continue }
+            let shard = self.keeps[index].lock().unwrap_or_else(|e| e.into_inner());
+            for slot in occupied_slots(first, index, bits) {
+                if self.stale_in(slot, &shard) {
+                    stale.push(slot);
+                }
+            }
+        }
+        // Never hold a shard while acquiring the place. Keep eviction and
+        // warning order the same as the per-slot path.
+        stale.sort_unstable();
+        for slot in stale {
+            self.evict_if_stale(slot);
         }
     }
 
@@ -1240,6 +1380,72 @@ impl Views {
         self.tell_borrowers(place);
     }
 
+    fn lamp(&self, slot: u32, low: u32, high: u32) {
+        let address = u64::from(low) | u64::from(high) << 32;
+        let accept = LampSlot::accepts(slot, address);
+        let turn = self.turn(slot, accept.then_some(Keep::Lamp));
+        self.null(slot, 4);
+        if accept {
+            self.counts.lamps_seen.fetch_add(1, Relaxed);
+            self.lamps.lock().unwrap_or_else(|e| e.into_inner()).push(LampSlot {
+                slot, turn, address, epoch: None, since: 0, prepared: false, visible: false,
+            });
+        }
+    }
+
+    /// Publish only after a full retirement interval. If the TLAS disappears, untag
+    /// immediately but leave the descriptor intact for lists that already read its tag.
+    pub(super) fn light_frame(&self, rays: &Rays) {
+        if !self.rt_lights {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        // Writers lock the place before the list, so take the list out before locking places.
+        let mut lamps = std::mem::take(&mut *self.lamps.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut visible = 0;
+        lamps.retain_mut(|lamp| {
+            let slot = lamp.slot;
+            let _making = self.places.making(slot);
+            if self.turns[slot as usize].load(Relaxed) != lamp.turn {
+                return false;
+            }
+            if self.of(slot) != slot {
+                self.shifts.put(slot, 0);
+                return false;
+            }
+            let epoch = rays.light_scene(lamp.address);
+            if epoch.is_some() && !lamp.prepared {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: lamp.address },
+                    },
+                };
+                for heap in [&self.plain, &self.seen] {
+                    // SAFETY: a live top-level structure in our DXR memory and a slot we still own.
+                    unsafe { self.device.CreateShaderResourceView(None, Some(&desc), heap.at(slot)) };
+                }
+                lamp.prepared = true;
+            }
+            let ready = lamp.ready(epoch, now);
+            if ready != lamp.visible {
+                self.shifts.put(slot, if ready { LIGHT_TLAS } else { 0 });
+                lamp.visible = ready;
+                if ready {
+                    self.counts.lamps_published.fetch_add(1, Relaxed);
+                }
+            }
+            visible += u64::from(ready);
+            true
+        });
+        self.counts.lamps_visible.store(visible, Relaxed);
+        let mut queued = self.lamps.lock().unwrap_or_else(|e| e.into_inner());
+        lamps.append(&mut queued);
+        *queued = lamps;
+    }
+
     /// Writes what `r` describes into the slot (a file texture later).
     pub(crate) fn describe(&self, slot: u32, r: &Says) {
         self.describe_with(slot, r, false);
@@ -1247,6 +1453,8 @@ impl Views {
 
     fn describe_with(&self, slot: u32, r: &Says, last: bool) {
         match r {
+            Says::Shader { desc: Some(d), .. } if self.rt_lights && d[1] == records::STRUCTURE => self.lamp(slot, d[4], d[5]),
+            Says::Placed { unordered: false, desc: d, .. } if self.rt_lights && d[1] == records::STRUCTURE => self.lamp(slot, d[4], d[5]),
             Says::Constant { address, size } => {
                 self.counts.constants.fetch_add(1, Relaxed);
                 self.turn(slot, None);
@@ -1462,6 +1670,7 @@ impl Views {
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t, _) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
+            Keep::Lamp => "RT light view".to_owned(),
         })
     }
 
@@ -1474,6 +1683,7 @@ impl Views {
         match shard.get(&slot)? {
             Keep::Ours(t, _) => Some((t.resource.clone(), t.view(None, false)?.0, Some(t.clone()))),
             Keep::File(t) => Some((t.resource().clone(), t.words, None)),
+            Keep::Lamp => None,
         }
     }
 
@@ -1759,6 +1969,26 @@ impl Views {
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
+    /// Returns the number of calls saved, or zero when the caller must
+    /// perform the ordinary simple copies. Called only on a fresh ring range.
+    pub(super) fn copy_draw_batch(&self, to: u32, from: &[u32]) -> usize {
+        if !(3..=DRAW_COPY_LIMIT).contains(&from.len()) { return 0 }
+        let (mut starts, mut sizes) = ([0; DRAW_COPY_LIMIT], [0; DRAW_COPY_LIMIT]);
+        let n = draw_ranges(from, &mut starts, &mut sizes);
+        if n < 3 { return 0 }
+        let mut sources = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); DRAW_COPY_LIMIT];
+        for (src, &first) in sources[..n].iter_mut().zip(&starts) { *src = self.plain.at(first); }
+        let count = from.len() as u32;
+        // SAFETY: same CBV/SRV/UAV type, distinct heaps, only CPU-readable
+        // descriptors as sources. The n runs cover exactly count entries.
+        // The API consumes all handle and size arrays during this call.
+        unsafe {
+            self.device.CopyDescriptors(1, &self.seen.at(to), Some(&count), n as u32,
+                sources.as_ptr(), Some(sizes.as_ptr()), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        n - 1
+    }
+
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.samplers_anew();
@@ -1811,7 +2041,7 @@ impl Views {
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; v11 RT light views: seen={} published={} visible={}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -1845,6 +2075,9 @@ impl Views {
             self.blocks.most.load(Relaxed),
             self.blocks.count,
             self.blocks.over.load(Relaxed),
+            c.lamps_seen.load(Relaxed),
+            c.lamps_published.load(Relaxed),
+            c.lamps_visible.load(Relaxed),
         )
     }
 }
@@ -2026,7 +2259,117 @@ mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
 
+    #[test]
+    fn v21_sweep_covers_every_slot_once_including_partial_last_round() {
+        let slots: Vec<_> = (0..TITLE).map(|_| AtomicUsize::new(1)).collect();
+        let mut seen = vec![false; TITLE as usize];
+        for first in (0..slots.len()).step_by(SWEEP_SIZE) {
+            let end = (first + SWEEP_SIZE).min(slots.len());
+            let groups = occupied_by_shard(first, &slots[first..end]);
+            for (shard, &bits) in groups.iter().enumerate() {
+                for slot in occupied_slots(first, shard, bits) {
+                    let i = slot as usize;
+                    assert!((first..end).contains(&i));
+                    assert_eq!(i % SHARDS, shard);
+                    assert!(!std::mem::replace(&mut seen[i], true));
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|x| x));
+        let sparse = [AtomicUsize::new(0), AtomicUsize::new(1), AtomicUsize::new(0)];
+        let masks = occupied_by_shard(SHARDS - 1, &sparse);
+        assert!(occupied_slots(SHARDS - 1, 0, masks[0]).eq([SHARDS as u32]));
+        assert!(masks[1..].iter().all(|&m| m == [0; SWEEP_WORDS]));
+    }
+
+    #[test]
+    fn v21_sweep_matches_fallback_for_twins_lamps_and_replaced_slots() {
+        let Some(gpu) = Gpu::get() else { return };
+        let run = |grouped| {
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+            let color = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+            let depth = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 20, 1, 0, 0, 6, 0];
+            let _live = v.textures.of(0x9100, &color).expect("color");
+            let tex = v.textures.of(0x9101, &depth).expect("depth");
+            v.textures.twinned(0x9101, &tex);
+            v.own(17, 0x9101, &depth, None, true);
+            assert_eq!(v.stands_in[17].load(Acquire), tex.twin(0).expect("depth twin").as_raw() as usize);
+            v.lamp(19, super::super::field::ALIGN as u32, 0);
+            let lamp_turn = v.turns[19].load(Relaxed);
+            let last = TITLE - 1;
+            for slot in [18, 18 + SHARDS as u32, 20, last] {
+                v.own(slot, 0x9100, &color, None, false);
+                v.turn(slot, None);
+                assert!(v.is_stale(slot));
+            }
+            // Replace one candidate before the guarded recheck.
+            v.own(20, 0x9100, &color, None, false);
+            v.evict_if_stale(20);
+            v.own(42, 0x9100, &color, None, false);
+            v.stands_in[42].store(1, Release);
+            v.look_through_with(0, grouped);
+            assert_eq!(v.counts.stale.load(Relaxed), 3);
+            assert!(v.is_stale(last));
+            assert!(matches!(v.keeps[19].lock().unwrap().get(&19), Some(Keep::Lamp)));
+            assert_eq!(v.turns[19].load(Relaxed), lamp_turn);
+            v.look_through_with(u64::from(ROUND - 1), grouped);
+            let present = [17, 18, 18 + SHARDS, 20, 42, last as usize].map(|i| v.stands_in[i].load(Acquire) != 0);
+            (v.counts.stale.load(Relaxed), present)
+        };
+        let reference = run(false);
+        assert_eq!(reference, (4, [true, false, false, true, false, false]));
+        assert_eq!(run(true), reference);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
+
+    #[test]
+    fn v11_lamp_slots_exclude_draw_ring_null_and_unaligned_addresses() {
+        let address = super::super::field::ALIGN;
+        assert!(LampSlot::accepts(TITLE - 1, address));
+        assert!(!LampSlot::accepts(TITLE, address));
+        assert!(!LampSlot::accepts(1, 0));
+        assert!(!LampSlot::accepts(1, address + 1));
+    }
+
+    #[test]
+    fn v11_lamp_views_wait_after_first_build_loss_and_address_reuse() {
+        let mut lamp = LampSlot { slot: 1, turn: 1, address: 256, epoch: None, since: 0, prepared: true, visible: false };
+        assert!(!lamp.ready(None, 100));
+        for frame in 101..101 + FRAMES {
+            assert!(!lamp.ready(Some(7), frame));
+        }
+        assert!(lamp.ready(Some(7), 101 + FRAMES));
+        assert!(!lamp.ready(Some(8), 102 + FRAMES));
+        assert!(lamp.ready(Some(8), 102 + 2 * FRAMES));
+        assert!(!lamp.ready(None, 103 + 2 * FRAMES));
+        assert!(!lamp.ready(Some(8), 104 + 2 * FRAMES));
+        assert!(lamp.ready(Some(8), 104 + 3 * FRAMES));
+    }
+
+    #[test]
+    fn v26_draw_ranges_keep_duplicates_gaps_and_source_order() {
+        let (mut starts, mut sizes) = ([0; DRAW_COPY_LIMIT], [0; DRAW_COPY_LIMIT]);
+        assert_eq!(draw_ranges(&[], &mut starts, &mut sizes), 0);
+        assert_eq!(draw_ranges(&[1, 4], &mut starts, &mut sizes), 0);
+        assert_eq!(draw_ranges(&[1; DRAW_COPY_LIMIT + 1], &mut starts, &mut sizes), 0);
+        assert_eq!(draw_ranges(&[1, 2, 3], &mut starts, &mut sizes), 1);
+        assert_eq!(draw_ranges(&[1, 2, 9], &mut starts, &mut sizes), 2);
+        for length in 3..=DRAW_COPY_LIMIT {
+            let slots = [NULL, NULL, 7, 8, 9, 2, 8, 9, 11, 12, 4, 7, 8, 9, 7, 0];
+            let from = &slots[..length];
+            let n = draw_ranges(from, &mut starts, &mut sizes);
+            assert_eq!(n, 1 + from.windows(2).filter(|pair| pair[1] != pair[0] + 1).count());
+            let actual: Vec<_> = (0..n).flat_map(|i| starts[i]..starts[i] + sizes[i]).collect();
+            assert_eq!(actual, from);
+        }
+        assert_eq!(draw_ranges(&[NULL; DRAW_COPY_LIMIT], &mut starts, &mut sizes), DRAW_COPY_LIMIT);
+    }
 
     #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {
@@ -2078,6 +2421,9 @@ mod tests {
             assert_eq!(words, (3..9).map(|n| v.word(n, packed)).collect::<Vec<_>>());
         }
         v.copy(Views::ring_slot(2, 7), 3, 5);
+        assert_eq!(v.copy_draw_batch(Views::ring_slot(2, 13), &[3, 4, 5]), 0);
+        assert_eq!(v.copy_draw_batch(Views::ring_slot(2, 13), &[3, 4, 7]), 0);
+        assert_eq!(v.copy_draw_batch(Views::ring_slot(2, 13), &[3, 4, 7, 5, 6, 3]), 3);
         v.sampler(127, &as_desc::<D3D12_SAMPLER_DESC, 13>(&[0x55, 1, 2, 3, 0, 16, 1, 0, 0, 0, 0, 0, 0x4480_0000]));
         gpu.run(|l| {
             // SAFETY: heaps of ours on a list of ours.
