@@ -67,3 +67,11 @@ The paired precipitation adjustment builds on the existing rain fix by Enlil, kG
 ## v2.1.0 Native performance work
 
 The bounded barrier storage and descriptor sweep draw on [Tequila Native PR #392](https://github.com/recompdev/tequila/pull/392) by MagdalenaBaie, reviewed at 78a0b9b7. The local implementations retain Cuba Libre's descriptor types and resource lifetime checks. The worker state restoration follows the [prior upstream wait logic](https://github.com/recompdev/tequila/blob/dc9231d5cbbde13a357e1c938f038ff3d7272c9a/native/crates/tequila-pc/src/engine/futex.rs#L438-L474). The Tequila license and existing notices continue to apply.
+
+## Cuba Libre v3.1.0
+
+Adapted from [Tequila Native v1.0.1-rc1](https://github.com/Ememas07/tequila/releases/tag/v1.0.1-rc1), GPL-3.0-or-later.
+
+- [freshdyn0, PR 87](https://github.com/Ememas07/tequila/pull/87), after LarpSandwich Native. The temporal index for hair, foliage and soft shadow edges is extended on identified full writes in long_noise.rs.
+- [Compute readbacks](https://github.com/Ememas07/tequila/commit/e44208d6), originally 600fda25. Separate counters for compute and graphics queues, including both queue orders in recorder tests.
+- [RR surface lifetime](https://github.com/Ememas07/tequila/commit/92369937), adapted from Darner fdfb78aa by trustno1-coder. The retirement guard covers Cuba Libre's map handoff as well.
