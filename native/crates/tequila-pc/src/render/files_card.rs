@@ -294,6 +294,20 @@ enum Allocation {
     OnlyFree,
 }
 
+fn v31_refit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("CUBA_V31_REFIT"))
+}
+
+fn v31_defer(kind: usize, short: bool, persistent: bool, used: u64, free: u64, all: u64) -> bool {
+    kind == 1 && short && persistent && free < all / 8 && used >= HEAP[1] / 3
+}
+
+fn v31_cool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("CUBA_V31_COOL"))
+}
+
 fn pack_holes() -> bool {
     static PACK: OnceLock<bool> = OnceLock::new();
     *PACK.get_or_init(|| super::dlss_inputs::says("TEQUILA_R14_HEAPS"))
@@ -525,6 +539,9 @@ pub(super) struct Tex {
     pub(super) by: Mutex<Vec<u64>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TailMiss { Failed, Layout, Busy, NotPlaced, UnknownSize, WouldPinMore }
+
 impl Tex {
     /// For the levels of `key` from `first` on. The card is asked for it when somebody needs it.
     pub(super) fn new(card: &Arc<Card>, key: &Key, layout: &Layout, first: u32) -> Arc<Tex> {
@@ -590,33 +607,37 @@ impl Tex {
     /// Never pin a larger allocation than a separate upload would use, even
     /// after the original handle goes away. No allocation, GPU wait or driver
     /// query under the books lock. An unknown size takes the normal path.
-    pub(super) fn tail_footprint(&self, wanted: &Tex) -> Option<u64> {
-        // Failed command recordings also complete their queued jobs to
-        // release waiters. Never treat those publications as proof of data.
-        if self.card.counts.failed.load(Relaxed) != 0 {
-            return None;
-        }
+    pub(super) fn tail_footprint(&self, wanted: &Tex) -> Result<u64, TailMiss> {
+        // Failed jobs can still be signalled. Never use them as a source.
+        if self.card.counts.failed.load(Relaxed) != 0 { return Err(TailMiss::Failed); }
         let d = wanted.desc;
-        if self.base != self.held || wanted.base != wanted.held || self.held + 1 != wanted.held
-            || self.levels != wanted.levels + 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        if self.held.checked_add(1) != Some(wanted.held) || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
             || d.DepthOrArraySize != 1 || !Arc::ptr_eq(&self.card, &wanted.card)
-            || self.desc.Dimension != d.Dimension || self.desc.DepthOrArraySize != 1
-            || self.desc.Format != d.Format || (self.desc.Width >> 1).max(1) != d.Width
-            || (self.desc.Height >> 1).max(1) != d.Height
+            || self.desc.Dimension != d.Dimension || self.desc.DepthOrArraySize != 1 || self.desc.Format != d.Format
         {
-            return None;
+            return Err(TailMiss::Layout);
         }
-        let bytes = match &*self.made.try_lock().ok()? {
+        // Some block-compressed dimensions force the resource to begin at
+        // mip 0 for BOTH requests. Equal physical descriptors imply equal
+        // allocation cost. The logical first mip still belongs to the view.
+        let identical = self.base == wanted.base && self.levels == wanted.levels && self.desc == d;
+        if !identical && (self.base != self.held || wanted.base != wanted.held
+            || self.levels != wanted.levels + 1 || (self.desc.Width >> 1).max(1) != d.Width
+            || (self.desc.Height >> 1).max(1) != d.Height)
+        {
+            return Err(TailMiss::Layout);
+        }
+        let bytes = match &*self.made.try_lock().map_err(|_| TailMiss::Busy)? {
             Stand::There(m) => m.place.bytes,
-            _ => return None,
+            _ => return Err(TailMiss::NotPlaced),
         };
-        if bytes == STEP[0] {
-            return Some(bytes);
-        }
+        if identical || bytes == STEP[0] { return Ok(bytes); }
         let key = (d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, wanted.finest <= STEP[1]);
-        let entries = self.card.sizes.entries.try_read().ok()?;
-        let &(original, _, size) = entries.get(&key)?;
-        (original == d && bytes <= size).then_some(bytes)
+        let entries = self.card.sizes.entries.try_read().map_err(|_| TailMiss::Busy)?;
+        let &(original, _, size) = entries.get(&key).ok_or(TailMiss::UnknownSize)?;
+        if original != d { return Err(TailMiss::Layout); }
+        if bytes > size { return Err(TailMiss::WouldPinMore); }
+        Ok(bytes)
     }
 
     fn make(&self, request: Allocation) -> Option<Arc<Made>> {
@@ -830,6 +851,11 @@ pub(super) struct Counts {
     v30_batches: AtomicU64,
     v30_partial: AtomicU64,
     v30_retired_bytes: AtomicU64,
+    v31_scouts: AtomicU64,
+    v31_returns: AtomicU64,
+    v31_refits: AtomicU64,
+    v31_fit_bytes: AtomicU64,
+    v31_cooldowns: AtomicU64,
     v23_packed: AtomicU64,
     v23_reopened: AtomicU64,
     v23_only_free: AtomicU64,
@@ -884,6 +910,8 @@ pub(super) fn trace(line: &mut String) {
         n(&c.v29_batches), n(&c.v29_partial), n(&c.v29_retired_bytes) >> 10);
     let _ = write!(line, " sum_v30_batches={} sum_v30_partial={} sum_v30_retired_kib={}",
         n(&c.v30_batches), n(&c.v30_partial), n(&c.v30_retired_bytes) >> 10);
+    let _ = write!(line, " sum_v31_scouts={} sum_v31_returns={} sum_v31_refits={} sum_v31_fit_kib={} sum_v31_cooldowns={}",
+        n(&c.v31_scouts), n(&c.v31_returns), n(&c.v31_refits), n(&c.v31_fit_bytes) >> 10, n(&c.v31_cooldowns));
     let Ok(heaps) = card.heaps.try_lock() else { return };
     let (mut local, mut other, mut free, mut span, mut pending) = (0u64,0u64,0u64,0u64,0u64);
     for h in heaps.iter().flatten().flatten() {
@@ -1019,6 +1047,34 @@ impl Card {
         })
     }
 
+    // On a miss, one *already dead* resource can be enough to avoid growing
+    // a 32 MiB heap. The normal worker only returns a bounded batch before
+    // recording and cleans the rest after it has issued all pending lists.
+    // Inspect at most 128 recently released slots. Never look at a live Tex
+    // or a flight, wait on a fence, or call a driver under both locks.
+    fn reclaimable(&self, heaps: &Heaps, kind: usize, bytes: u64) -> Option<(ID3D12Resource, Place)> {
+        let mut graves = self.graves.try_lock().ok()?;
+        let completed = self.completed.load(Relaxed);
+        let mut pick = None;
+        let mut best = u64::MAX;
+        for (i, (_, p)) in graves.iter().enumerate().rev().take(128) {
+            if p.kind != kind { continue; }
+            let Some(Some(h)) = heaps[kind].get(p.heap) else { continue };
+            if h.beside || h.spare || h.pending || h.closing.is_some() || h.ready > completed
+                || h.ready == u64::MAX || h.bytes != HEAP[kind] || !h.of.contains_key(&p.at) { continue; }
+            let holes = &h.stretches.free;
+            let before = holes.range(..p.at).next_back().filter(|(at, n)| **at + **n == p.at).map_or(0, |(_, n)| *n);
+            let after = holes.get(&(p.at + p.bytes)).copied().unwrap_or(0);
+            let span = before + p.bytes + after;
+            if span >= bytes && span < best {
+                pick = Some(i);
+                best = span;
+                if span == bytes { break; }
+            }
+        }
+        pick.map(|i| graves.swap_remove(i))
+    }
+
     /// A stretch of a heap of this kind for a texture, and the heap.
     fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>, request: Allocation) -> Result<Option<(ID3D12Heap, Place)>, String> {
         // Only local uploads large enough to break up a 32 MiB heap need
@@ -1062,6 +1118,8 @@ impl Card {
         // without advancing migrations, eviction, or the urgent path.
         let early = enabled && (adaptive || small) && !short && tier >= 2;
         let mut gate = None;
+        let mut returned = false;
+        let mut checked_retired = false;
         let (heaps, full) = loop {
             let mut heaps = lock(&self.heaps);
             // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
@@ -1082,6 +1140,11 @@ impl Card {
                     h.empty = None;
                     h.used += bytes;
                     h.of.insert(at, of.clone());
+                    if returned {
+                        // This counts successful retries, not guaranteed VRAM savings.
+                        self.counts.v31_refits.fetch_add(1, Relaxed);
+                        self.counts.v31_fit_bytes.fetch_add(bytes, Relaxed);
+                    }
                     if medium && packed != Hole::First {
                         self.counts.v23_packed.fetch_add(1, Relaxed);
                     }
@@ -1165,6 +1228,21 @@ impl Card {
                             return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes, ready: h.ready })));
                         }
                     }
+                }
+            }
+            // No fit in any existing heap, including the usual cancellation
+            // and recycling paths. One retry at most, always through take's
+            // normal first-fit, ownership and residency checks.
+            if local && bytes <= HEAP[1] && !checked_retired && self.recycling() && v31_refit() {
+                checked_retired = true;
+                self.counts.v31_scouts.fetch_add(1, Relaxed);
+                if let Some(dead) = self.reclaimable(&heaps, kind, bytes) {
+                    drop(heaps);
+                    drop(gate.take());
+                    Worker::retire(self, vec![dead]);
+                    self.counts.v31_returns.fetch_add(1, Relaxed);
+                    returned = true;
+                    continue;
                 }
             }
             if self.residency.is_none() || gate.is_some() { break (heaps, full); }
@@ -1384,10 +1462,18 @@ impl Card {
                 chosen
             };
             if let Some(heap) = chosen && let Some(h) = &mut heaps[heap] {
-                if rebound && h.bytes == HEAP[kind]
+                // During actual demotion v28 stands down below 256 MiB.
+                // Keep one expensive recently undone optional move out of
+                // this batch there too, using the SAME cooldown, only for
+                // local 32 MiB heaps with modest free space. Mandatory
+                // migrations above and nearly empty sources always proceed.
+                let cool = !rebound && self.reuse_heaps && self.pace_moves
+                    && v31_defer(kind, short, hint.retire_early, h.used, free, all) && v31_cool();
+                if (rebound || cool) && h.bytes == HEAP[kind]
                     && v28_defer(now, rebounded[kind], deferred[kind], h.used, h.bytes, free, all)
                 {
                     deferred[kind] = Some(now);
+                    if cool { self.counts.v31_cooldowns.fetch_add(1, Relaxed); }
                     self.counts.v28_deferred.fetch_add(1, Relaxed);
                     self.counts.v28_candidate_bytes.fetch_add(h.used, Relaxed);
                     continue;
@@ -1792,7 +1878,7 @@ impl Card {
              v11_async_heaps={} heap_calls={} heap_us={} heap_max_us={} heap_async={} heap_fallback={} v11_reuse_heaps={} heap_saved={} heap_hits={}; v16_tighter_uploads={} v16_pending_reused={}; v18_early_packs={} v18_inner_exact={} v21_small_packs={} v22_rebound_skips={}; v23_packed={} v23_reopened={} v23_only_free={}; \
              v24_pair_pending_bytes={} v24_pair_peak_bytes={} v24_pair_total_bytes={}; v25_idle_heaps={} v25_idle_bytes={}; \
              v26_heaps={} v26_recycled_heaps={} v26_recycled_capacity_bytes={} v26_early_retired_bytes={} v26_async_busy={} v26_async_margin={}; v27_pressure_fits={} v27_pressure_upload_bytes={}; v28_deferred={} v28_candidate_bytes={}; v29_batches={} v29_partial={} v29_retired_bytes={}; \
-             v30_batches={} v30_partial={} v30_retired_bytes={}",
+             v30_batches={} v30_partial={} v30_retired_bytes={} v31_scouts={} v31_returns={} v31_refits={} v31_fit_bytes={} v31_cooldowns={}",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -1829,6 +1915,7 @@ impl Card {
             n(&c.v28_deferred), n(&c.v28_candidate_bytes),
             n(&c.v29_batches), n(&c.v29_partial), n(&c.v29_retired_bytes),
             n(&c.v30_batches), n(&c.v30_partial), n(&c.v30_retired_bytes),
+            n(&c.v31_scouts), n(&c.v31_returns), n(&c.v31_refits), n(&c.v31_fit_bytes), n(&c.v31_cooldowns),
         )
     }
 }
@@ -2333,6 +2420,100 @@ mod tests {
         Arc::new(card)
     }
 
+
+    #[test]
+    fn v31_mip_reasons_and_block_aligned_views() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut inner = Arc::into_inner(Card::new(&gpu.device).unwrap()).unwrap();
+        inner.broken_blocks = false;
+        let card = Arc::new(inner);
+        let bc = described(3, 16, 16, 1, 5, 98);
+        let layout = tiles::layout(&bc).unwrap();
+        let base = Tex::new(&card, &bc, &layout, 0);
+        let previous = Tex::new(&card, &bc, &layout, 3);
+        let wanted = Tex::new(&card, &bc, &layout, 4);
+        assert_eq!((previous.base, wanted.base), (0, 0));
+        assert_eq!(base.tail_footprint(&wanted), Err(TailMiss::Layout));
+        assert_eq!(previous.tail_footprint(&wanted), Err(TailMiss::NotPlaced));
+        assert!(previous.there().is_some());
+        assert_eq!(previous.tail_footprint(&wanted), Ok(previous.bytes()));
+        let held = lock(&previous.made);
+        assert_eq!(previous.tail_footprint(&wanted), Err(TailMiss::Busy));
+        drop(held);
+        let large = described(3, 512, 512, 1, 5, 28);
+        let ll = tiles::layout(&large).unwrap();
+        let full = Tex::new(&card, &large, &ll, 0);
+        let half = Tex::new(&card, &large, &ll, 1);
+        assert!(full.there().is_some());
+        assert_eq!(full.tail_footprint(&half), Err(TailMiss::UnknownSize));
+        assert!(half.there().is_some());
+        assert_eq!(full.tail_footprint(&half), Err(TailMiss::WouldPinMore));
+        card.counts.failed.store(1, Relaxed);
+        assert_eq!(previous.tail_footprint(&wanted), Err(TailMiss::Failed));
+        drop((base, previous, wanted, full, half));
+        Worker::recycle(&card);
+        card.empties();
+    }
+
+    #[test]
+    fn v31_pressure_avoids_only_expensive_repeated_copies() {
+        let n = HEAP[1];
+        assert!(v31_defer(1, true, true, n / 2, 2 * n, 24 * n));
+        assert!(!v31_defer(1, true, false, n / 2, 2 * n, 24 * n));
+        assert!(!v31_defer(1, false, true, n / 2, 2 * n, 24 * n));
+        assert!(!v31_defer(0, true, true, n / 2, 2 * n, 24 * n));
+        assert!(!v31_defer(1, true, true, n / 4, 2 * n, 24 * n));
+        assert!(!v31_defer(1, true, true, n / 2, 3 * n, 24 * n));
+    }
+
+    #[test]
+    fn v31_pressure_refit_rechecks_after_final_release_and_only_on_upload() {
+        let Some(gpu) = Gpu::get() else { return };
+        for pressure in [false, true] {
+            let card = v16_card(&gpu.device, true);
+            card.recycle_heaps.set(true).unwrap();
+            let key = described(3, 1024, 1024, 1, 1, 28);
+            let layout = tiles::layout(&key).unwrap();
+            let parent = Tex::new(&card, &key, &layout, 0).there().unwrap();
+            let p = parent.place;
+            assert_eq!(p.kind, 1);
+            let take = |n, how| card.take_guarded(1, n, &Weak::new(), how, true, 2, pressure, pressure).unwrap().map(|(_, p)| p);
+            // Both fragments are too small on their own. Retiring p joins them.
+            let gap = take(1 << 20, Allocation::Upload).unwrap();
+            let live = take(HEAP[1] - p.bytes - gap.bytes, Allocation::Upload).unwrap();
+            assert_eq!(live.heap, p.heap);
+            card.give(gap);
+            let need = p.bytes + gap.bytes;
+            let in_list = parent.clone();
+            drop(parent);
+            assert!(card.reclaimable(&lock(&card.heaps), 1, need).is_none());
+            drop(in_list);
+            assert!(take(need, Allocation::OnlyFree).is_none());
+            assert_eq!(lock(&card.graves).len(), 1);
+            {
+                let mut heaps = lock(&card.heaps);
+                let held = lock(&card.graves);
+                assert!(card.reclaimable(&heaps, 1, need).is_none());
+                drop(held);
+                heaps[1][p.heap].as_mut().unwrap().pending = true;
+                assert!(card.reclaimable(&heaps, 1, need).is_none());
+                heaps[1][p.heap].as_mut().unwrap().pending = false;
+                assert!(card.reclaimable(&heaps, 1, need + 1).is_none());
+            }
+            let placed = take(need, Allocation::Upload).unwrap();
+            let used = pressure && v31_refit();
+            assert_eq!(placed.heap == p.heap, used);
+            assert_ne!((placed.heap, placed.at), (live.heap, live.at));
+            assert_eq!(card.counts.v31_refits.load(Relaxed), u64::from(used));
+            assert_eq!(card.counts.heap_calls.load(Relaxed), if used { 1 } else { 2 });
+            println!("v31 slot retry pressure={pressure} reused={used} heap_mib={}", card.memory().0 >> 20);
+            card.give(live);
+            card.give(placed);
+            Worker::recycle(&card);
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+        }
+    }
 
     #[test]
     fn v28_defer_requires_costly_recent_regrowth_and_a_cooldown() {

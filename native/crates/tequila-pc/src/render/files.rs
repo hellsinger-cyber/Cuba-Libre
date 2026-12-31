@@ -728,6 +728,7 @@ struct Counts {
     tail_shared: AtomicU64,
     tail_published: AtomicU64,
     tail_bytes: AtomicU64,
+    tail_miss: [AtomicU64; 6],
     /// Valid streamed views returned, including repeated use. One increment per view.
     view_mips: [AtomicU64; 4],
     retired_outside: AtomicU64,
@@ -996,7 +997,15 @@ impl Files {
                 && s.tail_ready && s.users > 0 && s.key == r.key && s.tex.held == parent.first
             {
                 self.counts.tail_ready.fetch_add(1, Relaxed);
-                if let Some(bytes) = s.tex.tail_footprint(wanted) {
+                let cost = s.tex.tail_footprint(wanted);
+                if let Err(miss) = cost {
+                    use super::files_card::TailMiss::*;
+                    let reason = match miss {
+                        Failed => 0, Layout => 1, Busy => 2, NotPlaced => 3, UnknownSize => 4, WouldPinMore => 5,
+                    };
+                    self.counts.tail_miss[reason].fetch_add(1, Relaxed);
+                }
+                if let Ok(bytes) = cost {
                     s.users += 1;
                     tex = Some(s.tex.clone());
                     name = Some(parent);
@@ -1792,7 +1801,7 @@ impl Files {
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
              R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={} \
-             v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={}",
+             v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={} v31_tail_failed={} v31_tail_layout={} v31_tail_busy={} v31_tail_unplaced={} v31_tail_unknown={} v31_tail_larger={}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1829,6 +1838,7 @@ impl Files {
             n(&c.retired_outside), n(&c.demand_frames), u8::from(self.share_uploads),
             n(&c.scene_limits), n(&c.scene_early_entries), n(&c.scene_early_bytes),
             u8::from(self.share_tails), n(&c.tail_checks), n(&c.tail_ready), n(&c.tail_shared), n(&c.tail_bytes), n(&c.tail_published),
+            n(&c.tail_miss[0]), n(&c.tail_miss[1]), n(&c.tail_miss[2]), n(&c.tail_miss[3]), n(&c.tail_miss[4]), n(&c.tail_miss[5]),
         )
     }
 }
