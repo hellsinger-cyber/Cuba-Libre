@@ -63,8 +63,8 @@ fn compare_programs(
     compare_revision(gpu, [width, height], programs, rain, timed, baseline, false, pixel)
 }
 
-/// With v20, benchmark the same weather program before and after the
-/// change. Both passes read exactly the same prebuilt FP16 surface.
+/// With v20, compare the detail program with its predecessor or Quality's
+/// original PEAKS pass. Both read exactly the same prebuilt FP16 surface.
 fn compare_revision(
     gpu: &Gpu, [width, height]: [u32; 2], programs: [usize; 2], rain: f32, timed: bool,
     baseline: bool, v20: bool, pixel: impl Fn(u32, u32) -> Pixel,
@@ -94,7 +94,7 @@ fn compare_revision(
     });
     let mut code = programs.map(|n| PROGRAMS[n]);
     if v20 {
-        assert!(!baseline && programs[0] == programs[1]);
+        assert!(!baseline && (programs[0] == programs[1] || programs[0] == PEAKS));
         code[1] = detail_code(programs[1]);
     }
     if baseline {
@@ -114,6 +114,8 @@ fn compare_revision(
     };
     if timed {
         let labels = match (baseline, programs[1]) {
+            (_, RAIN) if v20 && programs[0] == PEAKS => ["v30-quality", "v31-quality-wet"],
+            (_, DAY) if v20 && programs[0] == PEAKS => ["v30-quality", "v31-quality-dry"],
             (_, RAIN) if v20 => ["v19-wet", "v20-wet"],
             (_, DAY) if v20 => ["v19-dry", "v20-dry"],
             (true, RAIN) => ["rain13", "rain14"],
@@ -485,6 +487,20 @@ fn v20_detail_gpu_cost() {
             let [old, new] = compare_revision(&gpu, size, [p; 2], 0.5, true, false, true, road20);
             let at = (size[0] * 7 + 25) as usize;
             assert!(new[at][0] < old[at][0]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "dedicated D3D12 timing, no game"]
+fn v31_quality_gpu_cost() {
+    let gpu = Gpu::get().expect("D3D12 timestamps");
+    for size in [[1920, 1080], [2560, 1440]] {
+        for p in [DAY, RAIN] {
+            let [old, new] = compare_revision(&gpu, size, [PEAKS, p], 0.5, true, false, true, road20);
+            assert!(old != new, "detail filter should affect the road fixture");
+            // Compare equivalent contact corners on and off a group boundary.
+            assert_eq!(new[(size[0] * 3 + 4) as usize][0], new[(size[0] * 7 + 15) as usize][0]);
         }
     }
 }

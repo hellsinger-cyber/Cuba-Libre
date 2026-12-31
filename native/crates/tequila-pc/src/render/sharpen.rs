@@ -92,7 +92,7 @@ fn detail_code(which: usize) -> &'static [u8] {
     match which {
         DAY => include_bytes!("../../shaders/rcas_hdr_day20.dxbc"),
         RAIN => include_bytes!("../../shaders/rcas_hdr_rain20.dxbc"),
-        _ => unreachable!("only the Ultra Quality daylight pair"),
+        _ => unreachable!("only the daylight pair"),
     }
 }
 
@@ -128,7 +128,7 @@ fn groups_for(kind: Kind, program: usize, size: [u32; 2]) -> [u32; 2] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Route { Ordinary, Tiled, Light, Day }
+pub(super) enum Route { Ordinary, Tiled, Light, Day, QualityDay }
 
 fn select_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool) -> Route {
     if light && render == [1472, 832] && output == [1920, 1080] && quality == 2 {
@@ -140,14 +140,16 @@ fn select_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool) -
     }
 }
 
-// Choose by the actual DLSS dimensions. Preserve the prior program for native
-// DLAA, non-UQ inputs, a disabled preset, or a rejected daylight pipeline.
-fn fidelity_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool, day: bool) -> Route {
+// DLSS uses mode 2 for both presets. Daylight reads the upscaled surface,
+// so these two Quality inputs can use the existing dry and wet programs.
+// Keep the original route per preset if the driver declines the pair.
+fn fidelity_route(render: [u32; 2], output: [u32; 2], quality: i32, light: bool, day: bool, quality_day: bool) -> Route {
     let old = select_route(render, output, quality, light);
-    if day && light && quality == 2 && matches!(old, Route::Light | Route::Tiled) {
-        Route::Day
-    } else {
-        old
+    if !day || !light || quality != 2 { return old; }
+    match (render, output) {
+        ([1280, 720], [1920, 1080]) | ([1712, 960], [2560, 1440]) if quality_day => Route::QualityDay,
+        _ if matches!(old, Route::Light | Route::Tiled) => Route::Day,
+        _ => old,
     }
 }
 
@@ -155,7 +157,7 @@ fn original_route(route: Route, output: [u32; 2]) -> Route {
     match (route, output) {
         (Route::Day, [1920, 1080]) => Route::Light,
         (Route::Day, [2560, 1440]) => Route::Tiled,
-        (Route::Day, _) => Route::Ordinary,
+        (Route::Day | Route::QualityDay, _) => Route::Ordinary,
         _ => route,
     }
 }
@@ -170,7 +172,9 @@ pub(super) fn route(render: [u32; 2], output: [u32; 2], quality: i32) -> Route {
             super::dlss_inputs::says("TEQUILA_R17_WIDE"),
             super::dlss_inputs::says("TEQUILA_R18_SMOOTH_WIDE"),
         ));
-    fidelity_route(render, output, quality, *on, *day)
+    static QUALITY_DAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let quality_day = QUALITY_DAY.get_or_init(|| super::dlss_inputs::says("CUBA_V31_QUALITY_DAY"));
+    fidelity_route(render, output, quality, *on, *day, *quality_day)
 }
 
 // Both profiles run the same light shader. Keep the global opt-out and
@@ -264,7 +268,7 @@ struct All {
     day_failed: bool,
     rain_failed: bool,
     broken: bool,
-    said: Option<(usize, [u32; 2])>,
+    said: Option<(usize, [u32; 2], Route)>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -303,7 +307,7 @@ impl All {
         let enabled = enabled && (size != [2560, 1440] || *QHD.get_or_init(|| super::dlss_inputs::says("TEQUILA_R12_RCAS")));
         let normal = active(kind, hdr);
         let nvidia = super::is_nvidia();
-        if route == Route::Day && normal == PEAKS && nvidia && enabled && !self.day_failed
+        if matches!(route, Route::Day | Route::QualityDay) && normal == PEAKS && nvidia && enabled && !self.day_failed
             && matches!(size, [1920, 1080] | [2560, 1440])
         {
             if self.passes[DAY].is_none() {
@@ -311,7 +315,7 @@ impl All {
                     Ok(pass) => self.passes[DAY] = Some(pass),
                     Err(why) => {
                         self.day_failed = true;
-                        tracing::warn!("Cuba Libre 1.2: reverting to 1.1 edge filter: {why}");
+                        tracing::warn!("Cuba Libre 3.1: Daylight unavailable for {route:?}, restoring previous filter: {why}");
                     }
                 }
             }
@@ -421,12 +425,13 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     if let Some(pass) = &mut all.passes[which] {
         let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
         pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], groups_for(kind, which, size));
-        if all.said.replace((which, size)) != Some((which, size)) {
+        if all.said.replace((which, size, route)) != Some((which, size, route)) {
+            let mode = if route == Route::QualityDay { "Quality" } else { "Ultra Quality" };
             if which == RAIN {
-                tracing::info!("Cuba Libre 1.4: Rain Fidelity active with Daylight edges, {}x{}, wet_strength={wet:.3}", size[0], size[1]);
+                tracing::info!("Cuba Libre 3.1: Rain Fidelity active with Daylight edges, DLSS {mode} {}x{}, wet_strength={wet:.3}", size[0], size[1]);
             }
             if which == DAY {
-                tracing::info!("Cuba Libre 1.4: Daylight edges active with Image Clarity, DLSS Ultra Quality {}x{}, HDR RCAS 16x8", size[0], size[1]);
+                tracing::info!("Cuba Libre 3.1: Daylight edges active with Image Clarity, DLSS {mode} {}x{}, HDR RCAS 16x8", size[0], size[1]);
             }
             if which == PEAKS { tracing::info!("Private R21: RCAS isolated highlight guard active"); }
             if which == WIDE { tracing::info!("Private R21: 1080p Ultra Quality HDR shadow and light guard active (16x8)"); }
