@@ -1,28 +1,13 @@
-# Cuba Libre local test build
+# Cuba Libre v3.1.0 · Stability
 
-## v2.1.0 Ultra Quality Performance
+Private Windows x64 playtest of an independent Tequila Native fork.
 
-This local build keeps the v2.0.0 shaders and visual settings. It targets 1920×1080 and 2560×1440 DLSS Ultra Quality with hardware ray tracing and either XeSS 2× or DLSS 3× frame generation. Native DLAA remains selectable.
+**New:** bounded texture-memory reuse, reduced repeated optional relocation under sustained pressure, exact-layout compressed mip sharing, improved Daylight/Rain filters at DLSS Quality (1080p/1440p), and selected community RC1 noise, copy ordering and RR surface lifetime corrections. Earlier fidelity options stay available. NVIDIA mesh packing remains off.
 
-* Three additional cached pipeline variants have priority within the same 6,144-entry warm-up limit. Compatibility checks still apply to every entry.
-* Under memory pressure, 32 MiB texture heaps can fill smaller gaps with 512–960 KiB uploads. The VRAM estimate takes the actual internal render size into account. It does not allocate memory or reduce texture detail.
-* When DLSS uses an intermediate sharpening texture, it groups independent D3D12 transitions before and after the pass. The dependency between the DLSS write and the sharpening read is unchanged.
-* The recorder reuses temporary CPU storage between barrier batches. Each descriptor sweep checks occupied slots together by shard, then rechecks stale candidates before clearing them. A worker that returns from a timed wait restores its awake state if no producer claimed it.
-* The process priority, wake ordering and allocator purge delay are unchanged. No new in-game performance result is available yet.
+**Verified on RTX 3050 8 GB / i5-10400F / 32 GB:** 65 targeted renderer test groups passed, 147/147 selected cache pipelines accepted, isolated allocation scenario 64 → 32 MiB, 1440p dry HDR filter median 0.375 → 0.273 ms. These are technical measurements, not gameplay FPS gains. v3.1.0 gameplay testing is pending. See the [validation notes](docs/cuba-libre/v3.1.0-validation.md).
 
-Set `CUBA_LIBRE_V21_PSO=0` to compare with the previous warm-up list or `CUBA_LIBRE_V21_VIEWS_SWEEP=0` for the previous per-slot scan. Use the separate v2.0.0 installation for the complete baseline.
+**Downloads:** Windows runtime ZIP, corresponding source ZIP, SHA256SUMS.txt. Extract to a new folder. Your own complete, legally obtained compatible game installation is required. No game files, personal profiles, saves or driver caches are included. The package is unsigned; initial Native preparation may be required. Read INSTALL.md and verify SHA-256 before running.
 
-## v2.0.0 Character & Motion Fidelity
+**Playtest target:** Series S, 1440p DLSS Quality, XeSS 2×, hardware RT, Smooth. Compare the same route before and after leaving an interior, with six minutes of busy traffic and warmed caches. Report real FPS, 1% lows, sustained dips and image-quality regressions.
 
-This local test build uses v1.9.0 as its baseline. It keeps the paint, rain, water, RT, DLAA and frame generation options. The targets are 1920×1080 and 2560×1440 with DLSS Ultra Quality, Smooth or High lighting, Daylight edges and the standard RCAS sharpener.
-
-* **Road detail.** Fine isolated light and dark specks receive less added contrast. The filter uses the same five samples as before.
-* **Wheel contact.** The filter detects shallower steps in shadow edges in a wider range of dark tones. A straight continuous line still has a quiet axis. This spatial filter has no object IDs.
-* **Motion.** Smaller changes in fine details can receive less extra sharpening as they move across the pixel grid. The filter has no frame history. It cannot repair all interpolation artifacts.
-* **Characters.** The existing indirect light pass adjusts transmission through material 19 with a valid skin profile. This includes NPCs that use the same material. Neutral profiles stay neutral. The detail filter protects straight seams. There is no separate clothing identification or global colour adjustment.
-* **Pipeline priority.** Six draw variants from a completed mission join the protected group of 96. They must pass the usual compatibility checks. The local warm-up limit stays at 6,144.
-* **Camera changes.** XeSS and Streamline reset history when the new view lies entirely behind the previous camera. Streamline can avoid one redundant HUD-free copy while real frames continue after a gap. The last warm-up step stays intact.
-
-For comparison, set one environment variable to 0 before opening the launcher. `CUBA_V20_DETAIL` selects the previous edge filter, `CUBA_V20_SKIN` restores the previous transmission profile and `CUBA_LIBRE_V20_PSO` restores the earlier priority list. Close both the game and launcher between runs. The separate v1.9.0 installation is the complete reference.
-
-The new installation checks its path, driver and cache inventory. A new shader requires a different pipeline key. No in-game FPS result has been established for this build.
+Credits and licensing: see ATTRIBUTION.md, THIRD-PARTY-NOTICES.md and LICENSE. Experimental, no guarantees.

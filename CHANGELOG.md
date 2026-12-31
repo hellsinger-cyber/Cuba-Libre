@@ -1,5 +1,16 @@
 # Cuba Libre changes
 
+## v3.1.0 Stability
+
+- Bounded reuse of free texture space under pressure, guarded optional relocation cooldown, exact-layout block-compressed tail sharing and improved memory demotion attribution.
+- Selected community RC1 temporal sequence, GPU copy ordering and RR surface lifetime corrections. Mesh packing remains excluded.
+- Daylight and Rain Fidelity now support DLSS Quality at 1080p and 1440p. Earlier visual controls retained.
+- 65 targeted renderer test groups passed; 147 selected cache items accepted. Game performance and visual comparison remain pending. See [validation](docs/cuba-libre/v3.1.0-validation.md).
+
+## v3.0.0 Stability
+
+- Earlier response to memory pressure, guarded texture reuse adapted from Beddie, expanded GPU draw diagnostics. The reference drive still had a sustained slowdown; v3.1.0 targets it.
+
 ## v2.9.0 Stability
 
 The private profile continues from a separate copy of v2.8.0. It uses Series S, 2560×1440, DLSS Quality, XeSS Frame Generation 2×, hardware ray tracing and Smooth lighting. Native DLAA remains available. Saves and cache updates stay in the version you play.

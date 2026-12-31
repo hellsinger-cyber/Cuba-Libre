@@ -1,6 +1,6 @@
-# Build Cuba Libre v2.9.0 Stability on Windows
+# Build Cuba Libre v3.1.0 Stability on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v2.9.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v3.1.0 source.
 
 ## Tools
 
@@ -27,7 +27,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 1. Compiles the TypeScript frontend and uses its local assets.
 2. Builds the Native library and bootstrap, then the x86-64-v3 host with `native-pack`. The host embeds the matching Native files, the Agility core and a pipeline descriptor list. The compressed input in `packaging` contains program identifiers and state descriptions. It is independent of the player's hardware and contains no compiled driver cache.
 3. Runs targeted launcher tests in temporary directories, then builds the Tauri launcher. Each invocation generates a shared build ID for its binaries. Do not mix builds.
-4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v2.1.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
+4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v3.1.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
