@@ -88,7 +88,7 @@ fn compare_revision(
     gpu.write_buffer(&data, 0, &image);
     gpu.copy_rows(&from, &data, format, size, pitch, true);
     let params = programs.map(|n| {
-        let mut c = constants(Kind::Rcas, 0.2, size, true);
+        let FilterWords::Compact(mut c) = constants(Kind::Rcas, 0.2, size, true) else { panic!("RCAS uses four constants") };
         if n == RAIN { c[3] = rain.to_bits(); }
         c
     });

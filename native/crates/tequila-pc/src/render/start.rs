@@ -324,6 +324,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 super::ahead::v37_promote(&mut before, v37_prefix, room, cached)
             } else { (0, 0) };
             tracing::info!(v37_enabled, v37_rank, v37_selected, v37_prefix, "Cuba Libre 3.7: cached mission PSO");
+            let v39_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_V39_PSO").is_ok_and(|v| v.trim() == "0");
+            let v39_prefix = v37_prefix + v37_selected;
+            let (v39_rank, v39_selected) = if v39_enabled {
+                super::ahead::v39_promote(&mut before, v39_prefix, room, cached)
+            } else { (0, 0) };
+            tracing::info!(v39_enabled, v39_rank, v39_selected, v39_prefix, "Cuba Libre 3.9: cached 1440p draw");
             let selected = &before[..protected];
             let v24_selected = super::ahead::v24_selected(selected);
             let v25_selected = super::ahead::v25_selected(selected);

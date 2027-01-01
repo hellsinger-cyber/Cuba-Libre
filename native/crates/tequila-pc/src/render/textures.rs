@@ -1081,9 +1081,14 @@ impl Textures {
     pub(super) fn trace_retirement(&self, line: &mut String) {
         use std::fmt::Write;
         let c = &self.counts;
+        // Counters refer to queue lifetime. The wait gauge excludes entries
+        // still held by another reference after their lists have completed.
+        let waiting = self.waiting.load(Relaxed);
+        let retired = c.dropped_from_queue.load(Relaxed);
         let _ = write!(line, " target_wait_kib={} sum_target_made={} sum_target_fail={} sum_target_kib={} sum_give_kib={} sum_retired_kib={} sum_handoff_out_bytes={}",
-            self.waiting.load(Relaxed) >> 10, c.made.load(Relaxed), c.failed.load(Relaxed), c.bytes.load(Relaxed) >> 10,
-            c.given_up.load(Relaxed) >> 10, c.dropped_from_queue.load(Relaxed) >> 10, c.handoff_out.load(Relaxed));
+            waiting >> 10, c.made.load(Relaxed), c.failed.load(Relaxed), c.bytes.load(Relaxed) >> 10,
+            c.given_up.load(Relaxed) >> 10, retired >> 10, c.handoff_out.load(Relaxed));
+        let _ = write!(line, " v40_target_wait_bytes={waiting} sum_v40_target_out_bytes={retired}");
     }
 
     fn retire(&self, t: Arc<Tex>) {

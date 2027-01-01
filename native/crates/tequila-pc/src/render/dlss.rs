@@ -247,7 +247,8 @@ struct Feature {
     params: usize,
     render: [u32; 2],
     output: [u32; 2],
-    auto_exposure: bool,
+    exposure: Exposure,
+    exposure_scale: f32,
     model: Option<u32>,
     /// The preset actually accepted, including any fallback.
     accepted: u32,
@@ -617,8 +618,53 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     said
 }
 
+/// The NGX auto-exposure flag belongs to the feature for its entire life.
+/// Tequila #615 targets Super Resolution only. Preserve the native DLAA scale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Exposure {
+    Engine,
+    AutoSr,
+    AutoDlaa,
+    Reconstruction,
+}
+
+impl Exposure {
+    fn for_feature(auto: bool, rays: bool, quality: i32) -> Self {
+        match (rays, auto, quality) {
+            (true, _, _) => Self::Reconstruction,
+            (_, false, _) => Self::Engine,
+            (_, _, 5) => Self::AutoDlaa,
+            _ => Self::AutoSr,
+        }
+    }
+
+    fn automatic(self) -> bool {
+        matches!(self, Self::AutoSr | Self::AutoDlaa)
+    }
+
+    fn fits(self, wants_auto: bool) -> bool {
+        // Avoid rebuilding NGX when an exposure texture reappears. An automatic
+        // feature keeps estimating exposure and never binds the texture too.
+        self != Self::Engine || !wants_auto
+    }
+
+    fn scale(self, asked: Option<&str>) -> f32 {
+        if self != Self::AutoSr {
+            return 1.0;
+        }
+        asked.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_normal() && *v > 0.0).unwrap_or(0.25)
+    }
+}
+
+fn exposure_texture(shape: &super::textures::Shape, format: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && shape.slices() == 1 && shape.samples == 1
+        && shape.width == 1 && shape.height == 1 && matches!(super::passes::plain(DXGI_FORMAT(format as i32)), DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)
+}
+
 fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
     let Request { flags, render, output, quality, auto_exposure } = request;
+    let exposure = Exposure::for_feature(auto_exposure, rays, quality);
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
     let said = unsafe { (ngx.allocate)(&mut params) };
@@ -626,7 +672,7 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
-    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure, 64)];
+    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (exposure.automatic(), 64)];
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
@@ -667,7 +713,9 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
     tracing::info!("{}: made for {render:?} to {output:?}, mode {quality}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, quality })
+    static SCALE: OnceLock<Option<String>> = OnceLock::new();
+    let exposure_scale = exposure.scale(SCALE.get_or_init(|| std::env::var("LARP_DLSS_EXPOSURE_SCALE").ok()).as_deref());
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, exposure, exposure_scale, model: asked, accepted: model, quality })
 }
 
 /// A model for people.
@@ -847,7 +895,8 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     map.resource(c"Output", told.out.as_raw());
     map.resource(c"Depth", told.depth.as_raw());
     map.resource(c"MotionVectors", told.vectors.as_raw());
-    map.resource(c"ExposureTexture", or_none(told.exposure));
+    let exposure = told.exposure.filter(|_| !f.exposure.automatic());
+    map.resource(c"ExposureTexture", or_none(exposure));
     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", or_none(told.mask));
     let numbers = told.numbers;
     for (name, value) in [
@@ -857,7 +906,7 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
         (c"MV.Scale.Y", numbers.vectors_scale[1]),
         (c"Sharpness", 0.0),
         (c"DLSS.Pre.Exposure", numbers.before_exposure),
-        (c"DLSS.Exposure.Scale", 1.0),
+        (c"DLSS.Exposure.Scale", f.exposure_scale),
         (c"FrameTimeDeltaInMsec", numbers.milliseconds),
     ] {
         map.f32(name, value);
@@ -871,6 +920,13 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
         return Err(format!("the library refuses a picture ({said:#x})"));
     }
     LAST_MODEL.store(f.accepted, Relaxed);
+    // Report actual successful evaluations, never a speculative make_ahead feature.
+    static LAST_EXPOSURE: AtomicU32 = AtomicU32::new(u32::MAX);
+    let source = (f.exposure as u32) * 2 + u32::from(exposure.is_some());
+    if LAST_EXPOSURE.load(Relaxed) != source {
+        LAST_EXPOSURE.store(source, Relaxed);
+        tracing::info!("v41_dlss_exposure source={:?} texture={} scale={}", f.exposure, exposure.is_some(), f.exposure_scale);
+    }
     Ok(())
 }
 
@@ -1005,10 +1061,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             masks[1] = None;
         }
     }
+    // A stale alias or an incompatible texture must not become an NGX input.
+    // Other upscalers keep their own exposure contracts.
+    let exposure = exposure.filter(|t| asked.other.is_some()
+        || (asked.flags & AUTO_EXPOSURE == 0 && t.resource != out.resource && exposure_texture(&t.title, t.format)));
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
     let fits = |f: &Feature, model: Option<u32>| {
-        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
+        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && f.exposure.fits(auto_exposure)
     };
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
@@ -1340,6 +1400,54 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v41_dlss_exposure_scales_only_automatic_super_resolution() {
+        let output = [2560, 1440];
+        let sr = Exposure::for_feature(true, false, quality([1712, 960], output));
+        assert_eq!(sr, Exposure::AutoSr);
+        assert_eq!(sr.scale(None), 0.25);
+        assert_eq!(sr.scale(Some(" 1 ")), 1.0);
+        assert_eq!(sr.scale(Some("0.5")), 0.5);
+        for invalid in ["", "0", "-1", "nan", "inf", "1e-40", "bad"] {
+            assert_eq!(sr.scale(Some(invalid)), 0.25);
+        }
+        let native = Exposure::for_feature(true, false, quality(output, output));
+        assert!(native.automatic());
+        assert_eq!(native.scale(Some("0.5")), 1.0);
+        for auto in [false, true] {
+            for mode in [0, 1, 2, 3, 5] {
+                let rr = Exposure::for_feature(auto, true, mode);
+                assert!(!rr.automatic() && rr.fits(auto));
+                assert_eq!(rr.scale(Some("0.25")), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn v41_dlss_exposure_feature_reuse_never_mix_sources() {
+        let engine = Exposure::for_feature(false, false, 2);
+        assert_eq!(engine.scale(Some("0.25")), 1.0);
+        assert!(!engine.automatic() && engine.fits(false) && !engine.fits(true));
+        for mode in [2, 5] {
+            let auto = Exposure::for_feature(true, false, mode);
+            assert!(auto.automatic() && auto.fits(false) && auto.fits(true));
+        }
+    }
+
+    #[test]
+    fn v41_dlss_exposure_accepts_only_single_float_texels() {
+        use super::super::textures::Shape;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let format = DXGI_FORMAT_R32_FLOAT.0 as u32;
+        let tex = Shape { dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32, width: 1, height: 1, depth: 1, mips: 1, format, samples: 1, flags: 0 };
+        assert!(exposure_texture(&tex, format));
+        assert!(exposure_texture(&tex, DXGI_FORMAT_R16_FLOAT.0 as u32));
+        assert!(!exposure_texture(&tex, DXGI_FORMAT_R8_UNORM.0 as u32));
+        for bad in [Shape { width: 2, ..tex }, Shape { height: 2, ..tex }, Shape { dimension: 0, ..tex }, Shape { samples: 2, ..tex }, Shape { depth: 2, ..tex }] {
+            assert!(!exposure_texture(&bad, format));
+        }
+    }
 
     #[test]
     fn v21_dlss_output_barriers_return_both_textures_home() {

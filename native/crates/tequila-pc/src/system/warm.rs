@@ -3,6 +3,8 @@
 //! sixteen parts, each with its own lock; what was asked for a second time is let go one round later than what was not; and all of it goes when the PC
 //! has no memory for a read. Cuba Libre 3.4 can give a small, repeatedly read subset one further round in the top automatic tier.
 //! `CUBA_V34_WARM=0` keeps the previous replacement order. `LARP_INFLATE_CACHE_MB`: how much there is of it (0: none; not said: by the PC's memory).
+//! v3.9 selectively admits repeated file streams up to 8 MiB inside the top automatic tier (Tequila #570).
+//! CUBA_V39_WARM=0 restores the 4 MiB cutoff. Manual budgets and in-memory sources keep that cutoff.
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -17,6 +19,7 @@ const PARTS: usize = 16;
 const ENTRIES: usize = 4096;
 /// Larger ones are not kept, and smaller ones are quicker unpacked than looked for.
 const MOST: usize = 4 << 20;
+const LARGE: usize = 8 << 20;
 const LEAST: usize = 4096;
 
 /// Which one it is: the place in a file, or the packed bytes themselves by their sum, for others may lie there the next time; and its size.
@@ -51,9 +54,35 @@ struct Part {
     kept: HashMap<Key, (Arc<Vec<u8>>, Reuse)>,
     extended_bytes: usize,
     extended_count: usize,
+    // At most one extra-large stream per shard, charged to bytes and kept in the normal clock.
+    large: Option<Key>,
+    recent_large: VecDeque<Key>,
 }
 
 impl Part {
+    // A cold traversal does not pay for a cache allocation and a second copy of each large file.
+    // Only actual misses enter the recent set. Probing a speculative next read never counts.
+    fn repeat_large(&mut self, key: Key) -> bool {
+        if self.recent_large.contains(&key) {
+            return true;
+        }
+        if self.recent_large.len() == 32 {
+            self.recent_large.pop_front();
+        }
+        self.recent_large.push_back(key);
+        false
+    }
+
+    fn retire_large(&mut self) -> Option<Arc<Vec<u8>>> {
+        let key = self.large.take()?;
+        let (payload, _) = self.kept.remove(&key)?;
+        self.bytes -= payload.capacity();
+        if let Some(i) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(i);
+        }
+        Some(payload)
+    }
+
     /// Mark only actual deliveries. A scheduler's has() probe, a duplicate
     /// insertion or too small an output must never earn another rotation.
     fn read(&mut self, key: &Key, room: usize) -> Option<(Arc<Vec<u8>>, bool)> {
@@ -91,7 +120,7 @@ impl Part {
             let cost = payload.capacity();
             match *state {
                 Reuse::Once | Reuse::Repeated => {
-                    *state = if *state == Reuse::Repeated && cost <= allowance { Reuse::Candidate } else { Reuse::Cold };
+                    *state = if *state == Reuse::Repeated && cost <= allowance && cost <= MOST { Reuse::Candidate } else { Reuse::Cold };
                     self.order.push_back(old);
                     continue;
                 }
@@ -108,6 +137,9 @@ impl Part {
                     self.extended_count -= 1;
                 }
                 Reuse::Cold | Reuse::Candidate => {}
+            }
+            if self.large == Some(old) {
+                self.large = None;
             }
             let (old, _) = entry.remove();
             self.bytes -= cost;
@@ -131,7 +163,7 @@ impl Part {
 
 pub(super) struct Warm {
     parts: [Mutex<Part>; PARTS],
-    /// Base limit per part. Expansion never changes which streams are eligible.
+    /// Base limit per part, before automatic expansion.
     most: usize,
     adaptive: Option<Adaptive>,
     hits: AtomicU64,
@@ -141,6 +173,12 @@ pub(super) struct Warm {
     grants: AtomicU64,
     reused: AtomicU64,
     reused_bytes: AtomicU64,
+    large_enabled: bool,
+    large_misses: AtomicU64,
+    large_repeats: AtomicU64,
+    large_puts: AtomicU64,
+    large_hits: AtomicU64,
+    large_hit_bytes: AtomicU64,
 }
 
 fn lock(part: &Mutex<Part>) -> std::sync::MutexGuard<'_, Part> {
@@ -211,7 +249,7 @@ impl Adaptive {
         }
     }
 
-    /// Only read workers inserting newly unpacked streams sample Windows. Hits never poll.
+    /// Sample at most once per second on insert or on actual large file requests.
     fn poll(&self) {
         let now = self.start.elapsed().as_millis() as u64;
         if now < self.next_ms.load(Relaxed) {
@@ -247,6 +285,7 @@ impl Warm {
         });
         let mut warm = Warm::configured(said, enabled("CUBA_V28_WARM"), enabled("LARP_CUBA_V33_WARM"), memory());
         warm.retain &= enabled("CUBA_V34_WARM");
+        warm.large_enabled &= enabled("CUBA_V39_WARM");
         let mib = (warm.limit() * PARTS) >> 20;
         tracing::info!("files: {mib} MiB for streams unpacked a short time ago, v28_warm_auto={}", u8::from(warm.adaptive.is_some()));
         warm
@@ -258,6 +297,7 @@ impl Warm {
         if enabled && said.is_none() && base == 256 {
             warm.adaptive = room.map(|r| Adaptive::new(r, third));
             warm.retain = third && room.is_some_and(|r| r.gib >= 30);
+            warm.large_enabled = warm.retain;
         }
         warm
     }
@@ -278,12 +318,50 @@ impl Warm {
             grants: AtomicU64::new(0),
             reused: AtomicU64::new(0),
             reused_bytes: AtomicU64::new(0),
+            large_enabled: false,
+            large_misses: AtomicU64::new(0),
+            large_repeats: AtomicU64::new(0),
+            large_puts: AtomicU64::new(0),
+            large_hits: AtomicU64::new(0),
+            large_hit_bytes: AtomicU64::new(0),
         }
     }
 
     /// Whether one so large is kept.
     pub(super) fn takes(&self, bytes: usize) -> bool {
         (LEAST..=MOST.min(self.most)).contains(&bytes)
+    }
+
+    fn large_active(&self, target: usize) -> bool {
+        self.large_enabled && target > self.most * 2
+    }
+
+    pub(super) fn takes_file(&self, bytes: usize) -> bool {
+        self.takes(bytes) || (bytes > MOST && bytes <= LARGE && self.large_active(self.limit()))
+    }
+
+    // Poll before eligibility and lookup, so a run of only large files can
+    // both leave and re-enter the top tier. Never poll on scheduler probes.
+    pub(super) fn poll_file(&self, bytes: usize) {
+        if self.large_enabled && bytes > MOST && bytes <= LARGE && let Some(a) = &self.adaptive {
+            a.poll();
+        }
+    }
+
+    /// Called only on a real miss before allocating a temporary buffer.
+    pub(super) fn admit(&self, key: Key, bytes: usize) -> bool {
+        if bytes <= MOST {
+            return true;
+        }
+        if !self.takes_file(bytes) {
+            return false;
+        }
+        self.large_misses.fetch_add(1, Relaxed);
+        if !lock(self.part(&key)).repeat_large(key) {
+            return false;
+        }
+        self.large_repeats.fetch_add(1, Relaxed);
+        true
     }
 
     fn part(&self, key: &Key) -> &Mutex<Part> {
@@ -301,6 +379,10 @@ impl Warm {
         out.get_mut(..bytes.len())?.copy_from_slice(&bytes);
         self.hits.fetch_add(1, Relaxed);
         self.hit_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        if bytes.capacity() > MOST {
+            self.large_hits.fetch_add(1, Relaxed);
+            self.large_hit_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        }
         // Only the first successful delivery after a granted extra rotation.
         if reused {
             self.reused.fetch_add(1, Relaxed);
@@ -323,24 +405,37 @@ impl Warm {
     }
 
     pub(super) fn put(&self, key: Key, bytes: Vec<u8>) {
-        if self.takes(bytes.len()) && bytes.capacity() <= self.most {
+        if self.takes_file(bytes.len()) && bytes.capacity() <= self.most {
+            let large = bytes.capacity() > MOST;
             if let Some(adaptive) = &self.adaptive {
                 adaptive.poll();
             }
             let bytes = Arc::new(bytes);
-            let (gone, granted) = {
+            let (gone, granted, retired) = {
                 let mut part = lock(self.part(&key));
                 // After a contraction drain at least 1 MiB per new insertion in an oversized
                 // part. This spreads the release across reads, keeping the second-chance order.
                 let target = self.limit();
+                let active = self.large_active(target);
+                if large && (!active || bytes.capacity() > LARGE || part.kept.contains_key(&key)) {
+                    return;
+                }
+                // On contraction discard this shard's large stream first. Keep
+                // the existing incremental drain for smaller entries.
+                let retired = if large || !active { part.retire_large() } else { None };
                 let most = target.max(part.bytes.saturating_sub(1 << 20));
                 let allowance = if self.retain && target > self.most * 2 && part.bytes <= target { target / 8 } else { 0 };
-                part.insert(key, bytes, most, allowance)
+                let (gone, granted) = part.insert(key, bytes, most, allowance);
+                if large {
+                    part.large = Some(key);
+                    self.large_puts.fetch_add(1, Relaxed);
+                }
+                (gone, granted, retired)
             };
             if granted {
                 self.grants.fetch_add(1, Relaxed);
             }
-            drop(gone);
+            drop((gone, retired));
         }
     }
 
@@ -359,21 +454,28 @@ impl Warm {
     pub(super) fn line(&self) -> String {
         let mut bytes = 0;
         let mut pending = 0;
+        let mut large_bytes = 0;
         for part in &self.parts {
             let part = lock(part);
             bytes += part.bytes;
             pending += part.extended_count;
+            if let Some((payload, _)) = part.large.and_then(|key| part.kept.get(&key)) {
+                large_bytes += payload.capacity();
+            }
         }
         let (room, shrinks) = self.adaptive.as_ref().map_or_else(Default::default, |a| {
             *a.state.lock().unwrap_or_else(|e| e.into_inner())
         });
         format!(
-            "{} streams unpacked before ({} MiB of them), v28_warm_auto={} v28_warm_target_mib={} v28_warm_misses={} v28_warm_shrinks={shrinks} v28_warm_phys_mib={} v28_warm_commit_mib={} v33_warm_third={} v33_warm_hit_bytes={} v34_warm_active={} v34_warm_grants={} v34_warm_reused={} v34_warm_reused_bytes={} v34_warm_pending={pending}",
+            "{} streams unpacked before ({} MiB of them), v28_warm_auto={} v28_warm_target_mib={} v28_warm_misses={} v28_warm_shrinks={shrinks} v28_warm_phys_mib={} v28_warm_commit_mib={} v33_warm_third={} v33_warm_hit_bytes={} v34_warm_active={} v34_warm_grants={} v34_warm_reused={} v34_warm_reused_bytes={} v34_warm_pending={pending} v39_warm_large_active={} v39_warm_large_mib={} v39_warm_large_misses={} v39_warm_large_repeats={} v39_warm_large_puts={} v39_warm_large_hits={} v39_warm_large_hit_bytes={}",
             self.hits.load(Relaxed), bytes >> 20, u8::from(self.adaptive.is_some()), (self.limit() * PARTS) >> 20,
             self.misses.load(Relaxed), room.physical_mib, room.commit_mib,
             u8::from(self.adaptive.as_ref().is_some_and(|a| a.third)), self.hit_bytes.load(Relaxed),
             u8::from(self.retain && self.limit() > self.most * 2), self.grants.load(Relaxed), self.reused.load(Relaxed),
             self.reused_bytes.load(Relaxed),
+            u8::from(self.large_active(self.limit())), large_bytes >> 20, self.large_misses.load(Relaxed),
+            self.large_repeats.load(Relaxed), self.large_puts.load(Relaxed), self.large_hits.load(Relaxed),
+            self.large_hit_bytes.load(Relaxed),
         )
     }
 }
@@ -497,6 +599,67 @@ mod tests {
             assert_eq!((part.order.len(), part.kept.len()), (16, 16));
         }
         assert_eq!(part.extended_count, 0);
+    }
+
+    #[test]
+    fn v39_warm_only_large_files_in_the_high_automatic_tier() {
+        let room = Room { gib: 31, physical_mib: 12288, commit_mib: 12288 };
+        let mut warm = Warm::configured(None, true, true, Some(room));
+        warm.adaptive.as_ref().unwrap().next_ms.store(u64::MAX, Relaxed);
+        assert!(warm.takes(MOST) && !warm.takes(MOST + 1));
+        assert!(warm.takes_file(MOST + 1) && warm.takes_file(LARGE) && !warm.takes_file(LARGE + 1));
+        assert!(!Warm::configured(Some(768), true, true, Some(room)).takes_file(LARGE));
+        assert!(!Warm::configured(None, true, false, Some(room)).takes_file(LARGE));
+        assert!(!Warm::configured(None, false, true, Some(room)).takes_file(LARGE));
+        assert!(!Warm::configured(None, true, true, Some(Room { commit_mib: 8192, ..room })).takes_file(LARGE));
+        warm.large_enabled = false;
+        assert!(warm.takes_file(MOST) && !warm.takes_file(MOST + 1));
+    }
+
+    #[test]
+    fn v39_warm_large_repeat_replacement_and_contraction() {
+        let ample = Room { gib: 31, physical_mib: 12288, commit_mib: 12288 };
+        let warm = Warm::configured(None, true, true, Some(ample));
+        let adaptive = warm.adaptive.as_ref().unwrap();
+        adaptive.next_ms.store(u64::MAX, Relaxed);
+        let part = warm.part(&key(0));
+        let keys: Vec<_> = (0..4096).map(key).filter(|k| std::ptr::eq(warm.part(k), part)).take(4).collect();
+        warm.put(keys[0], vec![7; LEAST]);
+        for &k in &keys[1..3] {
+            assert!(!warm.has(&k));
+            assert!(!warm.admit(k, LARGE));
+            assert!(warm.admit(k, LARGE));
+            warm.put(k, vec![8; LARGE]);
+            assert_eq!(lock(part).bytes, LEAST + LARGE);
+            assert!(warm.has(&keys[0]));
+        }
+        assert!(!warm.has(&keys[1]));
+        let mut out = vec![0; LARGE];
+        assert_eq!(warm.get(&keys[2], &mut out[..LARGE - 1]), None);
+        assert_eq!(warm.get(&keys[2], &mut out), Some(LARGE));
+        assert!(out.iter().all(|&b| b == 8));
+        assert!(warm.line().contains("v39_warm_large_repeats=2 v39_warm_large_puts=2 v39_warm_large_hits=1 v39_warm_large_hit_bytes=8388608"));
+        let reader = lock(part).get(&keys[2]).unwrap();
+        adaptive.update(&mut adaptive.state.lock().unwrap(), Some(Room { physical_mib: 6000, ..ample }), u64::MAX);
+        assert!(!warm.takes_file(LARGE));
+        warm.put(keys[3], vec![3; LEAST]);
+        assert!(!warm.has(&keys[2]));
+        assert_eq!(lock(part).bytes, LEAST * 2);
+        assert_eq!(reader[LARGE - 1], 8);
+        warm.let_go();
+        assert_eq!(lock(part).bytes, 0);
+        assert!(lock(part).recent_large.is_empty());
+    }
+
+    #[test]
+    fn v39_warm_recent_large_history_is_bounded() {
+        let mut part = Part::default();
+        for n in 0..33 {
+            assert!(!part.repeat_large(key(n)));
+        }
+        assert_eq!(part.recent_large.len(), 32);
+        assert!(part.repeat_large(key(32)));
+        assert!(!part.repeat_large(key(0)));
     }
 
     #[test]

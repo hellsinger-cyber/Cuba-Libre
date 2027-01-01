@@ -9,6 +9,29 @@ use super::super::testgpu::Gpu;
 use super::*;
 
 #[test]
+fn v40_texture_probe_rejects_stale_handles_and_reused_slots() {
+    let mut books = Books {
+        mips: StreamMips::default(), all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: Leaving::default(),
+    };
+    let make = || {
+        let mut r = Record::new([0; 14], None, Kind::Whole);
+        r.slots.insert(109, (5, None));
+        r
+    };
+    let old = books.insert(make()).unwrap();
+    assert!(books.at_turn(old, 109, 5).is_some());
+    assert!(books.at_turn(old, 109, 6).is_none());
+    assert!(books.at_turn(old, 110, 5).is_none());
+    assert!(books.at_turn(0, 109, 5).is_none());
+    drop(books.remove(old, 1).unwrap());
+    let new = books.insert(make()).unwrap();
+    assert_eq!(handles::parts(old).unwrap().0, handles::parts(new).unwrap().0);
+    assert_ne!(old, new);
+    assert!(books.at_turn(old, 109, 5).is_none());
+    assert!(books.at_turn(new, 109, 5).is_some());
+}
+
+#[test]
 fn v30_tail_shares_only_a_published_equal_cost_resource_and_keeps_the_requested_view() {
     let Some(b) = Bench::new() else { return };
     let f = &b.port;

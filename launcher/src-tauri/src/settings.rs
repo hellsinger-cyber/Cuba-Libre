@@ -1014,6 +1014,23 @@ mod tests {
     }
 
     #[test]
+    fn quality_plus_fine_sharpening_roundtrips_without_preset_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for strength in ["0.3", "0.35", "0.4", "0.3"] {
+            let changes = Values::from([
+                ("upscaler_mode".into(), "quality+".into()),
+                ("upscaler_sharpening".into(), strength.into()),
+                ("frame_generator".into(), "xess".into()),
+                ("frame_generation".into(), "2x".into()),
+            ]);
+            assert!(valid_choice("upscaler_sharpening", strength));
+            assert_eq!(save(dir, &changes).unwrap(), changes);
+            assert_eq!(load(dir).unwrap(), changes);
+        }
+    }
+
+    #[test]
     fn quality_plus_setting_roundtrips() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();

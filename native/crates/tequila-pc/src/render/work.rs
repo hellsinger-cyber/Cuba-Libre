@@ -74,13 +74,13 @@ static XESS: Mutex<XessBatch> = Mutex::new(XessBatch {
 });
 
 impl XessSample {
-    pub(super) fn record(self, target: u64) {
-        XESS.lock().unwrap_or_else(PoisonError::into_inner).add(self, target);
+    pub(super) fn record(self, target: u64) -> &'static str {
+        XESS.lock().unwrap_or_else(PoisonError::into_inner).add(self, target)
     }
 }
 
 impl XessBatch {
-    fn add(&mut self, s: XessSample, target: u64) {
+    fn add(&mut self, s: XessSample, target: u64) -> &'static str {
         // Device removal (UINT64_MAX) and impossible order are not completions.
         let group = if target == 0 || s.start > s.end || s.end == u64::MAX { 3 }
             else if s.start >= target { 0 }
@@ -91,6 +91,8 @@ impl XessBatch {
             *sum += time;
         }
         self.longest = self.longest.max(s.window);
+        // Same sampled window-list fence. Never issue an extra query for a hitch.
+        ["ready", "crossed", "pending", "invalid"][group]
     }
 
     fn line(&self) -> String {
@@ -457,6 +459,18 @@ mod tests {
         sample[SlCall::Sleep as usize].add(Duration::from_millis(32));
         assert_eq!(sl_line(&sample), " sl_sleep_n=1 sl_sleep_ms=32.000 sl_tag_n=2 sl_tag_ms=0.350");
         assert_eq!(sl_line(&sample), "");
+    }
+
+    #[test]
+    fn v38_fence_context_reuses_the_original_sample() {
+        let mut batch = XessBatch::default();
+        for (start, end, target, label) in [
+            (7, 8, 7, "ready"), (6, 7, 7, "crossed"), (1, 5, 7, "pending"),
+            (3, 5, 0, "invalid"), (4, 3, 7, "invalid"), (7, u64::MAX, 7, "invalid"),
+        ] {
+            assert_eq!(batch.add(XessSample { start, end, ..Default::default() }, target), label);
+        }
+        assert_eq!(batch.counts, [1, 1, 1, 3]);
     }
 
     #[test]

@@ -1968,6 +1968,26 @@ fn table_uploads_require_all_words_and_the_same_frame_even_on_collision() {
 }
 
 #[test]
+fn v39_repeated_wide_upload_requires_same_frame_length_and_all_words() {
+    let a = [23; WIDE_TABLE];
+    let mut b = a;
+    b[WIDE_TABLE - 1] = 45;
+    let mut old = WideUpload::default();
+    let mut extra = vec![WideUpload::default(); V39_EXTRA];
+    old.remember(12, 144, &a);
+    assert_eq!(displaced(&mut [], 0, &old, 12, &b), None);
+    assert_eq!(displaced(&mut extra, 5, &old, 12, &b), None);
+    old.remember(12, 288, &b);
+    assert_eq!(displaced(&mut extra, 5, &old, 12, &a), Some(144));
+    assert_eq!(displaced(&mut extra, 5, &old, 12, &a[..WIDE_TABLE - 1]), None);
+    assert_eq!(displaced(&mut extra, 5 + V39_EXTRA, &old, 12, &a), None);
+    assert_eq!(displaced(&mut extra, 5, &old, 13, &b), None);
+    old.remember(13, 432, &a);
+    assert_eq!(displaced(&mut extra, 5, &old, 13, &b), None);
+    assert!(extra_tables(true).is_empty());
+}
+
+#[test]
 fn wide_material_tables_compare_every_word_before_reusing_an_offset() {
     // One bucket forces all lengths, changed words and frames to collide.
     let mut cache = [WideUpload::default()];

@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs, io,
@@ -38,6 +39,7 @@ pub struct UniversalSaveSource {
 #[derive(Serialize)]
 pub struct Backup {
     name: String,
+    automatic: bool,
     #[serde(flatten)]
     stats: Stats,
 }
@@ -82,11 +84,18 @@ fn directory(path: &Path) -> Result<bool> {
 }
 
 fn walk(root: &Path, copy_to: Option<&Path>) -> Result<Stats> {
+    visit_tree(root, copy_to, None)
+}
+
+fn visit_tree(root: &Path, copy_to: Option<&Path>, mut signature: Option<&mut Sha256>) -> Result<Stats> {
     let mut stats = Stats::default();
     let mut pending = vec![(root.to_owned(), copy_to.map(Path::to_owned))];
     while let Some((dir, dest)) = pending.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
+        let mut entries = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+        if signature.is_some() {
+            entries.sort_unstable_by_key(fs::DirEntry::file_name);
+        }
+        for entry in entries {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
             ensure!(
@@ -94,6 +103,17 @@ fn walk(root: &Path, copy_to: Option<&Path>) -> Result<Stats> {
                 "Cannot import a linked save entry at {}",
                 path.display()
             );
+            if let Some(sha) = signature.as_deref_mut() {
+                let relative = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
+                sha.update([u8::from(meta.is_dir())]);
+                sha.update((relative.len() as u64).to_le_bytes());
+                sha.update(relative);
+                if meta.is_file() {
+                    sha.update(meta.len().to_le_bytes());
+                    let mut file = fs::File::open(&path)?;
+                    ensure!(io::copy(&mut file, sha)? == meta.len(), "Save changed while being read");
+                }
+            }
             let name = entry.file_name();
             if name
                 .to_string_lossy()
@@ -170,7 +190,13 @@ fn candidates(path: &Path) -> impl Iterator<Item = PathBuf> {
         if let Some(data) = configured(path) {
             paths.push(live(&data));
         }
-        paths.extend([live(&path.join("data")), live(path), path.join("saves")]);
+        paths.extend([
+            live(&path.join("data")),
+            live(path),
+            path.join("saves"),
+            live(&path.join("Profile/data")),
+            live(&path.join("Windows/Profile/data")),
+        ]);
         paths
     };
     paths.into_iter().filter_map(source_root)
@@ -196,7 +222,9 @@ fn display(path: &Path) -> String {
 
 fn kind(path: &Path) -> Option<&'static str> {
     let s = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    if s.contains("vodka") {
+    if s.contains("cuba libre") || s.contains("cubalibre") || s.contains("cuba-libre") {
+        Some("Cuba Libre")
+    } else if s.contains("vodka") {
         Some("VODKA")
     } else if s.contains("mandy") {
         Some("Mandy")
@@ -322,6 +350,20 @@ fn scan(
             }
         }
     }
+    // A portable release can use <build>/Profile/data or <build>/Windows/Profile/data.
+    // Search only adjacent named installations, never recurse into drives or caches.
+    if current.parent().is_some_and(|p| p.ends_with("Profile"))
+        && let Some(install) = current.ancestors().nth(2)
+        && let Some(siblings) = install.ancestors().nth(if install.ends_with("Windows") { 2 } else { 1 })
+    {
+        for dir in children(siblings) {
+            if let Some(port) = kind(&dir) {
+                for candidate in candidates(&dir) {
+                    add(candidate, port, false, false);
+                }
+            }
+        }
+    }
     for path in extra {
         crate::config::absolute(path)?;
         for candidate in candidates(path) {
@@ -342,6 +384,113 @@ fn scan(
     })
 }
 
+// Keep all save writes inside this portable launcher's Profile/data. Reject
+// junctions on the three owned levels even if the resulting path is writable.
+pub fn profile_data(base: &Path, requested: &Path) -> Result<PathBuf> {
+    let owned = base.join("data");
+    ensure!(requested == owned, "Choose this Cuba Libre profile for saves");
+    directory(base)?;
+    directory(&owned)?;
+    directory(&owned.join(TITLE))?;
+    crate::config::data_dir(&owned)
+}
+
+const AUTO: &str = "saves-auto-";
+const MAX_AUTO: usize = 10;
+
+// Matching our exact name and SHA-256 of the entire tree is required before
+// rotation. Never treat a legacy pre-import backup as a disposable snapshot.
+fn auto_id(name: &str) -> Option<(u64, &str)> {
+    let (stamp, digest) = name.strip_prefix(AUTO)?.split_once('-')?;
+    if stamp.len() != 20 || !stamp.bytes().all(|c| c.is_ascii_digit())
+        || digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let stamp = stamp.parse::<u64>().ok()?;
+    // Invalid dates must not advance the rotation cursor or prevent a new copy.
+    (stamp <= 253_402_300_799_999).then_some((stamp, digest))
+}
+
+fn snapshot_digest(path: &Path) -> Result<String> {
+    let mut sha = Sha256::new();
+    ensure!(directory(path)?, "The save folder is no longer available");
+    visit_tree(path, None, Some(&mut sha))?;
+    Ok(format!("{:x}", sha.finalize()))
+}
+
+fn check_snapshot(path: &Path, digest: &str) -> Result<()> {
+    ensure!(
+        snapshot_digest(path)? == digest,
+        "The backup contents changed. Nothing was replaced. Check {}",
+        display(path)
+    );
+    Ok(())
+}
+
+fn automatic_copies(title: &Path) -> Result<Vec<(u64, PathBuf, String)>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(title)? {
+        let path = entry?.path();
+        let Some((stamp, digest)) = path.file_name().and_then(|n| n.to_str()).and_then(auto_id) else {
+            continue;
+        };
+        if matches!(directory(&path), Ok(true)) {
+            found.push((stamp, path.clone(), digest.to_owned()));
+        }
+    }
+    found.sort_unstable_by_key(|v| v.0);
+    Ok(found)
+}
+
+// Called inside the launcher's operation lock strictly before a manual Play.
+// Hashes include relative names and contents, so replacing a same-sized slot
+// is detected even if a sync service preserved its timestamp.
+pub fn snapshot_before_play(data: &Path) -> Result<bool> {
+    let title = crate::config::data_dir(data)?.join(TITLE);
+    let active = live(data);
+    if !directory(&title)? || !directory(&active)? {
+        return Ok(false);
+    }
+    let mut sha = Sha256::new();
+    if visit_tree(&active, None, Some(&mut sha))?.total_files == 0 {
+        return Ok(false);
+    }
+    let digest = format!("{:x}", sha.finalize());
+    let mut copies = automatic_copies(&title)?;
+    let unchanged = copies.last().is_some_and(|(_, path, prev)| {
+        *prev == digest && check_snapshot(path, prev).is_ok()
+    });
+    if !unchanged {
+        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let stamp = match copies.last() {
+            Some((latest, _, _)) if *latest >= now => latest.checked_add(1).context("Invalid backup date")?,
+            _ => now,
+        };
+        let dest = title.join(format!("{AUTO}{stamp:020}-{digest}"));
+        let stage = tempfile::Builder::new().prefix(".cuba-save-stage-").tempdir_in(&title)?;
+        walk(&active, Some(stage.path())).context("Copying saves for the automatic backup")?;
+        check_snapshot(stage.path(), &digest).context("Checking the new automatic backup")?;
+        ensure!(!dest.try_exists()?, "Automatic backup already exists");
+        fs::rename(stage.path(), &dest).context("Finishing the automatic backup")?;
+        let _ = stage.keep();
+        copies.push((stamp, dest, digest));
+    }
+    let parent = title.canonicalize()?;
+    for (_, path, hash) in copies.iter().take(copies.len().saturating_sub(MAX_AUTO)) {
+        // Only remove a verified direct child of this profile's title folder.
+        // Leave modified files and anything that has become a link untouched.
+        let Ok(resolved) = path.canonicalize() else { continue };
+        if resolved.parent() != Some(parent.as_path()) || check_snapshot(path, hash).is_err() {
+            continue;
+        }
+        // The current backup is safe. A locked old copy can wait until next launch.
+        if let Err(error) = fs::remove_dir_all(path) {
+            eprintln!("Could not rotate {} ({error})", display(path));
+        }
+    }
+    Ok(!unchanged)
+}
+
 fn valid_backup(name: &str) -> bool {
     name.strip_prefix(BACKUP).is_some_and(|suffix| {
         suffix
@@ -360,10 +509,11 @@ pub fn list_save_backups(data: &Path) -> Result<Vec<Backup>> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if valid_backup(&name)
+        let automatic = auto_id(&name).is_some();
+        if (automatic || valid_backup(&name))
             && let Ok(stats) = walk(&path, None)
         {
-            backups.push(Backup { name, stats });
+            backups.push(Backup { name, automatic, stats });
         }
     }
     backups.sort_by(|a, b| b.name.cmp(&a.name));
@@ -483,10 +633,17 @@ pub fn import_saves_universal(source: &Path, data: &Path) -> Result<String> {
 }
 
 pub fn restore_save_backup(data: &Path, name: &str) -> Result<String> {
-    ensure!(valid_backup(name), "Invalid save backup name");
-    let path = data.join(TITLE).join(name);
+    let auto = auto_id(name);
+    ensure!(auto.is_some() || valid_backup(name), "Invalid save backup name");
+    let title = crate::config::data_dir(data)?.join(TITLE);
+    ensure!(directory(&title)?, "Backup folder not found");
+    let path = title.join(name);
     ensure!(directory(&path)?, "Backup not found");
+    if let Some((_, digest)) = auto {
+        check_snapshot(&path, digest)?;
+    }
     replace(&path, data, |from, to| fs::rename(from, to))
+        .map(|report| report.replacen("Imported", "Restored", 1))
 }
 
 pub fn open_saves_folder(data: &Path) -> Result<()> {
@@ -514,6 +671,101 @@ mod tests {
         fs::write(slot.join("0"), bytes).unwrap();
         fs::write(root.join("SARC2"), bytes).unwrap();
         root
+    }
+
+    #[test]
+    fn v40_portable_install_and_manual_folder_must_not_import_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("Cuba Libre v4.0.0/Windows/Profile");
+        let data = base.join("data");
+        let active = fixture(&data, b"current");
+        let previous = tmp.path().join("Cuba Libre v3.9.1");
+        let old_data = previous.join("Windows/Profile/data");
+        let source = fixture(&old_data, b"previous");
+        let settings = data.join(TITLE).join("settings.ini");
+        fs::write(&settings, b"keep me").unwrap();
+        fs::write(old_data.join(TITLE).join("settings.ini"), b"not ours").unwrap();
+        assert_eq!(profile_data(&base, &data).unwrap(), data);
+        assert!(profile_data(&base, &old_data).is_err());
+        let found = scan(&data, &base, &[], []).unwrap();
+        assert_eq!(found.sources.len(), 1);
+        assert_eq!(found.sources[0].port_kind, "Cuba Libre");
+        assert_eq!(found.sources[0].saves_dir, source.canonicalize().unwrap());
+        let flat_data = tmp.path().join("New release/Profile/data");
+        let flat = scan(&flat_data, &flat_data, &[], []).unwrap();
+        assert!(flat.sources.iter().any(|s| s.saves_dir == source.canonicalize().unwrap()));
+        assert!(!flat_data.exists());
+        for path in [&previous, &previous.join("Windows"), &previous.join("Windows/Profile")] {
+            assert_eq!(resolve_saves_dir(path).unwrap(), source.canonicalize().unwrap());
+        }
+        import_saves_universal(&previous, &data).unwrap();
+        assert_eq!(fs::read(active.join("SARC2")).unwrap(), b"previous");
+        assert_eq!(fs::read(source.join("SARC2")).unwrap(), b"previous");
+        assert_eq!(fs::read(settings).unwrap(), b"keep me");
+        assert!(!active.join("settings.ini").exists());
+    }
+
+    #[test]
+    fn v40_only_new_content_creates_a_snapshot_and_restore_is_copy_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        assert!(!snapshot_before_play(&data).unwrap());
+        assert!(!data.exists());
+        fs::create_dir_all(live(&data)).unwrap();
+        assert!(!snapshot_before_play(&data).unwrap());
+        let active = fixture(&data, b"first");
+        assert!(snapshot_before_play(&data).unwrap());
+        let first = list_save_backups(&data).unwrap().remove(0);
+        assert!(first.automatic);
+        fs::write(active.join("SARC2"), b"first").unwrap();
+        assert!(!snapshot_before_play(&data).unwrap());
+        fs::write(active.join("SARC2"), b"other").unwrap();
+        assert!(snapshot_before_play(&data).unwrap());
+        restore_save_backup(&data, &first.name).unwrap();
+        assert_eq!(fs::read(active.join("SARC2")).unwrap(), b"first");
+        let all = list_save_backups(&data).unwrap();
+        assert_eq!(all.iter().filter(|b| b.automatic).count(), 2);
+        let manual = all.iter().find(|b| !b.automatic).unwrap();
+        assert_eq!(fs::read(data.join(TITLE).join(&manual.name).join("SARC2")).unwrap(), b"other");
+        assert!(data.join(TITLE).join(first.name).is_dir());
+    }
+
+    #[test]
+    fn v40_rotation_only_trims_verified_automatic_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let active = fixture(&data, b"keep");
+        let manual = data.join(TITLE).join("saves-backup-1700000000");
+        let unrelated = data.join(TITLE).join("saves-auto-other");
+        for path in [&manual, &unrelated] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("SARC0"), b"manual").unwrap();
+        }
+        for index in 0..MAX_AUTO + 2 {
+            fs::write(active.join("SARC2"), [index as u8]).unwrap();
+            assert!(snapshot_before_play(&data).unwrap());
+        }
+        let copies = automatic_copies(&data.join(TITLE)).unwrap();
+        assert_eq!(copies.len(), MAX_AUTO);
+        assert_eq!(fs::read(copies[0].1.join("SARC2")).unwrap(), [2]);
+        for path in [&manual, &unrelated] {
+            assert_eq!(fs::read(path.join("SARC0")).unwrap(), b"manual");
+        }
+        let broken = &copies[0].1;
+        fs::write(broken.join("SARC2"), b"modified").unwrap();
+        assert!(restore_save_backup(&data, broken.file_name().unwrap().to_str().unwrap()).is_err());
+        assert_eq!(fs::read(active.join("SARC2")).unwrap(), [(MAX_AUTO + 1) as u8]);
+        assert!(restore_save_backup(&data, "saves-auto-../../other").is_err());
+        fs::write(copies[1].1.join("user-added"), b"mine").unwrap();
+        for index in 0..3 {
+            fs::write(active.join("SARC2"), [100 + index]).unwrap();
+            assert!(snapshot_before_play(&data).unwrap());
+        }
+        assert!(!snapshot_before_play(&data).unwrap());
+        assert_eq!(fs::read(broken.join("SARC2")).unwrap(), b"modified");
+        assert_eq!(fs::read(copies[1].1.join("user-added")).unwrap(), b"mine");
+        assert!(!copies[2].1.exists());
+        assert_eq!(automatic_copies(&data.join(TITLE)).unwrap().len(), MAX_AUTO + 2);
     }
 
     #[test]

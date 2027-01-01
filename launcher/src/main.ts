@@ -80,7 +80,6 @@ import type {
   ProcessStatus,
   PromptStyle,
   RuntimeProgress,
-  SaveSource,
   SetupCheck,
   SettingsTab,
   ShaderStats,
@@ -106,6 +105,7 @@ import './mods/mods.css'
 import { createModsPage } from './mods/mods'
 import './trophies/trophies.css'
 import './picker/picker.css'
+import './save-manager.css'
 import { createTrophiesPage } from './trophies/trophies'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
@@ -309,14 +309,63 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
-/** What 3x and 4x of the native engine wait for on an RTX 40. */
+/** The saved opt-in is separate from the generator selected for the next launch. */
+function mfgStandby(): string {
+  if (!['2x', '3x', '4x'].includes(settingValue('frame_generation'))) return 'Frame generation is off.'
+  switch (settingValue('frame_generator')) {
+    case 'dlss':
+    case 'default': return ''
+    case 'xess': return 'XeSS selected.'
+    case 'fsr': return 'FSR selected.'
+    default: return 'This generator does not use MFG.'
+  }
+}
+
+function rtxNeedsFgBridge(): boolean {
+  return /\bRTX\s*(?:20|30)\d{2}/i.test(hardware?.gpu ?? '')
+}
+
+/** A launch request cannot confirm what will be presented. Never change the user's opt-in. */
+function dlssLaunchHint(): string {
+  if (!rtxNeedsFgBridge() || mfgStandby() || (config.launch.dlssInt8 && config.launch.dlssInt8 !== 'off')) return ''
+  const gen = settingValue('frame_generator')
+  const stack = dlssFgStackState()
+  const ready = mfgStatus
+    ? mfgStatus.found && mfgStatus.streamline !== false
+    : stack.checked && stack.streamlineReady && stack.mfgReady
+  if (config.launch.useMfgUnlocker && ready) {
+    return gen === 'dlss' ? 'DLSS FG requested via MFG. Check the FPS overlay for the measured rate.'
+      : 'Auto selects the generator. Check the FPS overlay for the measured rate.'
+  }
+  if (gen === 'default') return 'Auto may use a different generator. This RTX needs MFG even for DLSS FG 2×.'
+  if (config.launch.useMfgUnlocker && !mfgStatus && !stack.checked) return 'Checking DLSS FG support. This RTX needs MFG even for 2×.'
+  return 'DLSS FG unavailable on this RTX without MFG and Streamline, even at 2×. Try XeSS 2×.'
+}
+
+function mfgLaunchNote(): string {
+  const standby = mfgStandby()
+  if (!config.launch.useMfgUnlocker) {
+    if (standby) return 'Off · ' + standby
+    return rtxNeedsFgBridge() && (!config.launch.dlssInt8 || config.launch.dlssInt8 === 'off')
+      ? 'Off · This RTX needs MFG for DLSS frame generation, including 2×.'
+      : 'Off · Optional for DLSS frame generation.'
+  }
+  if (standby) return `Standby · ${standby} Restart with DLSS frame generation or Auto to use it.`
+  if (config.launch.dlssInt8 && config.launch.dlssInt8 !== 'off') {
+    return 'DLSS INT8 handles frame generation. The unlocker stays unloaded.'
+  }
+  return settingValue('frame_generator') === 'dlss'
+    ? 'Enabled for next launch · DLSS frame generation.'
+    : 'Enabled for next launch · Auto chooses the frame generator.'
+}
+
 type NativeMfg = 'found' | 'missing' | 'streamline' | 'off'
 
 const nativeMfgTexts: Record<NativeMfg, string> = {
-  found: 'MFGUnlocker.dll found: with the native engine, an RTX 40 can make 3× and 4×.',
-  missing: 'MFGUnlocker.dll not found: with the native engine, an RTX 40 stays at 2×.',
-  streamline: 'NVIDIA Streamline not found: MFGUnlocker.dll needs it.',
-  off: 'MFG-Unlocker is off: with the native engine, an RTX 40 stays at 2×.',
+  found: 'DLSS frame generation can request 3× or 4× at launch.',
+  missing: 'MFG-Unlocker is missing. DLSS 3× and 4× may be unavailable.',
+  streamline: 'MFG-Unlocker requires NVIDIA Streamline.',
+  off: 'MFG-Unlocker is off. DLSS 3× and 4× may be unavailable.',
 }
 
 /** An RTX 50 handles multi-frame generation directly. */
@@ -340,7 +389,10 @@ function frameGenerationOptions(): SegmentedOption[] {
     return above2x({ disabled: true, title: 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).' })
   }
   const mfg = nativeMfg()
-  return mfg ? above2x({ title: nativeMfgTexts[mfg] }) : segmentedTitleControls.frame_generation
+  const opts = mfg ? above2x({ title: nativeMfgTexts[mfg] }) : segmentedTitleControls.frame_generation
+  return rtxNeedsFgBridge() && gen === 'dlss'
+    ? opts.map(opt => opt.value === '2x' ? { ...opt, title: 'This RTX has no native DLSS frame generation. XeSS 2× works independently.' } : opt)
+    : opts
 }
 
 function larpRootDir(): string {
@@ -439,10 +491,7 @@ function getFieldDimState(key: string): DimState {
   if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
     return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
   }
-  if (key === 'useMfgUnlocker') {
-    if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
-    if (gen === 'fsr') return { disabled: true, offHint: 'Choose XeSS or DLSS Frame Generation.' }
-  }
+  // Keep the opt-in editable while XeSS, FSR or no frame generator is selected.
   if (key === 'fgCamera') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to change its camera.' }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
@@ -1187,24 +1236,18 @@ function renderSegmentedHtml(
     .join('')}</div>`
 }
 
+const sharpeningSteps = ['off', '0.1', '0.2', '0.3', '0.35', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
+
 function formatSliderReadout(
   key: string,
   val: string,
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
   if (key === 'upscaler_sharpening') {
-    const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-    if (val === 'default') return { text: 'Auto (0.2)', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
-    if (val === 'off') return { text: 'Off', isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
-    const idx = Math.max(0, steps.indexOf(val))
-    const numeric = Number.parseFloat(val)
-    return {
-      text: Number.isFinite(numeric) ? numeric.toFixed(1) : val,
-      isDefault: false,
-      index: idx,
-      min: 0,
-      max: 10,
-      pct: (idx / 10) * 100,
-    }
+    const isDefault = val === 'default'
+    const max = sharpeningSteps.length - 1
+    const index = Math.max(0, sharpeningSteps.indexOf(isDefault ? '0.2' : val))
+    const text = isDefault ? 'Auto (0.2)' : val === 'off' ? 'Off' : val === '1' ? '1.0' : val
+    return { text, isDefault, index, min: 0, max, pct: (index / max) * 100 }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -1518,40 +1561,25 @@ function renderFirstRunSetup(): string {
 function renderMfgBannerOnPlay(): string {
   if (!isNvidiaGpu()) return ''
   const stack = dlssFgStackState()
-  const fgVal = settingValue('frame_generation')
-  const fgActive = fgVal !== 'default' && fgVal !== 'off'
-  const genVal = settingValue('frame_generator')
-  const usingDlssFg = fgActive && genVal !== 'fsr' && genVal !== 'xess'
-
   if (!stack.checked) return ''
-
-  if (stack.streamlineReady && stack.mfgReady) {
-    const enabled = config.launch.useMfgUnlocker
+  const enabled = config.launch.useMfgUnlocker
+  const standby = mfgStandby()
+  const available = mfgStatus
+    ? mfgStatus.streamline && mfgStatus.found
+    : stack.streamlineReady && stack.mfgReady
+  if (available || standby) {
     return `
       <div class="mfg-inline-bar">
         <div class="mfg-inline-info">
-          <span class="dot ${enabled ? 'ok' : 'hollow'}"></span>
+          <span class="dot ${enabled && !standby && config.launch.dlssInt8 === 'off' ? 'ok' : 'hollow'}"></span>
           <span>
-            <strong>MFG-Unlocker v1.7.3</strong>
-            <span class="mfg-inline-sub">${
-              fgActive && genVal === 'xess'
-                ? (enabled ? 'On for next start · XeSS remains the frame generator' : 'Off · XeSS remains the frame generator')
-                : enabled
-                ? usingDlssFg
-                  ? 'Active · DLSS Frame Gen unlocked for RTX 20/30/40'
-                  : 'Ready · unlocks DLSS Frame Gen (2×–4×) on RTX 20/30/40'
-                : 'Installed but turned off'
-            }</span>
+            <strong>MFG-Unlocker</strong>
+            <span class="mfg-inline-sub">${esc(mfgLaunchNote())}</span>
           </span>
         </div>
         <div class="mfg-inline-actions">
-          ${
-            !usingDlssFg && genVal !== 'xess'
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
-              : ''
-          }
-          <label class="switch" title="Toggle built-in MFG-Unlocker">
-            <input type="checkbox" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
+          <label class="switch" title="Save MFG preference for DLSS frame generation or Auto">
+            <input type="checkbox" aria-label="MFG-Unlocker for DLSS frame generation" data-option="useMfgUnlocker"${enabled ? ' checked' : ''}>
             <span class="switch-track"></span>
           </label>
         </div>
@@ -1564,12 +1592,12 @@ function renderMfgBannerOnPlay(): string {
         <span class="dot warn"></span>
         <span>
           <strong>Unlock Native DLSS Frame Generation</strong>
-          <span class="mfg-inline-sub">Install Streamline + built-in MFG-Unlocker (RTX 20/30/40) — much cleaner than FSR FG.</span>
+          <span class="mfg-inline-sub">Install NVIDIA Streamline and MFG-Unlocker for DLSS frame generation.</span>
         </span>
       </div>
       <div class="mfg-inline-actions">
         <button type="button" class="btn sm primary" data-action="install-dlss-fg">
-          ${icons.download}<span>Install &amp; Unlock</span>
+          ${icons.download}<span>Install runtimes</span>
         </button>
       </div>
     </div>`
@@ -1604,6 +1632,36 @@ function renderXessBannerOnPlay(): string {
     </div>`
 }
 
+// Describe configured values for the next launch. Runtime activity may differ.
+function engineProfileSummary() {
+  const id = config.launch.cpuProfile
+  const preset = hardware?.cpuProfiles?.find(item => item.id === id)
+  const label = id === 'custom' ? 'Custom' : id === 'auto' ? 'Auto' : preset?.label ?? 'CPU profile'
+  const selected = id === 'auto' ? hardware?.cpuAuto?.values : id === 'custom'
+    ? { workers: config.launch.subrenderWorkers, asyncCompute: config.launch.asyncCompute }
+    : preset
+  if (!selected) return { label, note: 'Checking CPU settings for the next launch.', conflict: false }
+  const { workers, asyncCompute } = selected
+  const conflict = workers > 5 && asyncCompute
+  const note = conflict
+    ? 'Above 5 workers, async compute turns off. Select Auto or 5 to allow it.'
+    : `Next launch · ${workers || 'Auto'} workers · Async compute ${asyncCompute ? 'on' : 'off'}`
+  return { label, note, conflict }
+}
+
+function daylightStandby(): string {
+  if (config.launch.privateLight === 'r15') return 'Select Smooth or High to enable Daylight edges.'
+  if (!isNvidiaGpu() || settingValue('upscaler') !== 'dlss') return 'Select DLSS on an NVIDIA GPU.'
+  if (!['1920x1080', '2560x1440'].includes(config.launch.resolution)) return 'Select 1080p or 1440p output.'
+  if (!['quality', 'quality+', 'ultra quality'].includes(settingValue('upscaler_mode'))) {
+    return 'Select DLSS Quality, 1080p Quality+ or Ultra Quality.'
+  }
+  const strength = settingValue('upscaler_sharpening')
+  if (strength === 'off' || Number(strength) === 0) return 'Raise Upscaler Sharpening above zero to use Daylight edges.'
+  if (!['default', 'rcas'].includes(settingValue('upscaler_sharpener'))) return 'Select RCAS under Upscaling to use Daylight edges.'
+  return ''
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -1612,8 +1670,11 @@ function renderQuickGraphicsInner(): string {
   const mfg = fg === '3x' || fg === '4x' ? nativeMfg() : undefined
 
   const lighting = (config.launch.privateLight ?? 'smooth') !== 'r15'
-  const dayEligible = lighting && up === 'dlss' && ['quality', 'quality+', 'ultra quality'].includes(settingValue('upscaler_mode')) &&
-    ['1920x1080', '2560x1440'].includes(config.launch.resolution)
+  const cpu = engineProfileSummary()
+  const dayReason = daylightStandby()
+  const nvidia = isNvidiaGpu()
+  const rrRequested = settingValue('ray_reconstruction') === 'on' && (up === 'dlss' || up === 'default')
+  const wetFilter = config.launch.daylightEdges !== false && !dayReason && !rrRequested
   const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections' | 'finerHair' | 'steadyIndirect', label: string, hint: string, ready: boolean) => {
     const on = config.launch[key] ?? !['distanceShadows', 'finerHair', 'steadyIndirect'].includes(key)
     return `
@@ -1627,7 +1688,7 @@ function renderQuickGraphicsInner(): string {
             <input id="quick-${key}" type="checkbox" data-option="${key}"${on ? ' checked' : ''}>
             <span class="switch-track"></span>
           </label>
-          <small class="quick-hint engine-state" data-no-i18n>${!on ? 'Off' : ready ? 'On' : 'Standby'}</small>
+          <small class="quick-hint engine-state" data-no-i18n data-standby="${on && !ready}">${!on ? 'Off' : ready ? 'On' : 'Standby'}</small>
         </div>
       </div>`
   }
@@ -1672,13 +1733,13 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         'Frame generation',
-        !fgOff && gen === 'xess' && !isIntelGpu()
+        dlssLaunchHint() || (!fgOff && gen === 'xess' && !isIntelGpu()
           ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
           : !fgOff && gen === 'fsr'
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
             : mfg
               ? nativeMfgTexts[mfg]
-              : 'Inserts generated frames between rendered ones.',
+              : 'Inserts generated frames between rendered ones.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
@@ -1690,7 +1751,9 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-item">
         <div class="quick-copy">
           <label class="quick-label" for="quick-water-ab">Water reflections</label>
-          <small class="quick-hint">Keeps fine ripples and reduces smearing when a reflection moves. Applies at launch.</small>
+          <small class="quick-hint">${rrRequested && config.launch.fidelityWater
+            ? 'The water filter pauses while Ray Reconstruction is active.'
+            : 'Reduces smearing on moving reflections. Can pause under VRAM pressure.'}</small>
         </div>
         <div class="quick-pair">
           <label class="switch">
@@ -1701,7 +1764,8 @@ function renderQuickGraphicsInner(): string {
         </div>
       </div>
       ${visualSwitch('rainFidelity', 'Rain Fidelity',
-        'Boosts rain during showers and fades the boost as skies clear. Daylight edges also softens spray speckles. Applies at launch.', true)}
+        wetFilter ? 'Boosts rain during showers. The Daylight edges filter also softens spray.'
+          : 'Boosts rain during showers. Extra spray smoothing applies only when Daylight edges is active.', true)}
       ${row(
         'Light & shadows',
         'Smooth protects dark edges and highlights. High also raises eligible lighting and shadow defaults. Applies at launch.',
@@ -1714,23 +1778,25 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-item quick-item-engine">
         <div class="quick-copy">
           <span class="quick-label">Tequila Engine Optimizations</span>
-          <small class="quick-hint">Hybrid P/E-core scheduling · Zero-freeze RR · RAM PSO cache · Fat LTO AVX2</small>
+          <small class="quick-hint" data-standby="${cpu.conflict}">${esc(cpu.note)}</small>
         </div>
         <div class="quick-pair">
-          <span class="teq-engine-badge"><span class="dot ok"></span>Active</span>
+          <span class="teq-engine-badge" title="Selected CPU profile" data-no-i18n>${esc(cpu.label)}</span>
           <button type="button" class="btn sm" data-jump-settings="advanced">Configure</button>
         </div>
       </div>
       ${visualSwitch('paintReflections', 'Car paint reflections',
-        'Spreads reflection samples over eight frames on dry car paint. Native NVIDIA hardware RT. Applies at launch.', true)}
+        'Spreads dry paint reflections across eight frames. Requires NVIDIA hardware RT.', nvidia)}
       ${visualSwitch('finerHair', 'Finer hair (test)',
-        'Uses a separate pair of hair shaders with DLSS or DLAA on NVIDIA. The first launch may take longer.', up === 'dlss')}
+        'Requires NVIDIA DLSS or DLAA. The frame generator is independent.', nvidia && up === 'dlss')}
       ${visualSwitch('steadyIndirect', 'Steady indirect light (test)',
-        'Blends indirect light across more frames. Check moving objects for trails. Applies at launch.', true)}
+        'Blends indirect light across frames on NVIDIA. Turn off if moving objects leave trails.', nvidia)}
       ${visualSwitch('daylightEdges', 'Daylight edges',
-        'Limits extra sharpening on stair steps and tiny speckles. Requires Smooth or High, DLSS Quality or Ultra Quality, and HDR RCAS at 1080p or 1440p.', dayEligible)}
+        dayReason || (rrRequested ? 'This filter pauses while Ray Reconstruction is active.'
+          : 'Reduces sharpening on jagged edges and tiny speckles with HDR RCAS.'), !dayReason)}
       ${visualSwitch('distanceShadows', 'Sun shadow distance (test)',
-        'Tightens mid-distance filtering with Smooth or High. May harden shadow edges. Applies at launch.', lighting)}
+        lighting ? 'Tightens mid-distance sun shadows. May harden shadow edges.'
+          : 'Select Smooth or High to adjust mid-distance sun shadows.', lighting)}
       <div class="quick-item">
         <div class="quick-copy">
           <label class="quick-label" for="quick-texture-heaps">Texture memory</label>
@@ -1747,14 +1813,14 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-item">
         <div class="quick-copy">
           <label class="quick-label" for="quick-rt-lights">RT light fix (experimental)</label>
-          <small class="quick-hint">Correct shadow lookups for local lights when available. Keeps your RT settings. Applies at launch.</small>
+          <small class="quick-hint">Corrects local light shadows with NVIDIA DXR 1.1 and hardware RT. Keeps the selected shadow quality.</small>
         </div>
         <div class="quick-pair">
           <label class="switch">
             <input id="quick-rt-lights" type="checkbox" data-option="rtLightFix"${config.launch.rtLightFix ? ' checked' : ''}>
             <span class="switch-track"></span>
           </label>
-          <small class="quick-hint engine-state" data-no-i18n>${config.launch.rtLightFix ? 'On' : 'Off'}</small>
+          <small class="quick-hint engine-state" data-no-i18n data-standby="${config.launch.rtLightFix && !nvidia}">${!config.launch.rtLightFix ? 'Off' : nvidia ? 'On' : 'Standby'}</small>
         </div>
       </div>
     </div>
@@ -1972,13 +2038,11 @@ function describeCpuValues(workers: number, asyncCompute: boolean): string {
   return `${w}, async compute ${asyncCompute ? 'on' : 'off'}`
 }
 
-/** Whether 3x and 4x are to be had, while the native engine is chosen. */
 function nativeMfgNote(): string {
-  const mfg = nativeMfg()
-  if (settingValue('frame_generator') === 'xess' && (mfg === 'found' || mfg === 'off')) {
-    return `<p class="setting-desc mfg-status" data-state="${mfg}">MFG-Unlocker ${mfg === 'found' ? 'on for next start' : 'off'} · XeSS remains the frame generator.</p>`
-  }
-  return mfg ? `<p class="setting-desc mfg-status" data-state="${mfg}">${esc(nativeMfgTexts[mfg])}</p>` : ''
+  if (!isNvidiaGpu()) return ''
+  const state = mfgStandby() ? 'standby' : nativeMfg()
+  const note = state === 'missing' || state === 'streamline' ? nativeMfgTexts[state] : mfgLaunchNote()
+  return `<p class="setting-desc mfg-status" data-state="${state ?? 'ready'}">${esc(note)}</p>`
 }
 
 /** Warning line + plain-English summary of what the CPU Profile will apply. */
@@ -2026,15 +2090,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
-    if (stack.checked) {
-      if (stack.streamlineReady && stack.mfgReady) {
-        desc = settingValue('frame_generator') === 'xess'
-          ? 'Request MFG-Unlocker at startup while keeping the selected XeSS multiplier.'
-          : 'MFG-Unlocker v1.7.3 verified — unlocks native DLSS Frame Gen (2×–4×) on RTX 20/30/40.'
-      } else {
-        desc = 'Requires NVIDIA Streamline + MFG-Unlocker runtimes to unlock DLSS Frame Gen on RTX 20/30/40.'
-        extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
-      }
+    desc = 'Save your preference for DLSS frame generation or Auto. XeSS and FSR work independently.'
+    if (!mfgStandby() && stack.checked && (!stack.streamlineReady || !stack.mfgReady)) {
+      extraAction = `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install</span></button>`
     }
   }
 
@@ -2242,7 +2300,7 @@ function renderUpscalingCallout(): string {
       <div class="callout-body">
         <span class="callout-icon">${icons.spark}</span>
         <p class="callout-text">
-          <strong>Native DLSS Frame Gen (RTX 20/30/40/50):</strong> Built-in <strong>MFG-Unlocker v1.7.3</strong> unlocks NVIDIA Streamline DLSS Frame Generation (2×–4×) + Reflex with far cleaner image quality than FSR Frame Gen.
+          <strong>DLSS frame generation</strong> uses Streamline. This preset selects DLSS Quality, 2× and Reflex. ${rtxNeedsFgBridge() ? 'This RTX needs MFG for DLSS FG, even at 2×. XeSS FG 2× works independently.' : 'Set the optional MFG-Unlocker switch separately.'}
         </p>
       </div>
       <div class="callout-actions">
@@ -2251,7 +2309,7 @@ function renderUpscalingCallout(): string {
             ? `<button type="button" class="btn sm primary" data-action="install-dlss-fg">${icons.download}<span>Install DLSS FG + MFG</span></button>`
             : ''
         }
-        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply Best RTX Setup</button>
+        <button type="button" class="btn sm ${needsInstall ? '' : 'primary'}" data-action="apply-best-preset">Apply DLSS Quality + 2×</button>
       </div>
     </div>`
 }
@@ -2928,6 +2986,15 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">Game &amp; Paths</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Native Save Manager</span>
+              <p class="setting-desc">Copy just the story saves from Tequila, VODKA or Cuba Libre, or restore a local backup. Your settings stay unchanged.</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm primary" data-action="open-save-manager">${icons.folder}<span>Manage saves</span></button>
+            </div>
+          </div>
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
@@ -3849,7 +3916,10 @@ async function launchProcess(kind: ProcessKind, benchmark = false): Promise<void
     await invoke<void>('start_process', { config: nativeConfig(config), kind, changes: {}, benchmark })
   } catch (error) {
     telemetry.startedAt = null
-    setNotice(error, true)
+    const actions = String(error).includes('Automatic save backup failed')
+      ? [{ label: 'Open Save Manager', action: 'open-save-manager', primary: true }]
+      : undefined
+    setNotice(error, true, actions)
   } finally {
     starting = false
     updateChrome()
@@ -4156,8 +4226,6 @@ async function importSettings(): Promise<void> {
 function applyBestPreset(): void {
   const nvidia = isNvidiaGpu()
   if (nvidia) {
-    config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
     pendingSettingWrites.frame_generation = '2x'
@@ -4264,7 +4332,17 @@ let setupChecks: SetupCheck[] = []
 let setupLoading = false
 let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
-let saveSources: SaveSource[] | null = null
+type StoryStats = { storySlots: number; totalFiles: number; totalBytes: number; newestUnix: number }
+type StorySource = StoryStats & { savesDir: string; displayPath: string; label: string }
+type StoryBackup = StoryStats & { name: string; automatic: boolean }
+type StoryScan = { active: StoryStats; sources: StorySource[]; selected: string[] }
+
+let saveScan: StoryScan | null = null
+let saveBackups: StoryBackup[] = []
+let savePending: StorySource | StoryBackup | null = null
+let saveView: 'sources' | 'backups' = 'sources'
+let saveMessage = ''
+let saveError = ''
 let nativeState: NativeState | undefined
 let nativeResult = ''
 let nativeAsked = false
@@ -4355,28 +4433,26 @@ function recommendedPreset(): { console: string; texture: string } | null {
 }
 
 async function refreshSetup(): Promise<void> {
-  if (setupLoading) return
+  if (setupLoading || setupBusy === 'saves') return
   setupLoading = true
   // (The settings it recommends go by the card.)
   void detectHardware()
   if (tab === 'Setup') renderPane()
   try {
-    const [checks, saves, native] = await Promise.all([
+    const [checks, native] = await Promise.all([
       invoke<SetupCheck[]>('pc_checks', {
         config,
         console: config.launch.console,
         texture: settingValue('texture_detail'),
       }),
-      config.paths.dataDir
-        ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
-        : Promise.resolve([] as SaveSource[]),
       invoke<NativeState>('native_state', { config }).catch(() => undefined),
       refreshTequilaPreview(),
       refreshVodkaPreview(),
     ])
     setupChecks = checks
-    saveSources = saves
     nativeState = native
+    saveMessage = ''
+    if (tab === 'Setup') await refreshSaveManager()
   } catch (error) {
     setNotice(error, true)
   } finally {
@@ -4504,46 +4580,162 @@ function renderNative(): string {
     </section>`
 }
 
+function saveLocked(): boolean {
+  return !!setupBusy || setupLoading || tequilaImporting || vodkaImporting || gameRuns() || isBusyProcess()
+}
+
+async function refreshSaveManager(): Promise<void> {
+  savePending = null
+  saveScan = null
+  saveBackups = []
+  saveError = ''
+  const dataDir = config.paths.dataDir
+  if (!dataDir || gameRuns() || isBusyProcess()) return
+  try {
+    // These commands share a non-blocking lock with launch and import. Run them in order.
+    saveScan = await invoke<StoryScan>('discover_external_saves', {
+      dataDir, larpExe: config.paths.larpExe || null, extra: savesExtra,
+    })
+    saveBackups = await invoke<StoryBackup[]>('list_save_backups', { dataDir })
+  } catch (error) {
+    saveError = `Could not read the save folders. ${String(error)} Press Rescan to retry.`
+  }
+}
+
+function saveDescription(stats: StoryStats): string {
+  if (!stats.totalFiles) return 'No saves yet'
+  const date = stats.newestUnix ? new Date(stats.newestUnix * 1000).toLocaleString() : 'unknown'
+  const slots = stats.storySlots === 1 ? '1 story slot' : `${stats.storySlots} story slots`
+  return `${slots} · ${stats.totalFiles} file${stats.totalFiles === 1 ? '' : 's'} · ${formatBytes(stats.totalBytes)} · Last saved ${date}`
+}
+
+function saveLabel(item: StorySource | StoryBackup): string {
+  if ('savesDir' in item) return item.label
+  const label = item.automatic ? 'Automatic' : 'Before import or restore'
+  // Manual backup names use UTC YYYYMMDD-HHMMSS on Windows. The newest
+  // actual save time can be quite different from the time of the backup.
+  const utc = /^saves-backup-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)/.exec(item.name)
+  const time = utc
+    ? Date.UTC(+utc[1], +utc[2] - 1, +utc[3], +utc[4], +utc[5], +utc[6])
+    : item.automatic ? Number(item.name.split('-')[2])
+    : /^saves-backup-\d{10}$/.test(item.name) ? Number(item.name.split('-')[2]) * 1000 : NaN
+  return Number.isFinite(time) ? `${label} · ${new Date(time).toLocaleString()}` : `${label} · ${item.name}`
+}
+
 function renderSaves(): string {
   if (!config.paths.dataDir) return ''
-  const list = saveSources ?? []
-  const rows = list.length
-    ? list
-        .map(src => {
-          const when = src.newest ? new Date(src.newest * 1000).toLocaleString() : 'unknown date'
-          return `
-            <article class="runtime-row">
-              <div class="runtime-info">
-                <div class="runtime-title-line">
-                  <span class="dot ok"></span>
-                  <h2 class="runtime-title">${esc(src.label)}</h2>
-                  <span class="runtime-tag">${src.slots} save${src.slots === 1 ? '' : 's'}</span>
-                </div>
-                <p class="runtime-detail">${esc(src.dataDir)} · newest ${esc(when)}</p>
-                ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(setupResults['saves:' + src.dataDir])}</p>` : ''}
-              </div>
-              <div class="runtime-actions">
-                <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
-                  ${icons.download}<span>Import saves</span>
-                </button>
-              </div>
-            </article>`
-        })
-        .join('')
-    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity saves…' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
-  return `
-    <section class="runtimes-header-bar">
-      <div class="runtimes-summary">
-        <div class="runtimes-summary-top">
-          <span class="card-title">Coming from LarpCity?</span>
+  const disabled = saveLocked() ? ' disabled' : ''
+  const busy = gameRuns() || isBusyProcess()
+  const pending = savePending
+  const sources = saveScan?.sources ?? []
+  const backups = saveView === 'backups'
+  const items = backups ? saveBackups : sources
+  const rows = items.map((item, index) => {
+    const from = 'savesDir' in item
+    const picked = from && saveScan?.selected.includes(item.savesDir)
+    return `<article class="runtime-row">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <h3 class="runtime-title">${esc(saveLabel(item))}</h3>
+          ${picked ? '<span class="runtime-tag">Selected folder</span>' : ''}
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current Cuba Libre saves are backed up first, never deleted.</span></div>
+        <p class="runtime-detail">${esc(saveDescription(item))}</p>
+        ${from ? `<p class="runtime-detail save-location">${esc(item.displayPath)}</p>` : ''}
       </div>
-      <div class="runtimes-top-actions">
-        <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
+      <button type="button" class="btn sm" data-action="${from ? 'saves-import' : 'saves-restore'}" data-index="${index}"${item.totalFiles ? disabled : ' disabled'}>
+        ${from ? 'Import saves' : 'Restore'}
+      </button>
+    </article>`
+  }).join('')
+  const empty = backups
+    ? 'No backups yet. Play creates one when your story saves change.'
+    : 'No other saves detected. Choose a Tequila, VODKA or Cuba Libre folder, or pick its data, 7952987A or saves folder.'
+  const selectedMissing = !backups && savesExtra && saveScan && !saveScan.selected.length
+  const confirm = pending ? `<div class="save-confirm" role="group" aria-labelledby="save-confirm-heading">
+    <h3 class="runtime-title" id="save-confirm-heading">${'savesDir' in pending ? 'Import' : 'Restore'} from ${esc(saveLabel(pending))}?</h3>
+    <p class="runtime-detail">${esc(saveDescription(pending))}</p>
+    ${'savesDir' in pending ? `<p class="runtime-detail save-location">${esc(pending.displayPath)}</p>` : ''}
+    <p class="runtime-files-note">This replaces all current story saves in this profile. Cuba Libre backs up existing saves first. The source and your settings stay unchanged.</p>
+    <div class="save-tools">
+      <button class="btn sm" type="button" data-action="saves-cancel"${disabled}>Cancel</button>
+      <button class="btn sm primary" type="button" data-action="saves-confirm"${disabled}>${'savesDir' in pending ? 'Confirm import' : 'Confirm restore'}</button>
+    </div>
+  </div>` : ''
+  const list = `<div class="save-toolbar">
+      <div class="save-tools">
+        <button class="btn sm" type="button" data-action="saves-sources" aria-pressed="${!backups}"${disabled}>Import (${sources.length})</button>
+        <button class="btn sm" type="button" data-action="saves-backups" aria-pressed="${backups}"${disabled}>Backups (${saveBackups.length})</button>
       </div>
-    </section>
-    <section class="card" aria-label="LarpCity saves">${rows}</section>`
+      <div class="save-tools">
+        <button class="btn sm" type="button" data-action="saves-open"${disabled}>Open saves</button>
+        <button class="btn sm" type="button" data-action="saves-refresh"${disabled}>${icons.refresh}Rescan</button>
+        <button class="btn sm primary" type="button" data-action="saves-browse"${disabled}>${icons.folder}Choose folder</button>
+      </div>
+    </div>
+    ${selectedMissing ? `<p class="runtime-files-note" role="alert">No different, readable story saves found in ${esc(savesExtra ?? '')}. Pick a folder containing saves. Any entries below are other detected installations.</p>` : ''}
+    <div class="save-list">${rows || (saveScan ? `<p class="runtime-detail">${empty}</p>` : '')}</div>`
+  return `<section id="save-manager" class="card" aria-label="Native Save Manager" aria-busy="${setupBusy === 'saves' || setupLoading}">
+    <div class="runtime-title-line">
+      <span class="card-title">Native Save Manager</span>
+      <span class="runtime-tag">Local only</span>
+    </div>
+    <p class="runtime-detail">Play backs up changed saves before launch. The last 10 automatic copies are kept separately from backups made before import or restore.</p>
+    <p class="runtime-detail save-location">Current profile · ${esc(config.paths.dataDir)}</p>
+    ${busy ? '<p class="runtime-files-note">Stop the game or shader preparation to manage saves.</p>' : `
+      ${saveScan ? `<p class="runtime-detail">${esc(saveDescription(saveScan.active))}</p>` : ''}
+      ${saveMessage ? `<p class="runtime-detail" role="status">${esc(saveMessage)}</p>` : ''}
+      ${saveError ? `<p class="runtime-files-note" role="alert">${esc(saveError)}</p>` : ''}
+      ${setupBusy === 'saves' || setupLoading
+        ? '<p class="runtime-detail" role="status">Checking save files…</p>'
+        : confirm || list}`}
+  </section>`
+}
+
+async function handleSaveAction(name: string, button?: HTMLButtonElement): Promise<void> {
+  if (saveLocked() || !config.paths.dataDir) return
+  const index = Number(button?.dataset.index)
+  const dataDir = config.paths.dataDir
+  saveMessage = ''
+  saveError = ''
+  try {
+    if (name === 'saves-sources' || name === 'saves-backups') {
+      saveView = name === 'saves-sources' ? 'sources' : 'backups'
+    } else if (name === 'saves-cancel') {
+      savePending = null
+    } else if (name === 'saves-import' || name === 'saves-restore') {
+      savePending = (name === 'saves-import' ? saveScan?.sources[index] : saveBackups[index]) ?? null
+    } else if (name === 'saves-open') {
+      await invoke('open_saves_folder', { dataDir })
+    } else {
+      if (name === 'saves-browse') {
+        const chosen = await open({ title: 'Choose an installation, data or saves folder', directory: true, multiple: false })
+        if (typeof chosen !== 'string' || saveLocked()) return
+        savesExtra = chosen
+        saveView = 'sources'
+      }
+      setupBusy = 'saves'
+      if (tab === 'Setup') renderPane()
+      if (name === 'saves-confirm' && savePending) {
+        const item = savePending
+        savePending = null
+        saveMessage = 'savesDir' in item
+          ? await invoke<string>('import_external_save', { source: item.savesDir, dataDir })
+          : await invoke<string>('restore_save_backup', { name: item.name, dataDir })
+      }
+      await refreshSaveManager()
+    }
+  } catch (error) {
+    saveError = `${String(error)} Check the folder and rescan before trying again.`
+  } finally {
+    if (setupBusy === 'saves') setupBusy = null
+    if (tab === 'Setup') {
+      renderPane()
+      if (savePending) {
+        el('save-manager')?.scrollIntoView({ block: 'nearest' })
+        document.querySelector<HTMLButtonElement>('[data-action="saves-cancel"]')?.focus()
+      }
+    }
+  }
 }
 
 function renderTequilaMigration(): string {
@@ -4849,6 +5041,7 @@ function renderSetup(): string {
     : `<div class="empty-state">${setupLoading ? 'Checking your PC…' : 'Press Recheck to check your PC.'}</div>`
   return `
     <div class="runtimes-stack">
+      ${renderSaves()}
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
@@ -4871,7 +5064,6 @@ function renderSetup(): string {
       ${renderNative()}
       ${renderTequilaMigration()}
       ${renderVodkaMigration()}
-      ${renderSaves()}
     </div>`
 }
 
@@ -5159,31 +5351,21 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-apply-all':
       await applyAllSetupFixes()
       break
-    case 'saves-browse': {
-      const chosen = await open({ title: 'Select your LarpCity folder', directory: true, multiple: false })
-      if (typeof chosen === 'string') {
-        savesExtra = chosen
-        await refreshSetup()
-        if (!(saveSources ?? []).length) setNotice('No saves found in that folder (looked for data\\7952987A\\saves).', true)
-      }
+    case 'open-save-manager':
+      selectTab('Setup')
+      el('save-manager')?.scrollIntoView({ block: 'nearest' })
       break
-    }
-    case 'saves-import': {
-      const source = triggerBtn?.dataset.source ?? ''
-      if (source && config.paths.dataDir) {
-        setupBusy = 'saves'
-        renderPane()
-        try {
-          setupResults['saves:' + source] = await invoke<string>('import_saves', { source, dataDir: config.paths.dataDir })
-        } catch (error) {
-          setupResults['saves:' + source] = String(error)
-        } finally {
-          setupBusy = null
-          renderPane()
-        }
-      }
+    case 'saves-browse':
+    case 'saves-refresh':
+    case 'saves-open':
+    case 'saves-sources':
+    case 'saves-backups':
+    case 'saves-import':
+    case 'saves-restore':
+    case 'saves-confirm':
+    case 'saves-cancel':
+      await handleSaveAction(name, triggerBtn)
       break
-    }
     case 'open-tequila-migrate':
       selectTab('Setup')
       window.setTimeout(() => {
@@ -5634,8 +5816,7 @@ function wireEvents(): void {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
       if (key === 'upscaler_sharpening') {
-        const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-        saveTitleSetting(key, steps[idx] ?? 'default', undefined, 180)
+        saveTitleSetting(key, sharpeningSteps[idx] ?? 'default', undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
@@ -5989,7 +6170,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v3.7.0 · Stability</span>
+                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · Stability</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>

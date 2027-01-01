@@ -16,6 +16,26 @@ pub(in crate::render) static ONE: Mutex<()> = Mutex::new(());
 const PITCH: u32 = 1024;
 
 #[test]
+fn v391_water_only_holds_repeated_tight_frames_with_little_margin() {
+    let edge = Some(280 << 20);
+    let mut s = 0;
+    for _ in 0..15 { s = next_recovery(s, true, edge); assert_eq!(s, 1); }
+    for i in 2..=9 { s = next_recovery(s, false, edge); assert_eq!(s, i); }
+    assert_eq!(next_recovery(s, false, edge), 0);
+    s = next_recovery(s, true, edge);
+    assert_eq!(s, 10);
+    for expected in [11,12,13,0] {
+        s = next_recovery(s, false, edge);
+        assert_eq!(s, expected);
+    }
+    assert_eq!(next_recovery(12, true, None), 10);
+    assert_eq!(next_recovery(10, false, None), 0);
+    assert_eq!(next_recovery(10, false, Some(384 << 20)), 0);
+    assert_eq!(next_recovery(0, true, Some(600 << 20)), 1);
+    assert_eq!(next_recovery(0, false, edge), 0);
+}
+
+#[test]
 fn v24_water_recovers_on_second_clear_frame() {
     let last = AtomicU64::new(u64::MAX);
     assert!(!water_pressure(&last, 0, false));

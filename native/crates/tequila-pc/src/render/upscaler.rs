@@ -352,6 +352,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v39_series_s_menu_matches_xess_fixture_sizes() {
+        for (output, scale, expected) in [
+            ([1920, 1080], 1.0, [1920, 1080]),
+            ([1920, 1080], 0.77, [1472, 832]),
+            ([1920, 1080], 0.71, [1360, 768]),
+            ([1920, 1080], 2.0 / 3.0, [1280, 720]),
+            ([1920, 1080], 0.58, [1120, 624]),
+            ([1920, 1080], 0.5, [960, 544]),
+            ([1920, 1080], 1.0 / 3.0, [640, 368]),
+            ([2560, 1440], 1.0, [2560, 1440]),
+            ([2560, 1440], 0.77, [1968, 1104]),
+            ([2560, 1440], 2.0 / 3.0, [1712, 960]),
+            ([2560, 1440], 0.58, [1488, 832]),
+            ([2560, 1440], 0.5, [1280, 720]),
+            ([2560, 1440], 1.0 / 3.0, [848, 480]),
+        ] {
+            let option = Choice { who: Who::Dlss, part: scale_request(Some(scale), true) };
+            assert_eq!(option.for_output(true, output), expected);
+        }
+    }
+
+    #[test]
     fn sizes_are_in_full_squares_and_never_more_than_the_output_or_what_can_be_lit() {
         let drawn = |who, size, part| drawn(false, who, size, part);
         let two_thirds = 2.0 / 3.0;

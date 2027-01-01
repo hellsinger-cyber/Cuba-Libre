@@ -1480,6 +1480,15 @@ mod tests {
     }
 
     #[test]
+    fn v38_fine_step_keeps_quality_plus_and_xess() {
+        let mut all = opts("[picture]\nupscaler = dlss\nupscaler_mode = quality+\nupscaler_sharpening = 0.35\nframe_generator = xess\nframe_generation = 2x\n");
+        assert_eq!(opt(&mut all, "upscaler_mode").value(), Some(0.71));
+        assert_eq!(opt(&mut all, "upscaler_sharpening").value(), Some(0.35));
+        assert_eq!(opt(&mut all, "frame_generation").value(), Some(1.0));
+        assert_eq!(opt(&mut all, "frame_generator").value(), Some(3.0));
+    }
+
+    #[test]
     fn v36_quality_plus_ini_and_sharpening_are_independent() {
         let mut all = opts("[picture]\nupscaler = dlss\nupscaler_mode = quality+\nupscaler_sharpening = 0.3\nframe_generator = xess\nframe_generation = 2x\n");
         assert_eq!(opt(&mut all, "upscaler_mode").value(), Some(0.71));

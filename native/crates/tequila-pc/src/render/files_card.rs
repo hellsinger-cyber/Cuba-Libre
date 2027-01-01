@@ -58,6 +58,13 @@ fn v23_growth_enabled() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("CUBA_V23_GROWTH"))
 }
 
+// v4.1: only voluntary packing is allowed to give up on a fragmented
+// destination. This uses the worker's existing DXGI estimate and a fresh
+// WDDM sample. An upload or a budget-driven migration always takes priority.
+fn v41_local_moves(steady: bool, urgent: bool, margin: i64) -> bool {
+    steady && !urgent && (URGENT..=(1280 << 20)).contains(&margin)
+}
+
 fn guard_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::unless_off(std::env::var("CUBA_V22_REBOUND").ok().as_deref()))
@@ -115,7 +122,10 @@ const TIDY: Duration = Duration::from_millis(250);
 // the uploader use a partially occupied source before copying it elsewhere.
 // Always compact cheap sources and large pools of stranded free space.
 fn v28_defer(now: Instant, grew: Option<Instant>, last: Option<Instant>, used: u64, heap: u64, free: u64, all: u64) -> bool {
-    let window = TIDY * 3;
+    defer_window(TIDY * 3, now, grew, last, used, heap, free, all)
+}
+
+fn defer_window(window: Duration, now: Instant, grew: Option<Instant>, last: Option<Instant>, used: u64, heap: u64, free: u64, all: u64) -> bool {
     grew.is_some_and(|t| now.saturating_duration_since(t) < window)
         && last.is_none_or(|t| now.saturating_duration_since(t) >= window)
         && used >= heap / 4 && free <= (all / 8).max(3 * heap)
@@ -231,6 +241,8 @@ struct Heaps {
     all: [Vec<Option<Heap>>; 2],
     compacted: [Option<Instant>; 2],
     rebounded: [Option<Instant>; 2],
+    // A real upload regrew this class twice in one REBOUND interval.
+    repeated: [bool; 2],
     deferred: [Option<Instant>; 2],
     idle_released: [Option<Instant>; 2],
 }
@@ -247,7 +259,10 @@ impl std::ops::DerefMut for Heaps {
 impl Heaps {
     fn grew(&mut self, kind: usize, now: Instant) -> bool {
         let back = self.compacted[kind].take().is_some_and(|t| now.saturating_duration_since(t) < REBOUND);
-        if back { self.rebounded[kind] = Some(now); }
+        if back {
+            self.repeated[kind] = self.rebounded[kind].is_some_and(|t| now.saturating_duration_since(t) < REBOUND);
+            self.rebounded[kind] = Some(now);
+        }
         back
     }
 
@@ -330,18 +345,31 @@ enum Hole {
     Tighter,
     InnerExact,
     PressureFit,
+    HiddenExact,
+}
+
+// A large window can hide an exact fit in the same heap. Charge the full
+// candidate before inspecting it, so all extra checks together are bounded.
+fn hidden_exact(spans: &Stretches, bytes: u64, left: &mut usize) -> bool {
+    let count = spans.free.len();
+    if count < 2 || count > *left { return false; }
+    *left -= count;
+    spans.free.values().any(|&size| size == bytes)
 }
 
 #[cfg(test)]
 fn open_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool, adaptive: bool) -> Option<(usize, Hole)> {
-    find_heap(heaps, beside, bytes, pack, upload, adaptive, false)
+    find_heap(heaps, beside, bytes, pack, upload, adaptive, false, None)
 }
 
 /// The longest span alone can hide a perfect fit beside a larger gap.
 /// Inspect at most sixteen additional spans across the same eight slots,
 /// only for Adaptive local uploads. No allocation, DXGI call or copy.
 /// Compaction still follows the exact placement rule simulated by Preview.
-fn find_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool, adaptive: bool, pressure: bool) -> Option<(usize, Hole)> {
+fn find_heap(
+    heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool, adaptive: bool,
+    pressure: bool, gaps: Option<(&Counts, u64)>,
+) -> Option<(usize, Hole)> {
     let first = heaps.iter().position(|h| h.as_ref().is_some_and(|h| {
         h.beside == beside && h.closing.is_none() && (!h.spare || upload) && h.stretches.longest >= bytes
     }))?;
@@ -384,7 +412,7 @@ fn find_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, uploa
     }
     // With a fresh packing signal protect the next large upload. A normal
     // local heap has 32 MiB. Look no further than another sixteen slots,
-    // using only their cached largest spans. Only leave the current heap
+    // normally using just their cached largest spans. Only leave the current heap
     // for a provably better fit. Avoid fragmenting a cold or closing heap.
     if pressure && upload && adaptive && best >= bytes + (1 << 20) && heaps.len() > first + 9 {
         let current = &heaps[choice.0].as_ref()?.stretches.free;
@@ -394,6 +422,11 @@ fn find_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, uploa
         best = current.values().copied().filter(|&n| n >= bytes).min()?;
         if best < bytes + (1 << 20) { return Some(choice); }
         let limit = best - (1 << 20);
+        // Under sustained demotion inspect at most 16 more span lengths
+        // inside these same slots. The normal best-fit placement still owns
+        // the allocation. No fence poll or copy, no change to migration.
+        let mut extra = 16;
+        if let Some((counts, _)) = gaps { counts.v40_gap_probes.fetch_add(1, Relaxed); }
         for (n, h) in heaps.iter().enumerate().skip(first + 9).take(16) {
             let Some(h) = h else { continue };
             if h.beside || h.closing.is_some() || h.pending || h.used == 0 || h.spare || h.bytes != HEAP[1] { continue; }
@@ -402,6 +435,12 @@ fn find_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, uploa
                 choice = (n, Hole::PressureFit);
                 best = span;
                 if span == bytes { break; }
+            } else if span > limit && best >= bytes + (1 << 20) && h.used >= HEAP[1] / 4
+                && let Some((_, completed)) = gaps
+                && h.ready != u64::MAX && h.ready <= completed
+                && hidden_exact(&h.stretches, bytes, &mut extra)
+            {
+                return Some((n, Hole::HiddenExact));
             }
         }
     }
@@ -823,6 +862,7 @@ struct PendingPairs {
     live: AtomicU64,
     peak: AtomicU64,
     total: AtomicU64,
+    completed: AtomicU64,
 }
 
 impl PendingPairs {
@@ -837,6 +877,7 @@ impl PendingPairs {
     fn retired(&self, bytes: u64) {
         if bytes != 0 {
             self.live.fetch_sub(bytes, Relaxed);
+            self.completed.fetch_add(bytes, Relaxed);
         }
     }
 }
@@ -899,6 +940,22 @@ pub(super) struct Counts {
     v32_tex_wait: AtomicU64,
     v32_other: AtomicU64,
     v32_regrown: AtomicU64,
+    v41_checked: AtomicU64,
+    v41_rejected: AtomicU64,
+    v41_only_free: AtomicU64,
+    v41_move_sync_calls: AtomicU64,
+    v41_move_sync_us: AtomicU64,
+    v41_move_max_us: AtomicU64,
+    v39_heap_defers: AtomicU64,
+    v39_heap_sync_calls: AtomicU64,
+    v39_heap_sync_us: AtomicU64,
+    v39_heap_sync_max_us: AtomicU64,
+    v391_extra_scans: AtomicU64,
+    v391_extra_returns: AtomicU64,
+    v391_extra_fits: AtomicU64,
+    v40_gap_probes: AtomicU64,
+    v40_gap_hits: AtomicU64,
+    v40_gap_bytes: AtomicU64,
     v23_packed: AtomicU64,
     v23_reopened: AtomicU64,
     v23_only_free: AtomicU64,
@@ -951,6 +1008,14 @@ pub(super) fn trace(line: &mut String) {
     let _ = write!(line, " tex_kib={} sum_uploaded_kib={} sum_moved_kib={} sum_heap_calls={} sum_fit={} sum_waits={} sum_rebounds={} sum_recycled={} sum_queue_busy={}",
         n(&c.alive_bytes) >> 10, n(&c.uploaded) >> 10, n(&c.moved_bytes) >> 10, n(&c.heap_calls),
         n(&c.pressure_fits), n(&c.waits), n(&c.rebounds), n(&c.recycled_heaps), n(&c.queue_busy));
+    // Move is a subset of v39 sync, including mandatory migrations. These
+    // are measured driver calls, not estimates of GPU time or savings.
+    let _ = write!(line, " v41_local_moves={} sum_v41_candidates={} sum_v41_no_fit={} sum_v41_only_free={} sum_v41_move_sync_calls={} sum_v41_move_sync_us={} v41_move_max_us={}",
+        u8::from(card.local_moves), n(&c.v41_checked), n(&c.v41_rejected), n(&c.v41_only_free),
+        n(&c.v41_move_sync_calls), n(&c.v41_move_sync_us), n(&c.v41_move_max_us));
+    // Copy-pair payload only. A retired copy need not free a resource.
+    let _ = write!(line, " v40_tex_pair_wait_bytes={} sum_v40_tex_pair_out_bytes={}",
+        n(&c.pairs.live), n(&c.pairs.completed));
     // Candidate size counts reconsidered sources, not bytes saved.
     let _ = write!(line, " sum_v28_deferred={} sum_v28_candidate_kib={}",
         n(&c.v28_deferred), n(&c.v28_candidate_bytes) >> 10);
@@ -973,6 +1038,15 @@ pub(super) fn trace(line: &mut String) {
     let _ = write!(line, " sum_v32_tex_sync_kib={} sum_v32_tex_async_kib={} sum_v32_tex_denied={} sum_v32_tex_wait={} sum_v32_other_kib={} sum_v32_regrown_kib={} sum_v32_relief={} sum_v32_relief_kib={}",
         n(&c.v32_tex_sync) >> 10, n(&c.v32_tex_async) >> 10, n(&c.v32_tex_denied), n(&c.v32_tex_wait),
         n(&c.v32_other) >> 10, n(&c.v32_regrown) >> 10, n(&c.v32_relief), n(&c.v32_relief_bytes) >> 10);
+    // Cumulative wall time in successful local synchronous heap requests,
+    // including any retry. The upload worker can overlap the render thread.
+    let _ = write!(line, " sum_v391_extra_scans={} sum_v391_extra_returns={} sum_v391_extra_fits={}",
+        n(&c.v391_extra_scans), n(&c.v391_extra_returns), n(&c.v391_extra_fits));
+    let _ = write!(line, " v39_heaps={} sum_v39_heap_defers={} sum_v39_heap_sync_calls={} sum_v39_heap_sync_us={} v39_heap_sync_max_us={}",
+        u8::from(card.repeat_guard), n(&c.v39_heap_defers), n(&c.v39_heap_sync_calls), n(&c.v39_heap_sync_us), n(&c.v39_heap_sync_max_us));
+    // The bytes are placed uploads, not inferred VRAM savings.
+    let _ = write!(line, " v40_gaps={} sum_v40_gap_probes={} sum_v40_gap_hits={} sum_v40_gap_kib={}",
+        u8::from(card.gap_guard), n(&c.v40_gap_probes), n(&c.v40_gap_hits), n(&c.v40_gap_bytes) >> 10);
     let Ok(heaps) = card.heaps.try_lock() else { return };
     let (mut local, mut other, mut free, mut span, mut pending) = (0u64,0u64,0u64,0u64,0u64);
     for h in heaps.iter().flatten().flatten() {
@@ -1005,6 +1079,9 @@ pub(super) struct Card {
     reuse_heaps: bool,
     recycle_heaps: OnceLock<bool>,
     pace_moves: bool,
+    repeat_guard: bool,
+    gap_guard: bool,
+    local_moves: bool,
     move_wait: AtomicBool,
     headroom: AtomicI64,
     began: Instant,
@@ -1067,6 +1144,9 @@ impl Card {
                 reuse_heaps: super::dlss_inputs::says("CUBA_LIBRE_V11_REUSE_HEAPS"),
                 recycle_heaps: OnceLock::new(),
                 pace_moves: super::dlss_inputs::says("TEQUILA_R21_PACE"),
+                repeat_guard: super::dlss_inputs::says("CUBA_V39_HEAPS"),
+                gap_guard: super::dlss_inputs::says("CUBA_V40_GAPS"),
+                local_moves: super::dlss_inputs::says("CUBA_V41_LOCAL_MOVES"),
                 move_wait: AtomicBool::new(false),
                 headroom: AtomicI64::new(0),
                 began: Instant::now(),
@@ -1156,6 +1236,33 @@ impl Card {
         Some(dead)
     }
 
+    // Only on a confirmed local allocation miss after the normal refit and
+    // cluster search. Look a little further for ONE already detached slot.
+    // No coalescing, waiting, extra allocation attempts or change to the
+    // worker's retirement quota. Stop before taking any lock in a driver.
+    fn older_fit(&self, heaps: &Heaps, bytes: u64) -> Option<Vec<(ID3D12Resource, Place)>> {
+        let mut graves = self.graves.try_lock().ok()?;
+        let n = graves.len().checked_sub(128)?;
+        if n == 0 { return None; }
+        self.counts.v391_extra_scans.fetch_add(1, Relaxed);
+        let done = self.completed.load(Relaxed);
+        let mut pick = None;
+        let mut best = u64::MAX;
+        for i in (n.saturating_sub(128)..n).rev() {
+            let p = graves[i].1;
+            if p.kind != 1 || p.bytes < bytes || p.bytes >= best || p.ready == u64::MAX || p.ready > done { continue; }
+            let Some(Some(h)) = heaps[1].get(p.heap) else { continue; };
+            if h.ready != p.ready || h.beside || h.spare || h.pending || h.closing.is_some()
+                || h.bytes != HEAP[1] || !h.of.contains_key(&p.at) { continue; }
+            pick = Some(i);
+            best = p.bytes;
+            if best == bytes { break; }
+        }
+        let i = pick?;
+        self.counts.v391_extra_returns.fetch_add(1, Relaxed);
+        Some(vec![graves.swap_remove(i)])
+    }
+
     /// A stretch of a heap of this kind for a texture, and the heap.
     fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>, request: Allocation) -> Result<Option<(ID3D12Heap, Place)>, String> {
         // Only local uploads large enough to break up a 32 MiB heap need
@@ -1215,6 +1322,7 @@ impl Card {
         let mut gate = None;
         let mut returned = 0usize;
         let mut checked_retired = false;
+        let mut deeper = false;
         let (heaps, full) = loop {
             let mut heaps = lock(&self.heaps);
             // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
@@ -1228,8 +1336,12 @@ impl Card {
                 && adaptive && bytes <= HEAP[1] / 2;
             let search = pack || local || (!full && (medium || early || (enabled && small && short)));
             let inspect = (adaptive || small || medium) && !full;
+            // Only ordinary local texture uploads after three fresh WDDM
+            // demotion samples. Never redirect moves or full-budget fallbacks.
+            let gaps = (local && self.reuse_heaps && self.gap_guard && hint.retire_early && hint.mid_trim && bytes <= HEAP[1] / 2)
+                .then(|| (&self.counts, self.completed.load(Relaxed)));
             for beside in [false, true].into_iter().take(1 + usize::from(full)) {
-                if let Some((n, packed)) = find_heap(&heaps[kind], beside, bytes, search, request == Allocation::Upload, inspect, local || prefit)
+                if let Some((n, packed)) = find_heap(&heaps[kind], beside, bytes, search, request == Allocation::Upload, inspect, local || prefit, gaps)
                     && let Some(h) = &mut heaps[kind][n]
                     && let Some(at) = h.stretches.take(bytes)
                 {
@@ -1240,6 +1352,9 @@ impl Card {
                     h.empty = None;
                     h.used += bytes;
                     h.of.insert(at, of.clone());
+                    if deeper && !beside {
+                        self.counts.v391_extra_fits.fetch_add(1, Relaxed);
+                    }
                     if kind == 0 && returned == 1 {
                         self.counts.v36_refits.fetch_add(1, Relaxed);
                         self.counts.v36_fit_bytes.fetch_add(bytes, Relaxed);
@@ -1260,7 +1375,10 @@ impl Card {
                     if early && packed != Hole::First {
                         self.counts.early_packs.fetch_add(1, Relaxed);
                     }
-                    if packed == Hole::PressureFit && prefit {
+                    if packed == Hole::HiddenExact {
+                        self.counts.v40_gap_hits.fetch_add(1, Relaxed);
+                        self.counts.v40_gap_bytes.fetch_add(bytes, Relaxed);
+                    } else if packed == Hole::PressureFit && prefit {
                         self.counts.v34_fits.fetch_add(1, Relaxed);
                         self.counts.v34_upload_bytes.fetch_add(bytes, Relaxed);
                     } else if packed == Hole::PressureFit {
@@ -1356,7 +1474,15 @@ impl Card {
                 checked_retired = true;
                 let scouts = if small_retry { &self.counts.v36_scouts } else { &self.counts.v31_scouts };
                 scouts.fetch_add(1, Relaxed);
-                if let Some(dead) = self.reclaimable(&heaps, kind, bytes, cluster && !small_retry) {
+                let dead = self.reclaimable(&heaps, kind, bytes, cluster && !small_retry).or_else(|| {
+                    static MORE: OnceLock<bool> = OnceLock::new();
+                    if !local || small_retry || !hint.mid_trim || !hint.retire_early
+                        || !*MORE.get_or_init(|| super::dlss_inputs::says("CUBA_V391_REFIT")) { return None; }
+                    let one = self.older_fit(&heaps, bytes)?;
+                    deeper = true;
+                    Some(one)
+                });
+                if let Some(dead) = dead {
                     drop(heaps);
                     drop(gate.take());
                     returned = dead.len();
@@ -1439,6 +1565,16 @@ impl Card {
         let us = started.elapsed().as_micros() as u64;
         let allocated = if beside { &self.counts.v32_other } else if ready == 0 { &self.counts.v32_tex_sync } else { &self.counts.v32_tex_async };
         allocated.fetch_add(size, Relaxed);
+        if !beside && ready == 0 {
+            if request == Allocation::Move {
+                self.counts.v41_move_sync_calls.fetch_add(1, Relaxed);
+                self.counts.v41_move_sync_us.fetch_add(us, Relaxed);
+                self.counts.v41_move_max_us.fetch_max(us, Relaxed);
+            }
+            self.counts.v39_heap_sync_calls.fetch_add(1, Relaxed);
+            self.counts.v39_heap_sync_us.fetch_add(us, Relaxed);
+            self.counts.v39_heap_sync_max_us.fetch_max(us, Relaxed);
+        }
         self.counts.heap_calls.fetch_add(1, Relaxed);
         self.counts.heap_us.fetch_add(us, Relaxed);
         self.counts.heap_max_us.fetch_max(us, Relaxed);
@@ -1499,7 +1635,15 @@ impl Card {
         // Keep the normal thresholds, candidate count and mandatory migrations.
         // A maintenance copy cannot cause a new heap allocation in the lead-in.
         let guarded = !short && self.reuse_heaps && v23_growth_enabled() && hint.guard_growth;
-        let only_free = short || guarded;
+        // With a moderate margin the old optional Normal path could create
+        // a whole new heap synchronously just to empty another. Reuse the
+        // bounded preview and the existing race-safe OnlyFree path. Do not
+        // change short/guard thresholds, upload placement or the turns above
+        // the optional compaction loop. The hold/retirement policy is intact.
+        let local = !short && !guarded && self.local_moves && preflight_on
+            && v41_local_moves(hint.steady, hint.urgent, self.headroom.load(Relaxed))
+            && self.pacing() && self.recycling() && v23_growth_enabled();
+        let only_free = short || guarded || local;
         let check = only_free && preflight_on;
         let pack = short && check && pack_holes();
         let mut moves = Vec::new();
@@ -1517,7 +1661,7 @@ impl Card {
             && self.headroom.load(Relaxed) >= (256 << 20)
             && moving_window(URGENT, self.last_frame.load(Relaxed), self.began.elapsed().as_millis() as u64 + 1);
         let rebound = can_relax && hint.rebound_window;
-        let Heaps { all: groups, rebounded, deferred, .. } = &mut *book;
+        let Heaps { all: groups, rebounded, repeated, deferred, .. } = &mut *book;
         for (kind, heaps) in groups.iter_mut().enumerate() {
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for h in heaps.iter_mut().flatten() {
@@ -1577,8 +1721,10 @@ impl Card {
                 let mut chosen = None;
                 for (rank, (_, i)) in best.into_iter().enumerate() {
                     if i == usize::MAX { break; }
+                    if local { self.counts.v41_checked.fetch_add(1, Relaxed); }
                     match preflight(heaps, i, STEP[kind], pack) {
                         Some(false) => {
+                            if local { self.counts.v41_rejected.fetch_add(1, Relaxed); }
                             self.counts.preflight_reject.fetch_add(1, Relaxed);
                             continue;
                         }
@@ -1608,8 +1754,20 @@ impl Card {
                     && h.used >= h.bytes / 3 && free <= (all / 8).max(3 * h.bytes)
                     && rebounded[kind].is_some_and(|t| now.saturating_duration_since(t) < TIDY * 6)
                     && deferred[kind].is_none_or(|t| now.saturating_duration_since(t) >= TIDY * 6);
-                if ordinary || relief {
+                // Use the narrow window between sustained WDDM demotion
+                // and the 256 MiB emergency boundary. Only new local
+                // compactions are eligible, after migrations and preflight.
+                let repeat = !ordinary && !relief && self.repeat_guard && can_relax && hint.retire_early
+                    && repeated[kind] && h.bytes == HEAP[kind] && !h.spare && !h.pending
+                    && h.stretches.longest >= h.bytes / 16
+                    && defer_window(TIDY * 6, now, rebounded[kind], deferred[kind], h.used, h.bytes, free, all);
+                if ordinary || relief || repeat {
+                    repeated[kind] = false;
                     deferred[kind] = Some(now);
+                    if repeat {
+                        self.counts.v39_heap_defers.fetch_add(1, Relaxed);
+                        continue;
+                    }
                     if relief {
                         self.counts.v32_relief.fetch_add(1, Relaxed);
                         self.counts.v32_relief_bytes.fetch_add(h.used, Relaxed);
@@ -1622,6 +1780,7 @@ impl Card {
                 }
                 h.closing = Some(Instant::now());
                 h.pending = only_free;
+                if local { self.counts.v41_only_free.fetch_add(1, Relaxed); }
                 if guarded { self.counts.v23_only_free.fetch_add(1, Relaxed); }
                 moves.extend(h.of.iter().map(|(&at, t)| (t.clone(), if only_free { Relocate::OnlyFree { heap, at } } else { Relocate::Normal })));
             }
@@ -2549,12 +2708,14 @@ mod tests {
         pairs.submitted(0);
         pairs.retired(0);
         assert_eq!(pairs.live.load(Relaxed), 8192);
+        assert_eq!(pairs.completed.load(Relaxed), 4096);
         pairs.retired(8192);
         pairs.submitted(4096);
         pairs.retired(4096);
         assert_eq!(pairs.live.load(Relaxed), 0);
         assert_eq!(pairs.peak.load(Relaxed), 12288);
         assert_eq!(pairs.total.load(Relaxed), 16384);
+        assert_eq!(pairs.completed.load(Relaxed), 16384);
     }
 
     // Exercise both Texture memory settings without changing the environment
@@ -2747,6 +2908,54 @@ mod tests {
     }
 
     #[test]
+    fn v391_reuses_an_older_dead_slot_only_under_confirmed_pressure() {
+        let gpu = Gpu::get().expect("D3D12 test device");
+        for pressure in [false, true] {
+            let card = v16_card(&gpu.device, true);
+            card.recycle_heaps.set(true).unwrap();
+            let key = described(3, 1024, 1024, 1, 1, 28);
+            let layout = tiles::layout(&key).unwrap();
+            let first = Tex::new(&card, &key, &layout, 0).there().unwrap();
+            let p = first.place;
+            assert_eq!(p.kind, 1);
+            let live = card.take_guarded(1, HEAP[1] - p.bytes, &Weak::new(), Allocation::Upload, true, 2, false, false).unwrap().unwrap().1;
+            let tiny = described(3, 64, 64, 1, 1, 28);
+            let small = tiles::layout(&tiny).unwrap();
+            let tail: Vec<_> = (0..128).map(|_| Tex::new(&card, &tiny, &small, 0).there().unwrap()).collect();
+            assert!(tail.iter().all(|t| t.place.bytes < p.bytes));
+            drop(first);
+            drop(tail);
+            assert_eq!(lock(&card.graves).len(), 129);
+            {
+                let mut heaps = lock(&card.heaps);
+                let held = lock(&card.graves);
+                assert!(card.older_fit(&heaps, p.bytes).is_none());
+                drop(held);
+                assert!(card.reclaimable(&heaps, 1, p.bytes, false).is_none());
+                heaps[1][p.heap].as_mut().unwrap().pending = true;
+                assert!(card.older_fit(&heaps, p.bytes).is_none());
+                heaps[1][p.heap].as_mut().unwrap().pending = false;
+                assert!(card.older_fit(&heaps, p.bytes+1).is_none());
+            }
+            let hint = super::super::governor::Hint { guard_growth: true, pack_local: true,
+                retire_early: pressure, mid_trim: true, ..Default::default() };
+            let placed = card.take_signalled(1, p.bytes, &Weak::new(), Allocation::Upload, true, 3, hint).unwrap().unwrap().1;
+            let reused = pressure && v31_refit() && super::super::dlss_inputs::says("CUBA_V391_REFIT");
+            assert_eq!(placed == p, reused);
+            assert_ne!(placed, live);
+            assert_eq!(card.counts.v391_extra_fits.load(Relaxed), u64::from(reused));
+            assert_eq!(card.counts.v391_extra_returns.load(Relaxed), u64::from(reused));
+            assert_eq!(lock(&card.graves).len(), 129 - usize::from(reused));
+            println!("v391: repeated pressure={pressure} reused={reused} allocated_mib={}", card.memory().0 >> 20);
+            card.give(live);
+            card.give(placed);
+            Worker::recycle(&card);
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+        }
+    }
+
+    #[test]
     fn v31_pressure_refit_rechecks_after_final_release_and_only_on_upload() {
         let Some(gpu) = Gpu::get() else { return };
         for pressure in [false, true] {
@@ -2790,6 +2999,144 @@ mod tests {
             card.give(live);
             card.give(placed);
             Worker::recycle(&card);
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn v41_window_requires_a_fresh_signal_and_margin() {
+        for (steady, urgent, room, expected) in [
+            (true, false, 512, true), (true, false, 989, true), (true, false, 1280, true),
+            (false, false, 989, false), (true, true, 989, false),
+            (true, false, 511, false), (true, false, 1281, false),
+        ] {
+            assert_eq!(v41_local_moves(steady, urgent, room << 20), expected);
+        }
+    }
+
+    #[test]
+    fn v41_fragmented_compaction_and_control() {
+        let gpu = Gpu::get().expect("v41 needs D3D12");
+        // Like R20: 16 holes, none large enough to hold the source.
+        for kind in [0, 1] {
+            for (enabled, steady, frame, guarded) in [
+                (true, true, true, true), (false, true, true, false),
+                (true, false, true, false), (true, true, false, false),
+            ] {
+                let mut inner = Arc::into_inner(Card::new(&gpu.device).unwrap()).unwrap();
+                inner.local_moves = enabled;
+                inner.reuse_heaps = true;
+                inner.pace_moves = true;
+                inner.recycle_heaps.set(true).unwrap();
+                let card = Arc::new(inner);
+                let piece = HEAP[kind] / 8;
+                let allocate = |bytes, how| card.take(kind, bytes, &Weak::new(), how).unwrap().unwrap().1;
+                let places = [(); 32].map(|_| allocate(piece, Allocation::Upload));
+                let source = allocate(2 * piece, Allocation::Upload);
+                for p in places.into_iter().step_by(2) { card.give(p); }
+                for h in lock(&card.heaps)[kind][..4].iter_mut().flatten() { h.rests = Some(Instant::now()); }
+                card.headroom.store(989 << 20, Relaxed);
+                if frame { card.begins(); }
+                let hint = super::super::governor::Hint { steady, ..Default::default() };
+                card.choose_for(true, hint);
+                assert_eq!(card.counts.v41_rejected.load(Relaxed), u64::from(guarded));
+                assert_eq!(lock(&card.moves).is_empty(), guarded);
+                assert_eq!(card.memory().0, HEAP[kind] * 5);
+                if guarded {
+                    // A real upload still gets a place in the untouched source.
+                    let free = allocate(piece * 2, Allocation::Upload);
+                    assert_eq!(free.heap, source.heap);
+                    card.give(free);
+                    lock(&card.heaps)[kind][0].as_mut().unwrap().rests = None;
+                    card.choose_for(true, hint);
+                    let queued = lock(&card.moves);
+                    assert!(!queued.is_empty() && queued.iter().all(|(_, how)| matches!(how, Relocate::OnlyFree { .. })));
+                    assert_eq!(card.counts.v41_only_free.load(Relaxed), 1);
+                } else {
+                    assert!(matches!(lock(&card.moves).front(), Some((_, Relocate::Normal))));
+                    let dest = allocate(piece * 2, Allocation::Move);
+                    assert_eq!(card.counts.v41_move_sync_calls.load(Relaxed), 1);
+                    assert_eq!(card.memory().0, HEAP[kind] * 6);
+                    card.give(dest);
+                }
+                println!("v41 fragmented class={} MiB guarded={guarded} allocated={} MiB", HEAP[kind] >> 20, card.memory().0 >> 20);
+                card.give(source);
+                for p in places.into_iter().skip(1).step_by(2) { card.give(p); }
+                card.empties();
+                assert_eq!(card.memory(), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn v39_heap_repeats_are_per_class_and_expire() {
+        let t = Instant::now();
+        let mut book = Heaps::default();
+        for kind in 0..2 {
+            book.compacted[kind] = Some(t);
+            assert!(book.grew(kind, t));
+            assert!(!book.repeated[kind]);
+            assert!(!book.grew(kind, t + TIDY));
+            book.compacted[kind] = Some(t + TIDY);
+            assert!(book.grew(kind, t + TIDY));
+            assert!(book.repeated[kind]);
+            let n = HEAP[kind];
+            let delay = |now, last, used, free| defer_window(TIDY * 6, now, book.rebounded[kind], last, used, n, free, 16 * n);
+            assert!(delay(t + TIDY * 5, None, n / 4, 2 * n));
+            assert!(!delay(t + TIDY * 5, Some(t), n / 4, 2 * n));
+            assert!(!delay(t + TIDY * 5, None, n / 4 - 1, 2 * n));
+            assert!(!delay(t + TIDY * 5, None, n / 4, 3 * n + 1));
+            assert!(!delay(t + TIDY * 7, None, n / 4, 2 * n));
+            book.compacted[kind] = Some(t + REBOUND);
+            assert!(book.grew(kind, t + TIDY + REBOUND));
+            assert!(!book.repeated[kind]);
+        }
+    }
+
+    #[test]
+    fn v39_heap_repeat_defers_only_one_live_optional_candidate() {
+        let Some(gpu) = Gpu::get() else { panic!("v39 repeat guard requires a D3D12 test device") };
+        // One second is beyond the original 750 ms guard. Leave emergency
+        // pressure, the first rebound and a missing WDDM confirmation alone.
+        for (enabled, repeated, confirmed, margin, expect) in [
+            (true, true, true, 300, true), (false, true, true, 300, false),
+            (true, false, true, 300, false), (true, true, false, 300, false),
+            (true, true, true, 255, false),
+        ] {
+            let mut inner = Arc::into_inner(Card::new(&gpu.device).unwrap()).unwrap();
+            inner.reuse_heaps = true;
+            inner.pace_moves = true;
+            inner.repeat_guard = enabled;
+            let card = Arc::new(inner);
+            let take = || card.take_guarded(0, HEAP[0] / 2, &Weak::new(), Allocation::Upload, true, 0, false, false).unwrap().unwrap().1;
+            let places = [(); 8].map(|_| take());
+            for p in places.into_iter().step_by(2) { card.give(p); }
+            card.short.store(true, Relaxed);
+            card.headroom.store(margin << 20, Relaxed);
+            let hint = super::super::governor::Hint { retire_early: confirmed, rebound_window: true, ..Default::default() };
+            {
+                let mut heaps = lock(&card.heaps);
+                heaps.rebounded[0] = Some(Instant::now() - TIDY * 4);
+                heaps.repeated[0] = repeated;
+            }
+            card.begins();
+            card.choose_for(true, hint);
+            assert_eq!(lock(&card.moves).is_empty(), expect);
+            assert_eq!(card.counts.v39_heap_defers.load(Relaxed), u64::from(expect));
+            if expect {
+                let p = take();
+                assert_eq!(p, places[0]);
+                card.give(p);
+                card.choose_for(true, hint);
+                assert!(!lock(&card.moves).is_empty());
+                assert_eq!(card.counts.v39_heap_defers.load(Relaxed), 1);
+            }
+            assert_eq!(card.counts.heap_calls.load(Relaxed), 4);
+            assert_eq!(card.counts.v39_heap_sync_calls.load(Relaxed), 4);
+            assert_eq!(card.counts.v39_heap_sync_us.load(Relaxed), card.counts.heap_us.load(Relaxed));
+            assert_eq!(card.counts.v39_heap_sync_max_us.load(Relaxed), card.counts.heap_max_us.load(Relaxed));
+            for p in places.into_iter().skip(1).step_by(2) { card.give(p); }
             card.empties();
             assert_eq!(card.memory(), (0, 0));
         }
@@ -2924,6 +3271,94 @@ mod tests {
             card.empties();
             assert_eq!(card.memory(), (0, 0));
         }
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    #[test]
+    fn v40_hidden_fit_checks_at_most_sixteen_span_lengths() {
+        let spans = Stretches { free: BTreeMap::from([(0, 3), (6, 8)]), longest: 8 };
+        let mut left = 16;
+        for _ in 0..7 { assert!(!hidden_exact(&spans, 4, &mut left)); }
+        assert_eq!(left, 2);
+        assert!(hidden_exact(&spans, 3, &mut left));
+        assert_eq!(left, 0);
+        assert!(!hidden_exact(&spans, 3, &mut left));
+    }
+
+    #[test]
+    fn v40_hidden_fit_preserves_a_large_slot_only_on_sustained_demotion() {
+        let gpu = Gpu::get().expect("texture heap test requires D3D12");
+        let run = |index: usize, active: bool, sustained: bool, mode: Allocation| {
+            let mut inner = Arc::into_inner(v16_card(&gpu.device, true)).unwrap();
+            inner.gap_guard &= active;
+            let card = Arc::new(inner);
+            let take = |mib: u64, how| card.take_signalled(1, mib << 20, &Weak::new(), how, true, 2,
+                super::super::governor::Hint { guard_growth: true, pack_local: true, mid_trim: true,
+                    retire_early: sustained, ..Default::default() }).unwrap().unwrap().1;
+            // Two real heaps. The first has an 8 MiB hole. The second has a
+            // 4 MiB hole masked by a 12 MiB gap, beyond the first eight slots.
+            let large = take(8, Allocation::Upload);
+            let a = take(24, Allocation::Upload);
+            let mut small = take(4, Allocation::Upload);
+            let mut b = take(16, Allocation::Upload);
+            {
+                let mut heaps = lock(&card.heaps);
+                let slots = &mut heaps[1];
+                assert_eq!((large.heap, small.heap, b.heap), (0, 1, 1));
+                let other = slots[1].take().unwrap();
+                slots.resize_with(index, || None);
+                slots.push(Some(other));
+                small.heap = index;
+                b.heap = index;
+            }
+            card.give(large);
+            card.give(small);
+            {
+                let mut heaps = lock(&card.heaps);
+                let group = &mut heaps[1];
+                let test = Counts::default();
+                let pick = |group: &[Option<Heap>], done| {
+                    find_heap(group, false, 4 << 20, true, true, true, true, Some((&test, done))).unwrap().0
+                };
+                let original = group[index].as_ref().unwrap().ready;
+                group[index].as_mut().unwrap().ready = 7;
+                assert_eq!(pick(group, 6), 0);
+                assert_eq!(pick(group, 7), if index <= 24 { index } else { 0 });
+                group[index].as_mut().unwrap().ready = u64::MAX;
+                assert_eq!(pick(group, u64::MAX), 0);
+                group[index].as_mut().unwrap().ready = original;
+                group[index].as_mut().unwrap().pending = true;
+                assert_eq!(pick(group, original), 0);
+                group[index].as_mut().unwrap().pending = false;
+                group[index].as_mut().unwrap().closing = Some(Instant::now());
+                assert_eq!(pick(group, original), 0);
+                group[index].as_mut().unwrap().closing = None;
+            }
+            let placed = take(4, mode);
+            let wide = take(12, Allocation::Upload);
+            let next = take(8, Allocation::Upload);
+            let hit = card.gap_guard && sustained && index <= 24 && mode == Allocation::Upload;
+            assert_eq!(placed == small, hit);
+            assert_eq!(next == large, hit);
+            assert_eq!(card.counts.v40_gap_hits.load(Relaxed), u64::from(hit));
+            assert_eq!(card.counts.v40_gap_bytes.load(Relaxed), u64::from(hit) * (4 << 20));
+            assert_eq!(card.counts.v40_gap_probes.load(Relaxed), u64::from(card.gap_guard && sustained && mode == Allocation::Upload));
+            assert_eq!(card.counts.moved.load(Relaxed), 0);
+            let peak = card.memory().0;
+            assert_eq!(peak, if hit { 2 * HEAP[1] } else { 3 * HEAP[1] });
+            for p in [placed, wide, next, a, b] { card.give(p); }
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+            peak >> 20
+        };
+        let base = run(9, false, true, Allocation::Upload);
+        let packed = run(9, true, true, Allocation::Upload);
+        run(24, true, true, Allocation::Upload);
+        run(25, true, true, Allocation::Upload);
+        run(9, true, false, Allocation::Upload);
+        run(9, true, true, Allocation::Move);
+        run(9, true, true, Allocation::OnlyFree);
+        println!("v40 hidden fit fixture: baseline_mib={base} packed_mib={packed}");
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
     }
 

@@ -305,6 +305,8 @@ counts! {
     stencil_saved,
     draw_copy_batches,
     draw_copy_calls_saved,
+    mask_tables,
+    mask_words,
     window_light_waits,
     shared_dxr_barriers,
     /// Inline groups that reuse their final full barrier or queue a further wait.
@@ -335,6 +337,8 @@ counts! {
     gfx_wide_hit,
     gfx_wide_written,
     gfx_wide_saved_bytes,
+    extra_hits,
+    extra_bytes,
     /// The same for a program's words behind a constant view.
     spills_reused,
     /// Tables the engine has made itself, bound anew.
@@ -596,7 +600,7 @@ impl Renderer {
              ; R18 raw_deferred={} raw_queried={} raw_missed={}\
              ; R19 dxr_tail_reused={} dxr_tail_kept={}; R20 band_merges={} overlap_scans_skipped={}; v23_gfx_slots={} v23_gfx_hits={} v23_gfx_writes={} v23_gfx_reused_bytes={}\
              ; v26_scissor_reused={} v26_draw_copy_batches={} v26_draw_copy_calls_saved={} v37_stencil_saved={}\
-             ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={} ; v29_slice_checks={} v29_slice_hits={} v29_slice_slots={}",
+             ; v27_colour_checks={} v27_colour_skipped={} v28_empty_tables={} v28_retained_tables={} v28_saved_walks={} ; v29_slice_checks={} v29_slice_hits={} v29_slice_slots={} ; v38_mask_tables={} v38_mask_words={} v39_table_hits={} v39_table_bytes={} v391_water_held_passes={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
@@ -613,7 +617,7 @@ impl Renderer {
             n(&c.scissor_reused), n(&c.draw_copy_batches), n(&c.draw_copy_calls_saved), n(&c.stencil_saved),
             n(&c.colour_checks), n(&c.colour_skipped),
             n(&c.draw_table_empty), n(&c.draw_table_retained), n(&c.draw_target_walks_saved),
-            n(&c.draw_slice_checks), n(&c.draw_slice_hits), n(&c.draw_slice_slots),
+            n(&c.draw_slice_checks), n(&c.draw_slice_hits), n(&c.draw_slice_slots), n(&c.mask_tables), n(&c.mask_words), n(&c.extra_hits), n(&c.extra_bytes), super::smooth::held_water_passes(),
         ) + &self.shelf.line()
     }
 }
@@ -682,6 +686,34 @@ impl Cell {
             self.pending_raw = false;
         }
         self.short()
+    }
+}
+
+// v3.8: a table is assembled in ascending entry order. The two slices
+// were already narrowed to the requested title slot. Resolve membership
+// once per small graphics table, rather than searching both slices per
+// word. The masks never cache descriptor values, resources or addresses.
+#[derive(Clone, Copy)]
+struct WordMasks {
+    numbers: u64,
+    halves: u64,
+}
+
+impl WordMasks {
+    #[inline]
+    fn for_table(count: u32, numbers: &[(u8, u32)], halves: &[(u8, u32)]) -> Option<Self> {
+        if !(4..=64).contains(&count) || numbers.len() + halves.len() < 2 { return None }
+        let mask = |entries: &[(u8, u32)]| {
+            let mut bits = 0u64;
+            for &(_, entry) in entries {
+                // Both inputs are sorted by bindings::entries / rootsig.
+                // Exclude the wildcard and entries outside a shorter table.
+                if entry >= count { break }
+                bits |= 1u64 << entry;
+            }
+            bits
+        };
+        Some(Self { numbers: mask(numbers), halves: mask(halves) })
     }
 }
 
@@ -754,6 +786,31 @@ type Upload = SavedWords<SHORT_TABLE>;
 type WideUpload = SavedWords<WIDE_TABLE>;
 type Spill = SavedWords<64>;
 const SPILL_BUCKETS: usize = 64;
+
+// Only on a collision in both primary slots of a wide graphics table.
+// Each recorder owns its CPU copies. The original allocation remains in the
+// same frame's immutable upload ring. Never cache a GPU mapping or descriptor.
+const V39_EXTRA: usize = 64;
+
+fn extra_tables(compute_queue: bool) -> Box<[WideUpload]> {
+    if wide_capacity(compute_queue) == GRAPHICS_WIDE_BUCKETS && super::dlss_inputs::says("CUBA_V39_TABLES") {
+        vec![WideUpload::default(); V39_EXTRA].into_boxed_slice()
+    } else {
+        Box::default()
+    }
+}
+
+// A collision in this small secondary table only loses a reuse opportunity.
+// On a miss remember the displaced entry just before its caller replaces it.
+// On a hit leave both primary buckets intact. Full comparison includes length.
+#[inline]
+fn displaced(extra: &mut [WideUpload], b: usize, old: &WideUpload, frame: u64, words: &[u32]) -> Option<u64> {
+    if old.frame != frame || old.len == 0 { return None }
+    let entry = extra.get_mut(b & (V39_EXTRA - 1))?;
+    if entry.matches(frame, words) { return Some(entry.at) }
+    entry.remember(frame, old.at, &old.words[..old.len]);
+    None
+}
 
 /// Rebuilt material tables often have the same size and contents as the
 /// previous draw. The hint names a cache entry, never a GPU offset. Validate
@@ -1093,6 +1150,7 @@ pub(crate) struct Recorder {
     /// What lies in the tables' buffer already, of this frame and this recorder.
     uploads: Box<[Upload]>,
     wide_uploads: Box<[WideUpload]>,
+    extra_uploads: Box<[WideUpload]>,
     spills: Box<[Spill]>,
     upload_hints: UploadHints,
     stamps: u64,
@@ -1101,6 +1159,7 @@ pub(crate) struct Recorder {
     trim_stencil: bool,
     colour_reuse: bool,
     draw_reuse: bool,
+    draw_masks: bool,
     slice_reuse: bool,
     draw_slices: DrawSlices,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
@@ -1199,6 +1258,7 @@ impl Recorder {
             table_scratch: Vec::new(),
             uploads: vec![Upload::default(); UPLOAD_BUCKETS].into_boxed_slice(),
             wide_uploads: vec![WideUpload::default(); wide_capacity(compute_queue)].into_boxed_slice(),
+            extra_uploads: extra_tables(compute_queue),
             spills: vec![Spill::default(); SPILL_BUCKETS].into_boxed_slice(),
             upload_hints: UploadHints::default(),
             stamps: 0,
@@ -1207,6 +1267,7 @@ impl Recorder {
             trim_stencil: !compute_queue && super::dlss_inputs::says("CUBA_V37_STENCIL"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
             draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
+            draw_masks: !compute_queue && super::dlss_inputs::says("CUBA_V38_DRAW"),
             slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
             draw_slices: DrawSlices::default(),
             vertices: Vec::new(),
@@ -3092,16 +3153,23 @@ impl Recorder {
                 self.tables[n][i].cells.len() as u32
             };
             // (Looked up first: a view made on the way takes room of the ring, not of the words.)
+            let masks = if n == 0 && self.draw_masks && copies.is_empty() {
+                WordMasks::for_table(count, numbers, halves)
+            } else { None };
+            if masks.is_some() {
+                self.tally.mask_tables += 1;
+                self.tally.mask_words += u64::from(count);
+            }
             let mut words = std::mem::take(&mut self.table_scratch);
             words.reserve(count as usize);
             for e in 0..count {
                 let c = self.cell(n, i, e);
                 let word = if let Some(&(_, to)) = copies.iter().find(|c| c.0 == e) {
                     r.views.slot_word(to, packed)
-                } else if halves.binary_search(&(title_slot, e)).is_ok() {
+                } else if masks.map_or_else(|| halves.binary_search(&(title_slot, e)).is_ok(), |m| m.halves & (1u64 << e) != 0) {
                     let twin = self.ring_slots(1);
                     if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
-                } else if numbers.binary_search(&(title_slot, e)).is_ok() {
+                } else if masks.map_or_else(|| numbers.binary_search(&(title_slot, e)).is_ok(), |m| m.numbers & (1u64 << e) != 0) {
                     let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
                     if let Some((va, size)) = copy {
                         let slot = self.ring_slots(1);
@@ -3134,7 +3202,14 @@ impl Recorder {
             let wide = words.len() > SHORT_TABLE;
             let lookup = (copies.is_empty() && (1..=WIDE_TABLE).contains(&words.len()) && reuses() && r.pieces.over.load(Relaxed) == 0).then(|| {
                 if wide {
-                    UploadHints::find(&mut self.upload_hints.wide, &self.wide_uploads, self.frame, &words)
+                    let primary = UploadHints::find(&mut self.upload_hints.wide, &self.wide_uploads, self.frame, &words);
+                    if let Err(b) = primary && n == 0
+                        && let Some(at) = displaced(&mut self.extra_uploads, b, &self.wide_uploads[b], self.frame, &words)
+                    {
+                        self.tally.extra_hits += 1;
+                        self.tally.extra_bytes += u64::from(count) * 4;
+                        Ok(at)
+                    } else { primary }
                 } else {
                     UploadHints::find(&mut self.upload_hints.tables, &self.uploads, self.frame, &words)
                 }
@@ -3459,6 +3534,32 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::GeometryStage, w) => Some(w),
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
+    }
+}
+
+#[test]
+fn v38_word_masks_keep_exact_descriptor_membership_and_half_priority() {
+    let numbers = [(3, 0), (3, 2), (3, 9), (3, 63), (3, 64), (3, u32::MAX)];
+    let halves = [(3, 1), (3, 2), (3, 62), (3, 63)];
+    assert!(WordMasks::for_table(3, &numbers, &halves).is_none());
+    assert!(WordMasks::for_table(65, &numbers, &halves).is_none());
+    assert!(WordMasks::for_table(8, &numbers[..1], &[]).is_none());
+    for count in 4..=64 {
+        for a in 0..=numbers.len() {
+            for b in 0..=halves.len() {
+                let (ns, hs) = (&numbers[..a], &halves[..b]);
+                let Some(masks) = WordMasks::for_table(count, ns, hs) else {
+                    assert!(a + b < 2);
+                    continue;
+                };
+                for e in 0..count {
+                    let bit = 1u64 << e;
+                    let old = if hs.binary_search(&(3, e)).is_ok() { 2 } else { u8::from(ns.binary_search(&(3, e)).is_ok()) };
+                    let new = if masks.halves & bit != 0 { 2 } else { u8::from(masks.numbers & bit != 0) };
+                    assert_eq!(new, old);
+                }
+            }
+        }
     }
 }
 

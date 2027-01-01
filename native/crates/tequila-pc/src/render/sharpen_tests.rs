@@ -40,10 +40,11 @@ fn made(gpu: &Gpu, code: &[u8], constants: &[u32], picture: impl Fn(u32, u32) ->
     let [from, to] = [(); 2].map(|_| texture(&gpu.device, SIZE, FORMAT).unwrap());
     gpu.copy_rows(&from, &upload, FORMAT, SIZE, PITCH, true);
     let mut pass = Pass::new(&gpu.device, code, constants.len() as u32, 1, 1).unwrap();
+    let wide = code == PROGRAMS[WIDE] || code == detail_code(DAY) || code == detail_code(RAIN);
     gpu.run(|l| {
         turn(l, &from, Is::Home, Is::Read);
         turn(l, &to, Is::Home, Is::Written);
-        pass.run(&gpu.device, l, constants, &[Some((&from, FORMAT))], &[(&to, FORMAT)], groups_for(Kind::Rcas, if code == PROGRAMS[WIDE] { WIDE } else { LIGHT }, SIZE));
+        pass.run(&gpu.device, l, constants, &[Some((&from, FORMAT))], &[(&to, FORMAT)], groups_for(Kind::Rcas, if wide { WIDE } else { LIGHT }, SIZE));
         turn(l, &from, Is::Read, Is::Home);
         turn(l, &to, Is::Written, Is::Home);
     });
@@ -213,8 +214,62 @@ fn the_picture_is_the_classic_versions() {
 }
 
 #[test]
+fn v38_fine_step_preserves_flat_regions_in_both_daylight_programs() {
+    // Use the exact embedded binary selected for Quality+ and the same
+    // output group geometry. This is a synthetic HDR edge, not a game scene.
+    let gpu = Gpu::get().expect("D3D12 for the Quality+ edge test");
+    for (program, wet) in [(DAY, 0.0f32), (RAIN, 0.75f32)] {
+        let measure = |amount: f32| {
+            let words = [SIZE[0], SIZE[1], amount.to_bits(), wet.to_bits()];
+            let read = made(&gpu, detail_code(program), &words, |x, y| {
+                let v = if (x, y) == (4, 4) { 0x4400 } else if x < 16 { 0x3400 } else { 0x3800 };
+                [v, v, v, ONE]
+            });
+            for y in 0..SIZE[1] {
+                for x in 0..SIZE[0] {
+                    assert!(read(x, y) < 0x7c00, "invalid HDR output at {x},{y}");
+                }
+            }
+            assert!(read(4, 12).abs_diff(0x3400) <= 2 && read(24, 4).abs_diff(0x3800) <= 2);
+            assert!(read(15, 8) < read(16, 8));
+            [read(15, 8), read(16, 8), read(4, 4)]
+        };
+        let base = measure(0.3);
+        let fine = measure(0.35);
+        let upper = measure(0.4);
+        // Keep 0.30 as the reference profile. The optional intermediate
+        // control must stay between the two pre-existing filter responses.
+        let peak_delta = fine[2].abs_diff(base[2]);
+        println!("v38 HDR RCAS program={program} FP16 edge and highlight bits: 0.30={base:?} 0.35={fine:?} 0.40={upper:?} peak_delta={peak_delta} within_two_steps={}", peak_delta <= 2);
+        assert_eq!(measure(0.3), base);
+        assert!(base[0] >= fine[0] && fine[0] >= upper[0]);
+        assert!(base[1] <= fine[1] && fine[1] <= upper[1]);
+        assert!(base[0] != fine[0] || base[1] != fine[1]);
+        assert!((base[2].min(upper[2])..=base[2].max(upper[2])).contains(&fine[2]));
+        assert!(base[2] >= 0x4400 && upper[2] < 0x4800);
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
+fn v38_inline_words_preserve_all_three_layouts_and_fine_step() {
+    for size in [[1920, 1080], [2560, 1440]] {
+        for amount in [0.0, 0.2, 0.3, 0.35, 0.4, 1.0] {
+            for hdr in [false, true] {
+                for kind in [Kind::Rcas, Kind::Cas] {
+                    let words = constants(kind, amount, size, hdr);
+                    assert_eq!(&*words, &[size[0], size[1], amount.to_bits(), 0]);
+                }
+                let nis = constants(Kind::Nis, amount, size, hdr);
+                assert_eq!(&*nis, &of_nis(amount, size, hdr));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_strength_is_what_each_program_takes_for_it() {
-    assert_eq!([Kind::Rcas, Kind::Cas].map(|kind| constants(kind, 0.5, SIZE, false)), [(); 2].map(|_| vec![32, 16, 0.5f32.to_bits(), 0]));
+    assert_eq!([Kind::Rcas, Kind::Cas].map(|kind| constants(kind, 0.5, SIZE, false).to_vec()), [(); 2].map(|_| vec![32, 16, 0.5f32.to_bits(), 0]));
     assert_eq!([(Kind::Rcas, true, true), (Kind::Rcas, false, true), (Kind::Cas, true, true), (Kind::Rcas, true, false)].map(|(k, h, t)| which(k, h, t)), [TILE, 0, 3, 1]);
     let nis = of_nis(0.5, SIZE, false);
     assert_eq!((f32::from_bits(nis[8]), &nis[18..]), (0.4, &[0, 0, 32, 16, 0, 0, 31, 15, 0, 0][..]));

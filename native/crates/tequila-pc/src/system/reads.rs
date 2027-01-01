@@ -247,7 +247,19 @@ struct Counts {
     unpacking: AtomicU64,
     /// The longest a read has waited for its turn, in microseconds.
     waited: AtomicU64,
+    urgent_waited: AtomicU64,
+    urgent_count: AtomicU64,
     failed: AtomicU64,
+}
+
+impl Counts {
+    fn record_wait(&self, lane: usize, us: u64) {
+        self.waited.fetch_max(us, Relaxed);
+        if lane == URGENT {
+            self.urgent_waited.fetch_max(us, Relaxed);
+            self.urgent_count.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// The threads and what they have to do.
@@ -375,7 +387,7 @@ impl Reads {
             };
             crate::engine::placement::behind(true);
             let waited = next.since.elapsed();
-            self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
+            self.counts.record_wait(next.lane, waited.as_micros() as u64);
             let texture = matches!(next.landing, Landing::Texture(..));
             let raised = shield::raise(shield::lift(shielded, large, reader, next.lane != SOMETIME, texture, waited));
             super::quiet::next(next.lane != SOMETIME, texture);
@@ -453,13 +465,18 @@ impl Reads {
 
     /// How a stream's bytes are kept for a while ([`warm`]), if they are.
     fn streamed(&self, read: &Read) -> Option<warm::Key> {
-        if read.packing != Packing::Stream || read.stored == 0 || !self.warm.takes(read.bytes as usize) {
+        if read.packing != Packing::Stream || read.stored == 0 {
             return None;
         }
         Some(match read.from {
-            Source::File(file, at) => warm::Key::File(Key::new(file, at, read.stored, read.bytes, 0)),
+            Source::File(file, at) if self.warm.takes_file(read.bytes as usize) => {
+                warm::Key::File(Key::new(file, at, read.stored, read.bytes, 0))
+            }
             // SAFETY: the engine's memory, which has as many bytes until the read has landed.
-            Source::Memory(at) => warm::Key::of_memory(unsafe { std::slice::from_raw_parts(at as *const u8, read.stored as usize) }, read.bytes),
+            Source::Memory(at) if self.warm.takes(read.bytes as usize) => {
+                warm::Key::of_memory(unsafe { std::slice::from_raw_parts(at as *const u8, read.stored as usize) }, read.bytes)
+            }
+            _ => return None,
         })
     }
 
@@ -470,6 +487,9 @@ impl Reads {
             let out = out.get_mut(..stored).ok_or("it is longer than its place")?;
             self.have(read, out)?;
             return Ok(stored);
+        }
+        if read.packing == Packing::Stream && read.stored != 0 && matches!(read.from, Source::File(..)) {
+            self.warm.poll_file(read.bytes as usize);
         }
         let stream = self.streamed(read);
         if let Some(n) = stream.as_ref().and_then(|key| self.warm.get(key, out)) {
@@ -519,7 +539,8 @@ impl Reads {
                 let unpacker = unpacker.as_mut().ok_or("no memory to unpack it")?;
                 let mut unpack = |out: &mut [u8]| unpacker.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"));
                 // (What is kept is unpacked beside its place: the card's memory is slow to read.)
-                match stream.and_then(|key| Some((key, Warm::room(out.len())?))) {
+                let admitted = stream.filter(|&key| self.warm.admit(key, out.len()));
+                match admitted.and_then(|key| Some((key, Warm::room(out.len())?))) {
                     Some((key, mut there)) => unpack(&mut there).map(|n| {
                         there.truncate(n);
                         out[..n].copy_from_slice(&there);
@@ -607,7 +628,7 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting: usize = lock(&reads.lanes).waiting.iter().map(VecDeque::len).sum();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}; urgent_queue_max_us={} v39_urgent_count={}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -619,6 +640,8 @@ pub(super) fn line() -> String {
         super::files::AGAIN.load(Relaxed),
         take(&counts.failed),
         reads.store.as_ref().map_or_else(|| "nothing is kept".into(), Store::line),
+        take(&counts.urgent_waited),
+        take(&counts.urgent_count),
     )
 }
 
@@ -640,6 +663,20 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
             .map_err(|e| format!("the thread that keeps textures: {e}"))?;
     }
     Ok(())
+}
+
+#[test]
+fn v39_only_urgent_queued_requests_contribute_to_the_urgent_peak() {
+    let counts = Counts::default();
+    for (lane, us) in [(SOMETIME, 900), (URGENT, 30), (SOON, 700), (URGENT, 20)] {
+        counts.record_wait(lane, us);
+    }
+    assert_eq!(counts.waited.load(Relaxed), 900);
+    assert_eq!(counts.urgent_waited.swap(0, Relaxed), 30);
+    assert_eq!(counts.urgent_count.swap(0, Relaxed), 2);
+    counts.record_wait(SOON, 50);
+    assert_eq!(counts.urgent_waited.load(Relaxed), 0);
+    assert_eq!(counts.urgent_count.load(Relaxed), 0);
 }
 
 #[cfg(test)]

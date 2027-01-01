@@ -315,7 +315,7 @@ pub(super) fn usual() -> Duration {
 
 /// Another real frame. If presented synchronously, pass the already timed
 /// host interval, including SDK work around the swap-chain call.
-pub(super) fn shown(present: Option<(Instant, u64)>) {
+pub(super) fn shown(present: Option<super::slow::Presentation>) {
     static RATE: Mutex<Option<(Rate, super::recovery::Series)>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
     let (past, slow, felt, detail, hitch) = {

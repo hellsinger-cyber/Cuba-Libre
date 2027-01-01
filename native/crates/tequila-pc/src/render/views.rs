@@ -364,6 +364,17 @@ fn has_come(waits: u32, asked: Option<u32>) -> bool {
     waits & COMING == 0 || asked.is_some_and(|n| (waits / WRITTEN * WRITTEN).wrapping_sub(n.wrapping_mul(WRITTEN)) as i32 >= 0)
 }
 
+/// A concurrent publication may have covered the requested write since Recorder::bring.
+fn needs_hurry(state: u32, asked: Option<u32>) -> bool {
+    state & WORTH != 0 && !has_come(state, asked)
+}
+
+/// Under Places::making, only the original binding and unchanged wait state may lose WORTH.
+/// A first upload on a replacement binding must still get its full opportunity to arrive.
+fn expire_wait(waits: &AtomicU32, state: u32, same_binding: bool) -> bool {
+    same_binding && state & WORTH != 0 && waits.compare_exchange(state, state & !WORTH, Release, Relaxed).is_ok()
+}
+
 /// A slot that shows a texture of the files' kind.
 /// A view of a texture of ours nothing was done with yet: the slot shows nothing, in its turn `turn`.
 struct Unborn {
@@ -400,6 +411,9 @@ pub(crate) struct Counts {
     without: AtomicU64,
     bringing: AtomicU64,
     bringing_most: AtomicU64,
+    avoided_hurry: AtomicU64,
+    preserved_wait: AtomicU64,
+    wait_probe_us: AtomicU64,
     samplers: AtomicU64,
     /// Records past the title's slots, and the highest number seen.
     beyond: AtomicU64,
@@ -1920,26 +1934,48 @@ impl Views {
     /// lets go of that one. (On the console the bytes are there by then; here they go to the card first.) So a texture whose bytes are on their way
     /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not.
     pub(crate) fn bring(&self, slot: u32) {
+        static RECHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let recheck = *RECHECK.get_or_init(|| super::dlss_inputs::says("CUBA_V40_BRING"));
         let began = Instant::now();
+        let c = &self.counts;
         let waits = &self.waits[slot as usize];
+        let turn = self.turns[slot as usize].load(Acquire);
         let whose = self.whose[slot as usize].load(Acquire);
-        // (One the title writes itself may be written faster than it is brought: what was written before we came is enough.)
+        let current = || self.there(slot, turn) && self.whose[slot as usize].load(Acquire) == whose;
+        // A write count from one binding never proves another binding ready.
         let asked = self.files.asked(whose);
-        // (What makes it finer may be held for a later frame, and that frame may begin only after this.)
+        let state = waits.load(Acquire);
+        let asked = if current() { asked } else { None };
+        if recheck && !needs_hurry(state, asked) {
+            c.avoided_hurry.fetch_add(1, Relaxed);
+            return;
+        }
+        // Keep the original first-load deadline and urgent queue priority for all outstanding work.
         let hurried = self.files.hurry(whose);
-        let limit = bring_limit(waits.load(Acquire), asked);
-        let came = self.files.wait(limit, || has_come(waits.load(Acquire), asked));
+        let limit = bring_limit(state, asked);
+        let came = self.files.wait(limit, || {
+            let now = waits.load(Acquire);
+            has_come(now, if asked.is_some() && current() { asked } else { None })
+        });
         drop(hurried);
         let took = began.elapsed().as_micros() as u64;
-        let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
         c.bringing.fetch_add(took, Relaxed);
         c.bringing_most.fetch_max(took, Relaxed);
         slow::spent(On::Textures, began.elapsed());
         if !came {
-            let w = waits.fetch_and(!WORTH, Release);
+            // Neither the wait nor the diagnostic lookup may hold a descriptor writer lock.
+            // If another writer owns the slot, preserve its wait instead of blocking this frame.
+            let expired = self.places.try_making(slot).is_some_and(|_making| expire_wait(waits, state, current()));
+            if !expired {
+                c.preserved_wait.fetch_add(1, Relaxed);
+            }
             if n < 12 {
-                tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
+                let at = Instant::now();
+                let note = if current() { self.files.said_of(whose, slot, turn) } else { "slot changed".into() };
+                let lookup_us = at.elapsed().as_micros() as u64;
+                c.wait_probe_us.fetch_add(lookup_us, Relaxed);
+                tracing::info!("PC renderer: slot {slot} ({state:#x}) was waited for in vain: turn {turn} v40_lookup_us={lookup_us} wait_us={took} expired={expired} {note}");
             }
         }
     }
@@ -2041,7 +2077,7 @@ impl Views {
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; v11 RT light views: seen={} published={} visible={}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; v11 RT light views: seen={} published={} visible={}; v40_avoided_hurry={} v40_preserved_wait={} v40_wait_probe_us={}",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -2078,6 +2114,9 @@ impl Views {
             c.lamps_seen.load(Relaxed),
             c.lamps_published.load(Relaxed),
             c.lamps_visible.load(Relaxed),
+            c.avoided_hurry.load(Relaxed),
+            c.preserved_wait.load(Relaxed),
+            c.wait_probe_us.load(Relaxed),
         )
     }
 }
@@ -2788,6 +2827,33 @@ mod tests {
         });
         assert_eq!((ours, reads(55)), (1, row(2)), "the other slot that showed it, and not this one");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn v40_texture_recheck_keeps_first_and_urgent_uploads() {
+        let first = COMING | WORTH;
+        assert!(needs_hurry(first, None));
+        assert!(needs_hurry(first, Some(1)));
+        assert!(needs_hurry(16 * WRITTEN | first, Some(17)));
+        assert!(!needs_hurry(17 * WRITTEN | first, Some(17)));
+        assert!(!needs_hurry(COMING, None)); // already timed out
+        assert!(!needs_hurry(0, None));
+        assert!(needs_hurry(17 * WRITTEN | first, None)); // no write count from a different owner
+    }
+
+    #[test]
+    fn v40_texture_timeout_cannot_clear_a_replacement_or_late_publication() {
+        let first = COMING | WORTH;
+        let waits = AtomicU32::new(first);
+        assert!(!expire_wait(&waits, first, false));
+        assert_eq!(waits.load(Relaxed), first);
+        let later = 17 * WRITTEN | first;
+        waits.store(later, Release);
+        assert!(!expire_wait(&waits, first, true));
+        assert_eq!(waits.load(Relaxed), later);
+        assert!(expire_wait(&waits, later, true));
+        assert_eq!(waits.load(Relaxed), later & !WORTH);
+        assert!(!expire_wait(&waits, later, true));
     }
 
     #[test]

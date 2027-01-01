@@ -3087,6 +3087,41 @@ pub(crate) mod tests {
         println!("v37 rank {} -> {} protected={protected}", i + 1, prefix + 1);
     }
 
+    #[test]
+    #[ignore = "read-only check of the v3.8 1440p draw with TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v39_real_cached_variants() {
+        use crate::render::ahead::{self, Wanted, name_of, V39_DRAW};
+        let (root, pipelines, matching) = read_only_test_pipelines();
+        let folder = root.join("Profile/cache/pipelines/pc");
+        let mut history = ahead::read_history(&folder);
+        let mut catalog = created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
+        catalog.extend(created::pipelines(&folder.join("created.bin")).unwrap());
+        let room = 6144;
+        let cached = |p: &Pipeline, quad| pipelines.cached_for_start(p, quad);
+        ahead::prioritize(&mut history, room, include_str!("private_priority.txt"));
+        let (protected, _) = ahead::protect(&mut history, room, &catalog, WarmSet::Cuba34, cached);
+        let prefix = protected + ahead::v35_promote(&mut history[protected..], cached);
+        let prefix = prefix + ahead::v37_promote(&mut history, prefix, room, cached).1;
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let mut expected = ids(&history);
+        let at = expected.iter().position(|&id| id == V39_DRAW).unwrap();
+        assert_eq!(expected.iter().filter(|&&id| id == V39_DRAW).count(), 1);
+        assert_eq!(ahead::v39_promote(&mut history, prefix, room, |_, _| false), (at + 1, 0));
+        assert_eq!(ids(&history), expected);
+        assert_eq!(ahead::v39_promote(&mut history, prefix, room, cached), (at + 1, 1));
+        expected[prefix..=at].rotate_right(1);
+        assert_eq!(ids(&history), expected);
+        let (p, quad) = &history[prefix];
+        let id = pipelines.missing(p, *quad).unwrap().1;
+        assert!(!pipelines.shared.compiled.as_ref().unwrap().get(id).unwrap().is_empty());
+        println!("v39 draw={V39_DRAW:032x} disk={id:032x} rank {} -> {} matching={matching}", at + 1, prefix + 1);
+        if matching {
+            let t = pipelines.trial(p, *quad, None, None).unwrap();
+            assert!(t.state.is_some() && t.given.is_some() && t.name == id);
+            println!("v39 driver accepted archived state in {:?}", t.took);
+        }
+    }
+
     fn read_only_test_pipelines() -> (std::path::PathBuf, Pipelines, bool) {
         let root = std::path::PathBuf::from(std::env::var_os("TEQUILA_TEST_R7").unwrap());
         let (read_only, head) = compiled::Compiled::r11_read_only(&root.join("Profile/cache/pipelines/pc"));

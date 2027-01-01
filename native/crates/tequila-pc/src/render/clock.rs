@@ -394,6 +394,29 @@ impl MeshIssued {
     }
 }
 
+// v3.8: only at retirement, after validating all the recorded mesh commands.
+// The time belongs to the entire run. Never prorate ticks using the number of
+// commands: the number of indirect groups is decided on the GPU.
+#[derive(Default)]
+struct MeshShare {
+    cost: ColourCost, // markers = issued indirect mesh commands
+    direct: u64,
+    groups: u64, // direct groups only
+}
+
+impl MeshShare {
+    #[inline]
+    fn bucket(dm: u64, im: u64) -> usize {
+        match (dm, im) {
+            (_, 0) => 0,
+            (0, _) => 1,
+            _ if dm >= 2 * im => 2,
+            _ if im >= 2 * dm => 3,
+            _ => 4,
+        }
+    }
+}
+
 // Each bin owns a complete, already timed run, including any setup and
 // barriers. No new GPU queries. Split pure indirect runs at 64 and 128
 // commands (the previous slow samples averaged 70-110), and mixed runs
@@ -405,6 +428,7 @@ struct MeshRuns {
     // and share of the SIX_MESH/SIX_PIXEL pair among all markers. Times
     // cover the whole run, including barriers, never a shader in isolation.
     by_pair: [[ColourCost; 4]; 3],
+    by_share: [MeshShare; 5],
     excluded: u64,
     direct: u64,
     groups: u64,
@@ -422,7 +446,12 @@ impl MeshRuns {
             return;
         }
         self.direct += dm;
-        self.groups += issued.groups.load(Relaxed);
+        let groups = issued.groups.load(Relaxed);
+        self.groups += groups;
+        let part = &mut self.by_share[MeshShare::bucket(dm, im)];
+        part.cost.add(im, ticks);
+        part.direct += dm;
+        part.groups += groups;
         self.adjacent += im.saturating_sub(1);
         self.same += (counts >> 32) & 0xffff;
         self.near += counts >> 48;
@@ -439,6 +468,15 @@ impl MeshRuns {
         let route = if im == 0 { 0 } else if dm == 0 { 1 } else { 2 };
         let share = if pair == 0 { 0 } else if pair == n { 3 } else if pair * 2 < n { 1 } else { 2 };
         self.by_pair[route][share].add(n, ticks);
+    }
+
+    fn report_share(&self, line: &mut String, rate: f64, prefix: &str) {
+        for (name, part) in ["direct", "indirect", "mix_d", "mix_i", "mix_bal"].into_iter().zip(&self.by_share) {
+            let b = &part.cost;
+            if b.n == 0 { continue }
+            let _ = write!(line, " {prefix}_{name}_n={} {prefix}_{name}_dm={} {prefix}_{name}_im={} {prefix}_{name}_groups={} {prefix}_{name}_ms={:.4} {prefix}_{name}_peak_ms={:.4}",
+                b.n, part.direct, b.markers, part.groups, b.ticks as f64 / rate, b.peak as f64 / rate);
+        }
     }
 
     fn report(&self, line: &mut String, rate: f64) {
@@ -634,12 +672,14 @@ impl FocusTimes {
         self.draws.report(line, rate);
         self.colours.report(line, rate);
         self.six.report(line, rate);
+        self.six.issued.report_share(line, rate, "v39_q1440");
         // Reuse the existing 1/32 sample and its timestamps. Namespace even
         // the nested mesh / indirect split to keep legacy counters unambiguous.
         let mut plus = String::new();
         self.plus.report(&mut plus, rate);
         if !plus.is_empty() {
             line.push_str(&plus.replace(" v", " v37_plus_v"));
+            self.plus.issued.report_share(line, rate, "v38_plus");
         }
     }
 }
@@ -1658,6 +1698,38 @@ mod tests {
         assert!(line.contains("v29_six_n=3 v29_six_rejected=0"));
         assert!(line.contains("v29_both_n=1 v29_both_marks=6 v29_both_ms=6.0000"));
         assert!(line.contains("v29_present_n=1 v29_present_marks=6 v29_present_ms=6.0000"));
+    }
+
+    #[test]
+    fn v38_plus_retired_mesh_shares_count_whole_runs_once_and_exclude_missing_commands() {
+        let m = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let d = DRAW | IDENTIFIED | COLOUR_RUN;
+        let mut f = FocusTimes::default();
+        let slot = SixSlot::default();
+        for (dm, im, ticks) in [(2, 0, 3), (0, 2, 5), (4, 2, 7), (2, 4, 11), (2, 3, 13), (1, 3, 17)] {
+            for n in 1..=dm + im {
+                let work = if n <= dm { Work::Groups { count: 4 } } else { Work::Indirect { kind: 3, address: n * 12 } };
+                slot.note(n, &work, None, None);
+                slot.issued.note(work);
+            }
+            f.record_sample(&[m, dm + im, d], &[0, 1, 2, 2 + ticks], SIX_PLUS, Some(&slot));
+        }
+        let direct = Work::Groups { count: 7 };
+        slot.note(1, &direct, None, None);
+        f.record_sample(&[m, 1, d], &[0, 1, 2, 72], SIX_PLUS, Some(&slot));
+        slot.issued.note(direct);
+        f.record_sample(&[m, 1, d], &[0, 1, 2, 92], SIX_SHAPE, Some(&slot));
+        let s = &f.plus.issued;
+        assert_eq!(s.excluded, 1);
+        assert_eq!(s.by_share.each_ref().map(|b| b.cost.ticks), [3, 5, 7, 28, 13]);
+        assert_eq!(s.by_share.iter().map(|b| b.cost.ticks).sum::<u64>(), s.bins.iter().map(|b| b.ticks).sum::<u64>());
+        let mut line = String::new();
+        f.report(&mut line, 2.0);
+        assert!(line.contains(" v38_plus_mix_i_n=2 v38_plus_mix_i_dm=3 v38_plus_mix_i_im=7 v38_plus_mix_i_groups=12 v38_plus_mix_i_ms=14.0000 v38_plus_mix_i_peak_ms=8.5000"));
+        assert!(line.contains(" v38_plus_direct_n=1 v38_plus_direct_dm=2 v38_plus_direct_im=0 v38_plus_direct_groups=8 v38_plus_direct_ms=1.5000"));
+        assert!(!line.contains("v37_plus_v38"));
+        assert!(line.contains(" v39_q1440_direct_n=1 v39_q1440_direct_dm=1 v39_q1440_direct_im=0 v39_q1440_direct_groups=7 v39_q1440_direct_ms=45.0000"));
+        assert!(!line.contains("v39_q1440_mix"));
     }
 
     #[test]

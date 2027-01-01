@@ -1,13 +1,13 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v3.7.0 Stability on Windows
+# Install Cuba Libre v4.1.0 Stability on Windows
 
 > [!IMPORTANT]
 > **Optimized specifically for my desktop**
 >
-> I tuned Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM and Windows 11**. My reference profile uses 1080p DLSS Quality+, XeSS 2× and hardware ray tracing.
+> I tune Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM, Windows 11 and a 2560×1440 G-SYNC monitor**. My reference profile uses Series S, 1440p DLSS Quality, hardware ray tracing and XeSS frame generation 2×.
 >
-> These specifications describe my development PC. I cannot guarantee the same frame rate, stability or image quality on another PC. Laptop power limits, GPU drivers and available memory can change the results.
+> I cannot guarantee the same performance, stability or image quality on another system. Drivers, laptop power limits and available memory all matter.
 
 [Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
@@ -20,10 +20,10 @@
 
 ## 1. Extract the Windows release
 
-Download **Cuba-Libre-v3.7.0-Windows-x64.zip** from the release assets. Extract the entire archive to a new writable directory such as C:\Games\Cuba-Libre-v3.7.0. If you have an earlier version, leave it in place and back up your profile before importing any saves. The matching source archive is for developers.
+Download **Cuba-Libre-v4.1.0-Windows-x64.zip** from the release assets. Extract the entire archive to a new writable directory such as C:\Games\Cuba-Libre-v4.1.0. If you have an earlier version, leave it in place and back up your profile before importing any saves. The matching source archive is for developers.
 
 ```text
-Cuba-Libre-v3.7.0/
+Cuba-Libre-v4.1.0/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
@@ -41,7 +41,7 @@ Cuba-Libre-v3.7.0/
 1. Open **Cuba Libre.exe**. The first launch creates a local `Profile` with default controls. It does not import another install.
 2. Click **Choose Folder**. Select the folder that directly contains `game_scarlett_master.exe` and its accompanying game files. Select the enclosing folder. The second check identifies the included runtime.
 3. Run **PC Setup** and resolve any missing files. In **Runtimes**, the three bundled components are Microsoft Agility, SDL3 and Intel XeSS. Use **Recheck** if needed.
-4. Click **Play**. The first start builds local files and prepares pipelines for this PC. This can take half an hour or more. Leave the progress window open. The separate **Prepare Shaders** button requests a fuller preparation and is optional.
+4. If you have existing saves, [check the save instructions](#saves-and-updates) first. Then click **Play**. The first start builds local files and prepares pipelines for this PC. This can take half an hour or more. Leave the progress window open. The separate **Prepare Shaders** button requests a fuller preparation and is optional.
 
 ![Choose Folder on the first launch, shown with example data](docs/cuba-libre/setup.png)
 
@@ -55,7 +55,7 @@ The Native engine stays enabled. On Series S, select a specific supported resolu
 
 With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 and 2560×1440. Choose a specific size instead of Auto.
 
-The v3.7.0 desktop comparison uses **Series S**, **1920×1080**, hardware RT, DLSS **Quality+**, **Smooth** lighting, **Fidelity** water, **XeSS 2×** and **0.3** sharpening. Choose **Quality+** under DLSS after setting the output resolution. This mode reconstructs 1080p from 1360×768. At 1440p, choose Quality or another supported mode. [Compare the modes](README.md#graphics-settings).
+The reference desktop uses **Series S**, **2560×1440**, hardware RT, DLSS **Quality** (1712×960 internally), **Smooth** lighting, **Fidelity** water, **XeSS 2×** and **0.3** sharpening. At 1080p, DLSS Quality+ remains available. [Compare the modes](README.md#graphics-settings).
 
 ![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
 
@@ -107,7 +107,29 @@ A new path can require automatic pipeline preparation. Keep the cache intact. Th
 
 ## Saves and updates
 
-Close the game and launcher before backing up `Profile`. Saves live under `Profile\data\7952987A\saves`. Selecting the same game folder does not transfer saves. To bring over progress from Tequila, use **PC Setup → Import from Previous TEQUILA → Pick TEQUILA folder**. Check the source, select only **Game Saves** and choose **Import Selected from TEQUILA**. Back up both profiles first. The separate LarpCity **Import saves** action starts immediately. To update, extract the newer version separately and keep the previous version until your progress is verified.
+**Keep the old installation.** Close the game and both launchers. Copy each existing `Profile` folder to a separate safe location. If space is limited, copy the entire `7952987A` folder from each profile at a minimum, including the folders beside `saves`. Extract v4.1.0 separately. Choosing the same game folder does not transfer your progress.
+
+### Find a missing save first
+
+1. Check the old shortcut's **Properties → Target** to identify the installation you actually played. In that installation, check `Profile\data\7952987A\saves`. If you used a customized installation, look at `paths.dataDir` in its `launcher-config.json` and check `7952987A\saves` under that directory.
+2. In File Explorer, open `%APPDATA%` and `%LOCALAPPDATA%`. Look under the Tequila, VODKA and other fork folders you used. Search your drives for `7952987A` and `SARC*`. Story slots can be folders with multiple files. A single slot file may be incomplete.
+3. Check beside `saves` for `saves-backup-*` and `saves-auto-*`. Some earlier imports created a `backup-before-*` folder by the old profile. Copy candidates with their original folder structure intact. Use the date of the last known successful save to narrow them down.
+4. If you cannot find a copy, check the Recycle Bin and any Windows File History or external backups you had enabled. Avoid starting a new game in the old profile. The manager can only restore data that still exists. Please keep saves, account IDs and personal paths out of public issues.
+
+### Import into a new installation
+
+1. Open **Cuba Libre.exe** from the new folder. Go to **PC Setup → Native Save Manager** with the game stopped. Check **Current profile** before proceeding.
+2. Under **Import**, pick the correct source or use **Choose folder** to select a copy of the old `saves` folder. For a `saves-backup-*` or `saves-auto-*` directory from another installation containing the actual slot data, copy that folder elsewhere and rename only the **copy** to `saves`. For a `backup-before-*` profile copy, select its `data\7952987A\saves` subfolder. Never rename an entire profile backup to `saves`.
+3. Check the **Selected folder** marker when browsing manually. Click **Import saves** and compare the source path, story slot count, size and date. **Cancel** if the preview is wrong or expected story slots are missing, including a count of zero. A folder with files can still be the wrong folder. A different detected installation may also appear in the list.
+4. **Confirm import** replaces the target's entire set of story saves. Existing target saves are backed up first. The source and your graphics settings stay in place. Start the new version and verify your mission progress before retiring any older copy.
+
+![Example confirmation with the source, slot count and replacement warning](docs/cuba-libre/save-manager.png)
+
+### Restore from this profile
+
+Open **PC Setup → Native Save Manager → Backups**, choose a dated copy, then **Restore → Confirm restore**. The launcher backs up the current saves before replacement. Use **Open saves** to inspect the active folder.
+
+Normal **Play** creates a local backup of changed, nonempty saves **before the game starts**. It normally retains the latest ten automatic snapshots separately from import and restore backups. Automatic snapshots are checked again on restore. This does not capture unsaved play, recover a deleted file from an earlier version or protect against losing the entire installation. Keep an independent backup.
 
 ## Troubleshooting
 

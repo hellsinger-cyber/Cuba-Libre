@@ -1,9 +1,27 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v3.7.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v4.1.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
+
+## Feature origins
+
+This is a guide to selected features in the current release. Some arrived with the original Tequila base. Others were adapted later. The source paths below refer to the matching v4.1.0 source archive. Renderer paths beginning with `render/` and `system/` are relative to `native/crates/tequila-pc/src/`.
+
+| Origin | How this build uses it | Source files |
+| --- | --- | --- |
+| [Tequila 0.7.2](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330) via Tequila Private R21 | Native D3D12 and the original launcher. Cuba Libre exposes Series S DLAA, 1080p Quality+, Smooth/High lighting controls and portable profiles. | `launcher/src/main.ts`, `render/dlss.rs` |
+| VODKA and larp-more-better via tequila-smooth | Inherited save discovery and staged replacement. Cuba Libre adds the Native Save Manager workflow and rolling local snapshots before normal Play. | `launcher/src-tauri/src/saves.rs`, `launcher/src/main.ts` |
+| Darner and PengVIn, 7eff0099 | Water reflection gathering and tests. The water filter and rain controls are separate. | `render/smooth.rs`, `native/crates/tequila-pc/shaders/water_gather.hlsl` |
+| Darner, 529881de and 738fa445 | References for bounded texture allocation and reuse. The v4.1.0 check for optional moves into existing free space is local to Cuba Libre. | `render/files_card.rs` |
+| LarpSandwich Native by MochaMishu | WDDM memory signals and Native XeSS integration, with earlier Tequila and MrEikka/jaxe work. | `render/governor.rs`, `render/residency.rs`, `render/xefg.rs` |
+| [Tequila #392](https://github.com/recompdev/tequila/pull/392) and [#570](https://github.com/recompdev/tequila/pull/570) | Selected descriptor checks and repeated reads up to 8 MiB within the existing adaptive RAM budget. | `render/views.rs`, `system/warm.rs` |
+| [Tequila #615](https://github.com/recompdev/tequila/pull/615) | Automatic DLSS Super Resolution exposure uses 0.25. Native DLAA, engine-provided exposure and Ray Reconstruction retain 1.0. | `render/dlss.rs` |
+| [Ememas07/tequila #153](https://github.com/Ememas07/tequila/pull/153) by aa-stdioh | Guarded omission of backing for an unused console builder workspace. The active DXR scratch buffers retain their lifetime. | `render/ray_scratch.rs` |
+| [Ememas07/tequila #87](https://github.com/Ememas07/tequila/pull/87) by freshdyn0, after LarpSandwich | Temporal sampling for hair, foliage and soft shadow edges on matched writes. | `render/long_noise.rs` |
+| DKSuspect, Suspect v3.1.1 | Local light descriptor handling behind an optional RT control. | `render/views.rs` |
+| Beer-XOF via [Tequila v1.1.0](https://github.com/recompdev/tequila/tree/v1.1.0) | Indirect lighting shader. Cuba Libre adds compatibility checks and controls. | `render/pack_r7.rs`, `native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` |
 
 ## Rain Fidelity
 
@@ -79,3 +97,10 @@ Adapted from [Tequila Native v1.0.1-rc1](https://github.com/Ememas07/tequila/rel
 ## Native rendering in v3.5.0
 
 The optional hair translator, distance stability for RT reflections and indirect lighting are adapted from [Tequila v1.1.0](https://github.com/recompdev/tequila/tree/v1.1.0) under GPL-3.0-or-later. The indirect-light shader credits [Beer-XOF](https://git.gtahub.st/Beer-XOF/Beer) and the original contributors in its source. Cuba Libre adds local pack compatibility checks, a separate hair file, controls and tests.
+
+## From v3.7.0 through v4.1.0
+
+- [Tequila #570](https://github.com/recompdev/tequila/pull/570) inspired selective reuse of larger stream reads within the existing RAM budget.
+- [Tequila #615](https://github.com/recompdev/tequila/pull/615) informed the automatic DLSS Super Resolution exposure adjustment. Cuba Libre retains a scale of 1.0 for Native DLAA.
+- [Ememas07 #153](https://github.com/Ememas07/tequila/pull/153) by aa-stdioh informed the guarded omission of physical backing for an unused console ray builder buffer.
+- The Native Save Manager extends the existing save import work credited in `launcher/src-tauri/src/saves.rs` to tequila-smooth, VODKA and larp-more-better. Cuba Libre adds the launcher controls, adjacent installation discovery and verified pre-launch snapshots.

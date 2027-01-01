@@ -531,6 +531,10 @@ fn steady_objects_override(child: &mut Command, requested: Option<&str>) {
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    prepare_command_with_changes(config, root, kind, &Values::new())
+}
+
+fn prepare_command_with_changes(config: &Config, root: &Path, kind: Kind, changes: &Values) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
@@ -642,44 +646,34 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
-    {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
+    // Play saves its pending settings only after command validation. Honour those
+    // choices here too, including a reset to the default generator (Auto) or count (off).
+    let picture = |key: &str| changes.get(key).or_else(|| saved_settings.get(key)).map(String::as_str).unwrap_or(DEFAULT);
+    let multiplier = match picture("frame_generation") {
+        "2x" => Some("2"),
+        "3x" => Some("3"),
+        "4x" => Some("4"),
+        _ => None,
     };
-    if let Some(mult) = xess_fg_mult {
-        if kind == Kind::Play {
+    // These are startup-only choices. Keep the saved opt-in when launching
+    // XeSS or FSR, but leave the MFG library and its settings untouched.
+    match (kind, picture("frame_generator"), multiplier) {
+        (Kind::Play, "xess", Some(mult)) => {
             child.env("LARP_XESS_FG", mult);
         }
-    }
-    // Private: requesting the installed runtime is independent of the selected frame generator.
-    if kind == Kind::Play || xess_fg_mult.is_none() {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
-            Ok(Some(mfg)) => {
+        (Kind::Play, "dlss" | DEFAULT, Some(_)) => {
+            if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())? {
                 child.env("LARP_MFG_UNLOCKER", mfg);
-                if kind == Kind::Play {
-                    // TEQUILA already configures the unlocker: keep its first-launch menu closed.
-                    let ini = root.join(MFG_UI_INI);
-                    let text = fs::read_to_string(&ini).unwrap_or_default();
-                    if let Some(seen) = mfg_menu_marked_seen(&text) {
-                        if let Err(error) = fs::write(&ini, seen) {
-                            eprintln!("could not write {}: {error}", ini.display());
-                        }
+                let ini = root.join(MFG_UI_INI);
+                let text = fs::read_to_string(&ini).unwrap_or_default();
+                if let Some(seen) = mfg_menu_marked_seen(&text) {
+                    if let Err(error) = fs::write(&ini, seen) {
+                        eprintln!("could not write {}: {error}", ini.display());
                     }
                 }
             }
-            Err(error) if kind == Kind::Play => return Err(error),
-            _ => {}
         }
+        _ => {}
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
@@ -1177,7 +1171,7 @@ impl Runner {
         ensure!(!native::running(), native::RUNNING);
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let mut first = prepare_command(&config, &root, kind)?;
+        let mut first = prepare_command_with_changes(&config, &root, kind, &changes)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
             crate::benchmark::prepare(&mut first, &root, native::chosen(&config))?;
@@ -2531,9 +2525,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn private_mfg_toggle_keeps_xess_2x_and_resolution() {
-        let temp = tempfile::tempdir().unwrap();
+    fn mfg_fixture(temp: &tempfile::TempDir) -> (Config, PathBuf) {
         let base = temp.path().join("Profile");
         let root = temp.path().join("Play");
         let mut cfg = Config::default();
@@ -2541,7 +2533,6 @@ mod tests {
         cfg.paths.game_dir = temp.path().join("game");
         cfg.launch.resolution = "2560x1440".into();
         let ini = settings::path(&cfg.paths.data_dir);
-        let original = "[picture]\nframe_generator = xess\nframe_generation = 2x\nupscaler_mode = performance\n";
         for dir in [&cfg.paths.game_dir, ini.parent().unwrap(), &root.join("shader-replace"),
                     &root.join("streamline"), &root.join("mfg")] {
             fs::create_dir_all(dir).unwrap();
@@ -2551,6 +2542,16 @@ mod tests {
                      root.join("shader-replace/0123456789abcdef.compute.dxil"), root.join("streamline/sl.interposer.dll"), dll.clone()] {
             fs::write(file, b"fixture").unwrap();
         }
+        (cfg, root)
+    }
+
+    #[test]
+    fn private_mfg_toggle_keeps_xess_2x_and_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Profile");
+        let (mut cfg, root) = mfg_fixture(&temp);
+        let ini = settings::path(&cfg.paths.data_dir);
+        let original = "[picture]\nframe_generator = xess\nframe_generation = 2x\nupscaler_mode = performance\n";
         fs::write(&ini, original).unwrap();
         for enabled in [false, true, false] {
             cfg.launch.use_mfg_unlocker = enabled;
@@ -2562,9 +2563,72 @@ mod tests {
             let cmd = prepare_command(&cfg, &root, Kind::Play).unwrap();
             let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
             assert_eq!(env("LARP_XESS_FG").and_then(|v| v.to_str()), Some("2"));
-            assert_eq!(env("LARP_MFG_UNLOCKER").map(Path::new), enabled.then_some(dll.as_path()));
+            assert!(env("LARP_MFG_UNLOCKER").is_none());
+            assert!(!root.join(MFG_UI_INI).exists());
             assert_eq!(fs::read_to_string(&ini).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn private_mfg_only_for_enabled_dlss_or_auto_at_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cfg, root) = mfg_fixture(&temp);
+        let ini = settings::path(&cfg.paths.data_dir);
+        let dll = root.join("mfg/MFGUnlocker.dll");
+        let overlay = root.join(MFG_UI_INI);
+        for (generator, count, opt_in, load) in [
+            ("dlss", "off", true, false),
+            ("dlss", "default", true, false),
+            ("fsr", "2x", true, false),
+            ("xess", "2x", true, false),
+            ("dlss", "3x", false, false),
+            ("dlss", "2x", true, true),
+            ("dlss", "3x", true, true),
+            ("default", "4x", true, true),
+        ] {
+            cfg.launch.use_mfg_unlocker = opt_in;
+            let source = format!("[picture]\nupscaler = dlss\nframe_generator = {generator}\nframe_generation = {count}\n");
+            fs::write(&ini, &source).unwrap();
+            let original = "[Overlay]\nFirstLaunchMenuShown=0\n";
+            fs::write(&overlay, original).unwrap();
+            let cmd = prepare_command(&cfg, &root, Kind::Play).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+            assert_eq!(env("LARP_MFG_UNLOCKER").map(Path::new), load.then_some(dll.as_path()), "{generator} {count}");
+            assert_eq!(env("LARP_XESS_FG").is_some(), generator == "xess");
+            assert!(env("LARP_DLSS_PATH").is_some());
+            assert!(env("LARP_STREAMLINE_DIR").is_some());
+            assert_eq!(fs::read_to_string(&overlay).unwrap() != original, load);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), source);
+            assert_eq!(cfg.launch.use_mfg_unlocker, opt_in);
+        }
+    }
+
+    #[test]
+    fn private_mfg_and_xess_honour_pending_generator_and_count_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cfg, root) = mfg_fixture(&temp);
+        cfg.launch.use_mfg_unlocker = true;
+        let ini = settings::path(&cfg.paths.data_dir);
+        let source = "[picture]\nframe_generator = dlss\nframe_generation = 3x\n";
+        fs::write(&ini, source).unwrap();
+        let mut changes = Values::from([("frame_generator".into(), "xess".into()), ("frame_generation".into(), "2x".into())]);
+        let check = |values: &Values, mfg: bool, xess: Option<&str>| {
+            let cmd = prepare_command_with_changes(&cfg, &root, Kind::Play, values).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+            assert_eq!(env("LARP_MFG_UNLOCKER").is_some(), mfg);
+            assert_eq!(env("LARP_XESS_FG").and_then(|v| v.to_str()), xess);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), source);
+        };
+        check(&changes, false, Some("2"));
+        changes.remove("frame_generator");
+        changes.insert("frame_generation".into(), DEFAULT.into());
+        check(&changes, false, None);
+        changes.clear();
+        changes.insert("frame_generator".into(), "fsr".into());
+        check(&changes, false, None);
+        assert!(!root.join(MFG_UI_INI).exists());
+        changes.insert("frame_generator".into(), DEFAULT.into());
+        check(&changes, true, None);
     }
 
     #[test]
@@ -2627,7 +2691,7 @@ mod tests {
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
     fn prepare_command_literal_keys() -> Vec<String> {
         let source = include_str!("process.rs");
-        let start = source.find("fn prepare_command(").expect("prepare_command in process.rs");
+        let start = source.find("fn prepare_command_with_changes(").expect("prepare_command_with_changes in process.rs");
         // (up to its closing brace, the first line that is only `}`, whatever the line endings)
         let mut keys = Vec::new();
         let mut closed = false;

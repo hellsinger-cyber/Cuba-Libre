@@ -62,6 +62,11 @@ impl Places {
         lock(&self.making[place as usize % SHARDS])
     }
 
+    /// A timeout must not start another wait behind a concurrent descriptor write.
+    pub(crate) fn try_making(&self, place: u32) -> Option<MutexGuard<'_, ()>> {
+        self.making[place as usize % SHARDS].try_lock().ok()
+    }
+
     fn lent(&self, lender: u32) -> MutexGuard<'_, Map<u32, Vec<u32>>> {
         lock(&self.lent[lender as usize % SHARDS])
     }
@@ -141,6 +146,15 @@ impl Places {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v40_texture_timeout_leaves_an_active_descriptor_writer_alone() {
+        let places = Places::new(4);
+        let lock = places.making(2);
+        assert!(places.try_making(2).is_none());
+        drop(lock);
+        assert!(places.try_making(2).is_some());
+    }
 
     #[test]
     fn a_place_borrows_only_what_it_holds_a_copy_of() {

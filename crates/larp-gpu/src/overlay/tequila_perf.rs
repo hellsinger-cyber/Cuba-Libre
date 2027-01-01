@@ -1140,6 +1140,12 @@ fn paint_header(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gl
 fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
     let mut parts = DrawText::default();
     parts.append_part(format_args!("Cuba Libre"));
+    // Put the observed rate before the resolution: the right end is clipped on a small HUD.
+    if let Some(mult) = observed_fg(snap) {
+        parts.append_part(format_args!("FG {mult:.1}×"));
+    } else if valid(snap.fps).is_some() {
+        parts.append_part(format_args!("Real FPS"));
+    }
     if let Some((ow, oh)) = snap.output_size
         && ow > 0
         && oh > 0
@@ -1159,11 +1165,6 @@ fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
             _ => parts.append_part(format_args!("{up}")),
         }
     }
-    if let Some(mult) = snap.fg_multiplier
-        && mult >= 1.2
-    {
-        parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
-    }
     if parts.is_empty() {
         draw_text!("Cuba Libre v{}", snap.build_version)
     } else {
@@ -1175,10 +1176,16 @@ fn valid(v: Option<f32>) -> Option<f32> {
     v.filter(|v| v.is_finite() && *v > 0.0)
 }
 
+// Never treat the startup multiplier (an SDK request) as evidence of extra presents.
+fn observed_fg(snap: &PerfSnapshot) -> Option<f32> {
+    let factor = valid(snap.fg_shown_fps)? / valid(snap.fps)?;
+    (factor.is_finite() && factor >= 1.2).then_some(factor.min(9.9))
+}
+
 fn paint_hero(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
     let full = snap.mode == HudMode::Full;
-    let shown = valid(snap.fg_shown_fps);
+    let shown = observed_fg(snap).and(snap.fg_shown_fps);
     let real = valid(snap.fps);
     let (big, real_line) = match shown {
         Some(shown) => (Some(shown), real),
@@ -1259,10 +1266,10 @@ fn paint_config_line(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
     if snap.neural_rendering {
         feats.append_part(format_args!("NR"));
     }
-    if let Some(m) = snap.fg_multiplier
-        && m >= 1.2
-    {
-        feats.append_part(format_args!("FG {m:.0}\u{00D7}"));
+    if let Some(m) = observed_fg(snap) {
+        feats.append_part(format_args!("FG {m:.1}×"));
+    } else if valid(snap.fps).is_some() {
+        feats.append_part(format_args!("Real FPS"));
     }
     if snap.hdr_active {
         feats.append_part(format_args!("HDR"));
@@ -2097,6 +2104,21 @@ mod tests {
     use super::*;
     use crate::overlay::advisor::{GpuFix, Usage, VramFix};
     use crate::overlay::theme::OverlayPalette;
+
+    #[test]
+    fn v40_overlay_does_not_count_a_requested_multiplier_as_frames() {
+        let mut s = sample_snapshot(HudMode::Simple);
+        assert!(build_compact_config_stamp(&s).contains("FG 2.0×"));
+        for shown in [None, Some(58.6), Some(f32::NAN), Some(0.0)] {
+            s.fg_shown_fps = shown;
+            assert_eq!(observed_fg(&s), None);
+            assert!(build_compact_config_stamp(&s).contains("Real FPS"));
+        }
+        s.fps = None;
+        s.fg_shown_fps = Some(120.0);
+        assert_eq!(observed_fg(&s), None);
+        assert!(!build_compact_config_stamp(&s).contains("FG "));
+    }
 
     #[test]
     fn vram_usage_keeps_one_decimal_for_used_and_budget() {

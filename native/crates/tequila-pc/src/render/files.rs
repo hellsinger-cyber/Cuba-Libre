@@ -678,6 +678,12 @@ impl Books {
         record(&mut self.all, handle)
     }
 
+    /// The same slot can still appear in older records until their next sweep.
+    fn at_turn(&mut self, handle: u64, slot: u32, turn: u32) -> Option<&Record> {
+        let r = self.get(handle)?; // validates both the index and its generation
+        (r.slots.get(&slot)?.0 == turn).then_some(r)
+    }
+
     fn insert(&mut self, r: Record) -> Option<u64> {
         let n = match self.free.pop_front() {
             Some(n) => n,
@@ -1752,22 +1758,17 @@ impl Files {
         Seen::Here { what: shown(&tex, words, &self.counts, demand, tail), coming, written }
     }
 
-    /// What the books say of the textures a slot shows, for the log.
-    pub(crate) fn said_of(&self, slot: u32) -> String {
-        let books = self.books();
-        let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
-        let all: Vec<String> = of
-            .map(|(r, turn)| {
-                let own = r.own.as_ref().map(|p| {
-                    let (writes, left) = ([p.asked, p.read, p.there], p.left);
-                    format!(", the title's own at {:#x} (writes told of, read, shown: {writes:?}, left: {left})", p.address)
-                });
-                let shown = r.shown.as_ref().map(|t| r.tail_first.unwrap_or(t.held));
-                let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
-                format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
-            })
-            .collect();
-        if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
+    /// One timeout sample only. Never park the render thread behind texture bookkeeping for diagnostics.
+    /// The caller also checks that the original slot is still current. No references escape the lock.
+    pub(super) fn said_of(&self, handle: u64, slot: u32, turn: u32) -> String {
+        let (size, held, target, flying, came, changes, writes) = {
+            let Ok(mut books) = self.books.try_lock() else { return "books busy".into() };
+            let Some(r) = books.at_turn(handle, slot, turn) else { return "stale binding".into() };
+            let writes = r.own.as_ref().map(|p| [p.asked, p.read, p.there]);
+            let held = r.shown.as_ref().map(|t| r.tail_first.unwrap_or(t.held));
+            ([r.key[4], r.key[6]], held, r.target, r.flying, r.came, r.changes.len(), writes)
+        };
+        format!("size={size:?} held={held:?} target={target} flying={flying} came={came} changes={changes} writes={writes:?}")
     }
 
     /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.

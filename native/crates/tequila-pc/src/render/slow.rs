@@ -245,6 +245,7 @@ struct Long {
 #[derive(Default)]
 pub(super) struct Slow {
     before: Sums,
+    previous_waits: [u64; 2],
     longest: Vec<Long>,
     hitch: HitchRate,
 }
@@ -350,12 +351,54 @@ impl Evidence {
     }
 }
 
+// CPU waits finishing between two real frame boundaries. The pacing thread
+// can work ahead of the presenter, so these are context only. A flip fence
+// also contributes to On::Card and is never added twice to the partition.
+static LIMITER_US: AtomicU64 = AtomicU64::new(0);
+static FLIP_FENCE_US: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn limiter_done(took: Duration) {
+    LIMITER_US.fetch_add(took.as_micros() as u64, Relaxed);
+}
+
+pub(super) fn flip_fence_done(took: Duration) {
+    FLIP_FENCE_US.fetch_add(took.as_micros() as u64, Relaxed);
+    spent(On::Card, took);
+}
+
+#[derive(Default, Clone, Copy)]
+pub(super) struct SwapTiming {
+    pub dxgi_us: u64,
+    pub vblank_us: u64,
+    pub interval: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Presentation {
+    pub began: Instant,
+    pub took: u64,
+    pub swap: SwapTiming,
+    pub xell_us: u64,
+    pub fence: &'static str,
+    pub xe_proxy: bool,
+    pub extra: u32,
+}
+
+// Three nested, disjoint call durations plus the rest of the synchronous
+// host path. None means a separate presenter, never infer a zero-cost call.
+fn split_present(present: Option<Presentation>) -> [u64; 4] {
+    let Some(p) = present else { return [0; 4] };
+    let rest = p.took.saturating_sub(p.swap.dxgi_us).saturating_sub(p.xell_us).saturating_sub(p.swap.vblank_us);
+    [p.swap.dxgi_us, p.xell_us, p.swap.vblank_us, rest]
+}
+
 pub(super) struct Hitch {
     real: u64,
     took: Duration,
     usual: Duration,
     longest: (&'static str, Duration),
-    host: Option<u64>,
+    host: Option<Presentation>,
+    completed_us: [u64; 2],
     waits: Evidence,
     limited: bool,
     skipped: u64,
@@ -367,15 +410,21 @@ impl Hitch {
     pub(super) fn report(self) {
         let [gpu, present, texture, pipeline, window] = self.waits.solo.map(|d| d.as_micros());
         let excess = self.took.saturating_sub(self.usual);
+        let [dxgi, xell, vblank, rest] = split_present(self.host);
+        let [limiter, flip] = self.completed_us;
         tracing::info!(
             "Cuba Libre 3.5 v35_hitch=1 real={} frame_us={} usual_us={} instant_real_fps={:.2} excess_us={} \
              longest_completed={} longest_completed_us={} wait_signal={} gpu_fence_solo_us={gpu} present_solo_us={present} \
              texture_solo_us={texture} pipeline_solo_us={pipeline} window_solo_us={window} shared_us={} untracked_us={} \
-             present_known={} present_path_us={} spans_limited={} skipped={}",
+             present_known={} present_path_us={} spans_limited={} skipped={} \
+             v38_present=1 dxgi_us={dxgi} xell_us={xell} vblank_us={vblank} present_misc_us={rest} \
+             limiter_done_us={limiter} flip_fence_done_us={flip} xe_fence={} sync_interval={} fg_extra={} xe_proxy={}",
             self.real, self.took.as_micros(), self.usual.as_micros(), 1.0 / self.took.as_secs_f64(), excess.as_micros(),
             self.longest.0, self.longest.1.as_micros(), self.waits.signal(excess, self.limited),
             self.waits.shared.as_micros(), self.waits.untracked.as_micros(), u8::from(self.host.is_some()),
-            self.host.unwrap_or(0), u8::from(self.limited), self.skipped
+            self.host.map_or(0, |p| p.took), u8::from(self.limited), self.skipped,
+            self.host.map_or("none", |p| p.fence), self.host.map_or(0, |p| p.swap.interval),
+            self.host.map_or(0, |p| p.extra), u8::from(self.host.is_some_and(|p| p.xe_proxy))
         );
     }
 }
@@ -408,16 +457,24 @@ impl Slow {
     /// Keep the established long-frame line intact. Capture extra evidence
     /// only for reported world hitches, with no additional ordinary-frame lock.
     pub(super) fn frame_at(&mut self, number: u64, took: Duration, usual: Duration, end: Instant,
-        present: Option<(Instant, u64)>, world: bool) -> (Option<String>, Option<Hitch>) {
+        present: Option<Presentation>, world: bool) -> (Option<String>, Option<Hitch>) {
+        let long = is_long(took, usual);
+        let totals = [LIMITER_US.load(Relaxed), FLIP_FENCE_US.load(Relaxed)];
+        let previous = std::mem::replace(&mut self.previous_waits, totals);
         let longest = LONGEST.each_ref().map(|n| Duration::from_nanos(n.swap(0, Relaxed)));
-        let mut when = WHEN.each_ref().map(|w| std::mem::take(&mut *w.lock().unwrap_or_else(PoisonError::into_inner)));
+        let mut when = WHEN.each_ref().map(|w| {
+            let mut spans = w.lock().unwrap_or_else(PoisonError::into_inner);
+            // Ordinary frames have no interval analysis. Keep the bounded
+            // capacity for workers instead of allocating it again next frame.
+            if long { std::mem::take(&mut *spans) } else { spans.clear(); Vec::new() }
+        });
         let now = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.load(Relaxed)));
         let mut of = now;
         for (new, old) in of.iter_mut().flatten().zip(self.before.iter().flatten()) {
             *new -= old;
         }
         self.before = now;
-        if !is_long(took, usual) {
+        if !long {
             return (None, None);
         }
         let at = self.longest.partition_point(|l| l.took >= took);
@@ -435,7 +492,7 @@ impl Slow {
             return (Some(line), None);
         }
         let Some(skipped) = self.hitch.admit(end, took) else { return (Some(line), None) };
-        let host = present.and_then(|(at, us)| at.checked_add(Duration::from_micros(us)).map(|to| (at, to)));
+        let host = present.and_then(|p| p.began.checked_add(Duration::from_micros(p.took)).map(|to| (p.began, to)));
         let spans = [
             when[On::Card as usize].as_slice(), host.as_slice(), when[On::Textures as usize].as_slice(),
             when[On::Programs as usize].as_slice(), when[On::Window as usize].as_slice(),
@@ -444,7 +501,8 @@ impl Slow {
         let waits = Evidence::measure(end.checked_sub(took).unwrap_or(end), end, spans);
         let peak = COMPLETED.into_iter().zip(longest).filter(|(_, t)| !t.is_zero())
             .max_by_key(|&(_, t)| t).unwrap_or(("none", Duration::ZERO));
-        (Some(line), Some(Hitch { real: number, took, usual, longest: peak, host: present.map(|(_, us)| us), waits, limited, skipped }))
+        let completed_us = std::array::from_fn(|i| totals[i].wrapping_sub(previous[i]));
+        (Some(line), Some(Hitch { real: number, took, usual, longest: peak, host: present, completed_us, waits, limited, skipped }))
     }
 
     /// The longest since the last call, one a line.
@@ -545,6 +603,20 @@ fn ms(time: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v38_present_path_costs_are_nested_once_and_async_is_unknown() {
+        let p = Presentation {
+            began: Instant::now(), took: 112_460,
+            swap: SwapTiming { dxgi_us: 95_000, vblank_us: 300, interval: 1 },
+            xell_us: 12_500, fence: "pending", xe_proxy: true, extra: 1,
+        };
+        let split = split_present(Some(p));
+        assert_eq!(split, [95_000, 12_500, 300, 4_660]);
+        assert_eq!(split.into_iter().sum::<u64>(), p.took);
+        assert_eq!(split_present(None), [0; 4]);
+        assert_eq!(split_present(Some(Presentation { took: 0, ..p }))[3], 0);
+    }
 
     #[test]
     fn v35_hitch_clips_nested_and_parallel_waits_once() {

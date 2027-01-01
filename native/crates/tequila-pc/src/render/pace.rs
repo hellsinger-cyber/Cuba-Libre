@@ -281,12 +281,18 @@ impl Pace {
         let left = turn.left;
         let came = left <= limit;
         let slept = left.min(limit);
+        // Only time actual positive picture waits. Frame polls, tickhold
+        // and refresh waits are different paths and must not be added here.
+        let flip = (event != FRAME && !slept.is_zero()).then(Instant::now);
         if loading.is_zero() {
             // (What came between the reckoning and here is not waited for on top.)
             sleep(if rules.opt2 { slept.saturating_sub(now.elapsed()) } else { slept }, place);
         } else if !slept.is_zero() {
             // Leave the CPU to the loading threads instead of spinning.
             std::thread::sleep(slept);
+        }
+        if let Some(start) = flip {
+            super::slow::limiter_done(start.elapsed());
         }
         if came {
             self.clock().end(place, &turn, now + left);

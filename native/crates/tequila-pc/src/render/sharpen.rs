@@ -210,11 +210,28 @@ fn tiled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SHARPEN_RCAS_TILE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
 }
 
-/// What the programs take: the size and the strength, NIS a good deal more ([`of_nis`]).
-fn constants(kind: Kind, strength: f32, size: [u32; 2], hdr: bool) -> Vec<u32> {
+/// Root constants are consumed during command recording. Keep the 4- and
+/// 28-word layouts inline instead of allocating a Vec for every picture.
+enum FilterWords {
+    Compact([u32; 4]),
+    Nis([u32; 28]),
+}
+
+impl std::ops::Deref for FilterWords {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Compact(words) => words,
+            Self::Nis(words) => words,
+        }
+    }
+}
+
+fn constants(kind: Kind, strength: f32, size: [u32; 2], hdr: bool) -> FilterWords {
     match kind {
-        Kind::Rcas | Kind::Cas => vec![size[0], size[1], strength.to_bits(), 0],
-        Kind::Nis => of_nis(strength, size, hdr).to_vec(),
+        Kind::Rcas | Kind::Cas => FilterWords::Compact([size[0], size[1], strength.to_bits(), 0]),
+        Kind::Nis => FilterWords::Nis(of_nis(strength, size, hdr)),
     }
 }
 
@@ -269,7 +286,7 @@ struct All {
     day_failed: bool,
     rain_failed: bool,
     broken: bool,
-    said: Option<(usize, [u32; 2], Route)>,
+    said: Option<(usize, [u32; 2], Route, u32)>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -415,8 +432,12 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         if all.passes[PEAKS].is_none() { which = 1; }
     }
     let (which, wet) = wet_program(which, crate::engine::rain::wet_strength(), all.passes[RAIN].is_some());
-    let mut constants = constants(kind, strength(), size, hdr);
-    if which == RAIN { constants[3] = wet.to_bits(); }
+    let amount = strength();
+    let mut constants = constants(kind, amount, size, hdr);
+    if which == RAIN {
+        let FilterWords::Compact(words) = &mut constants else { unreachable!("rain uses RCAS") };
+        words[3] = wet.to_bits();
+    }
     if all.passes[which].is_none() {
         match Pass::new(device, PROGRAMS[which], constants.len() as u32, 1, 1) {
             Ok(pass) => all.passes[which] = Some(pass),
@@ -426,7 +447,8 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
     if let Some(pass) = &mut all.passes[which] {
         let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
         pass.run(device, list, &constants, &[Some((from, format))], &[(&out.resource, format)], groups_for(kind, which, size));
-        if all.said.replace((which, size, route)) != Some((which, size, route)) {
+        let key = (which, size, route, amount.to_bits());
+        if all.said.replace(key) != Some(key) {
             let mode = match route {
                 Route::QualityDay => "Quality",
                 Route::QualityPlusDay => "Quality+",
@@ -446,7 +468,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
                 tracing::info!("Private R21: {mode} tiled RCAS with isolated highlight guard active");
             }
             let of = if hdr { "light" } else { "colours" };
-            tracing::info!("sharpening: {} at {:.1} on a picture of {of}, {}x{}", format!("{kind:?}").to_uppercase(), strength(), size[0], size[1]);
+            tracing::info!("sharpening: {} at {amount} on a picture of {of}, {}x{}", format!("{kind:?}").to_uppercase(), size[0], size[1]);
         }
     }
 }

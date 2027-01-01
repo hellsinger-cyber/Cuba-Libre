@@ -961,7 +961,27 @@ fn xess_makes_pictures_between_those_of_a_window() {
         let qhd = std::env::var_os("TEQUILA_TEST_R11_QHD").is_some();
         let uq = std::env::var("TEQUILA_TEST_R16_UQ").as_deref() == Ok("1");
         let plus = std::env::var("CUBA_TEST_V36_PLUS").as_deref() == Ok("1");
-        let (output, render) = if plus { ([1920, 1080], [1360, 768]) }
+        let quality = std::env::var("CUBA_TEST_V39_QUALITY").as_deref() == Ok("1");
+        // Synthetic swap-chain coverage only. No game files or launch.
+        let case = std::env::var("CUBA_TEST_V39_PRESET").ok().map(|name| match name.as_str() {
+            "0" => ([1920, 1080], [1920, 1080]),
+            "1" => ([1920, 1080], [1472, 832]),
+            "2" => ([1920, 1080], [1360, 768]),
+            "3" => ([1920, 1080], [1280, 720]),
+            "4" => ([1920, 1080], [1120, 624]),
+            "5" => ([1920, 1080], [960, 544]),
+            "6" => ([1920, 1080], [640, 368]),
+            "7" => ([2560, 1440], [2560, 1440]),
+            "8" => ([2560, 1440], [1968, 1104]),
+            "9" => ([2560, 1440], [1712, 960]),
+            "10" => ([2560, 1440], [1488, 832]),
+            "11" => ([2560, 1440], [1280, 720]),
+            "12" => ([2560, 1440], [848, 480]),
+            _ => panic!("unknown test preset"),
+        });
+        let (output, render) = if let Some((size, input)) = case { (size, input) }
+            else if quality { ([2560, 1440], [1712, 960]) }
+            else if plus { ([1920, 1080], [1360, 768]) }
             else if uq { ([1920, 1080], [1472, 832]) }
             else if qhd { ([2560, 1440], [1968, 1104]) } else { ([1920, 1080], [1920, 1080]) };
         println!("R12 XeSS: {render:?} to {output:?}");
@@ -1014,9 +1034,12 @@ fn xess_makes_pictures_between_those_of_a_window() {
             println!("R12 clean frames retained: {held}");
             let enabled = !std::env::var("TEQUILA_R10_XESS").is_ok_and(|v| v.trim() == "0");
             let retain_uq = !std::env::var("TEQUILA_R17_XESS").is_ok_and(|v| v.trim() == "0");
-            let eligible = if plus {
-                retain_uq && std::env::var("CUBA_V36_XESS").as_deref() != Ok("0")
-            } else { !uq || retain_uq };
+            let eligible = match (output, render) {
+                ([1920, 1080], [1920, 1080]) | ([2560, 1440], [1968, 1104]) => true,
+                ([1920, 1080], [1472, 832]) => retain_uq,
+                ([1920, 1080], [1360, 768]) => retain_uq && super::super::dlss_inputs::says("CUBA_V36_XESS"),
+                _ => retain_uq && super::super::dlss_inputs::says("CUBA_V39_XESS"),
+            };
             assert_eq!(held, if round == 0 && enabled && eligible { 50 } else { 0 });
             // The first of all and the first after the menu have nothing before them.
             assert!(on.0 == Some(48) && xefg::why_not().is_none() && on.2 == "{}", "{on:?}");

@@ -654,13 +654,14 @@ impl State {
         tickhold::synced_to(if report { refresh::waited(chain.window) } else { None });
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some() || makes;
-        let (done, mut more) = match &mut chain.intel {
+        let mut swap = slow::SwapTiming::default();
+        let (done, mut more, xell_us, fence) = match &mut chain.intel {
             Some(intel) => {
                 // Capture the original signal, not any later fence from a screenshot.
                 let air = &self.air;
-                intel.proxy.presenting(|| out.present(paced), xe_sample, self.generated.plain, || air.done(whose))
+                intel.proxy.presenting(|| out.timed_present(paced, &mut swap), xe_sample, self.generated.plain, || air.done(whose))
             }
-            None => (out.present(paced), 0),
+            None => (out.timed_present(paced, &mut swap), 0, 0, "none"),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
@@ -671,7 +672,9 @@ impl State {
         done?;
         frames::given_with(more);
         self.shown += 1;
-        frames::shown(Some((began, took)));
+        frames::shown(Some(slow::Presentation {
+            began, took, swap, xell_us, fence, xe_proxy: chain.intel.is_some(), extra: more,
+        }));
         Ok(())
     }
 }
@@ -980,7 +983,9 @@ impl Air {
         // SAFETY: a fence of ours. (Without an event the call itself waits.)
         unsafe {
             if fence.GetCompletedValue() < n {
+                let began = Instant::now();
                 fence.SetEventOnCompletion(n, Default::default()).map_err(err("a present"))?;
+                slow::flip_fence_done(began.elapsed());
             }
         }
         Ok(())
@@ -1242,7 +1247,13 @@ impl Out {
 
     /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool) -> Result<(), String> {
+        self.timed_present(paced, &mut slow::SwapTiming::default())
+    }
+
+    fn timed_present(&self, paced: bool, timing: &mut slow::SwapTiming) -> Result<(), String> {
+        let refresh_start = (!paced).then(Instant::now);
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
+        if let Some(start) = refresh_start { timing.vblank_us = start.elapsed().as_micros() as u64; }
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
@@ -1251,9 +1262,16 @@ impl Out {
         let start = Instant::now();
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         let result = unsafe { self.swap.Present(interval * held, how) };
-        super::work::PRESENT.add(start.elapsed());
+        let elapsed = start.elapsed();
+        super::work::PRESENT.add(elapsed);
+        timing.dxgi_us = elapsed.as_micros() as u64;
+        timing.interval = interval * held;
         result.ok().map_err(err("a present"))?;
-        vblanks::drain_window(&self.swap, held);
+        if held > 1 {
+            let start = Instant::now();
+            vblanks::drain_window(&self.swap, held);
+            timing.vblank_us += start.elapsed().as_micros() as u64;
+        }
         Ok(())
     }
 }

@@ -257,7 +257,20 @@ fn reset_bindings(
     reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
-#[tauri::command]
+fn automatic_save_backup(kind: process::Kind, benchmark: bool) -> bool {
+    kind == process::Kind::Play && !benchmark
+}
+
+#[test]
+fn v40_only_an_interactive_play_takes_a_snapshot() {
+    use process::Kind;
+    assert!(automatic_save_backup(Kind::Play, false));
+    assert!(!automatic_save_backup(Kind::Play, true));
+    assert!(!automatic_save_backup(Kind::Shaders, false));
+    assert!(!automatic_save_backup(Kind::Profile, false));
+}
+
+#[tauri::command(async)]
 fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -274,7 +287,21 @@ fn start_process(
     let mut config = config;
     config.private_paths(&state.base);
     if kind == process::Kind::Profile { return Err("Cuba Libre leaves NVIDIA profiles unchanged".into()); }
-    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false)))
+    let benchmark = benchmark.unwrap_or(false);
+    if automatic_save_backup(kind, benchmark) {
+        // Keep the operation lock through Runner::start. A concurrent import
+        // or launch must not intervene between the backup and game startup.
+        if state.runner.busy() {
+            return Err("A game or preparation is already running.".into());
+        }
+        if native::running() {
+            return Err(native::RUNNING.into());
+        }
+        reply(saves::profile_data(&state.base, &config.paths.data_dir)
+            .and_then(|data| saves::snapshot_before_play(&data))
+            .context("Automatic save backup failed before Play. Check the profile folder and free space"))?;
+    }
+    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark))
 }
 
 #[tauri::command]
@@ -510,39 +537,45 @@ async fn discover_external_saves(
 ) -> Reply<saves::Scan> {
     save_operation(state, SaveAccess::Inspect, move |state| {
         let root = larp_exe.as_deref().and_then(Path::parent).unwrap_or(&state.base);
-        saves::scan_save_sources(&data_dir, root, extra.as_slice())
+        saves::scan_save_sources(&saves::profile_data(&state.base, &data_dir)?, root, extra.as_slice())
     })
     .await
 }
 
 #[tauri::command]
 async fn import_external_save(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    save_operation(state, SaveAccess::Replace, move |_| {
-        saves::import_saves_universal(&source, &data_dir)
+    save_operation(state, SaveAccess::Replace, move |state| {
+        saves::import_saves_universal(&source, &saves::profile_data(&state.base, &data_dir)?)
     })
     .await
 }
 
 #[tauri::command]
 async fn list_save_backups(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Vec<saves::Backup>> {
-    save_operation(state, SaveAccess::Inspect, move |_| saves::list_save_backups(&data_dir)).await
+    save_operation(state, SaveAccess::Inspect, move |state| {
+        saves::list_save_backups(&saves::profile_data(&state.base, &data_dir)?)
+    }).await
 }
 
 #[tauri::command]
 async fn restore_save_backup(state: State<'_, Launcher>, data_dir: PathBuf, name: String) -> Reply<String> {
-    save_operation(state, SaveAccess::Replace, move |_| saves::restore_save_backup(&data_dir, &name)).await
+    save_operation(state, SaveAccess::Replace, move |state| {
+        saves::restore_save_backup(&saves::profile_data(&state.base, &data_dir)?, &name)
+    }).await
 }
 
 #[tauri::command]
 async fn open_saves_folder(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<()> {
-    save_operation(state, SaveAccess::Inspect, move |_| saves::open_saves_folder(&data_dir)).await
+    save_operation(state, SaveAccess::Replace, move |state| {
+        saves::open_saves_folder(&saves::profile_data(&state.base, &data_dir)?)
+    }).await
 }
 
 #[tauri::command]
 async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
     save_operation(state, SaveAccess::Replace, move |state| {
         let _settings = state.settings_io.lock().unwrap();
-        pcsetup::import_saves(&source, &data_dir)
+        saves::import_saves_universal(&source, &saves::profile_data(&state.base, &data_dir)?)
     })
     .await
 }

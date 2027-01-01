@@ -146,7 +146,9 @@ pub(super) fn look() {
     super::governor::frame(memory);
     let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
-    IS_TIGHT.store(refused || memory.is_some_and(|[used, room]| used + TIGHT > room), Relaxed);
+    let tight = refused || memory.is_some_and(|[used, room]| used + TIGHT > room);
+    IS_TIGHT.store(tight, Relaxed);
+    super::smooth::water_frame(tight, memory.map(|[used, budget]| budget.saturating_sub(used)));
     if let Some([used, room]) = memory {
         if small_vram() {
             let (level, cool) = step_tier(TIER.load(Relaxed), COOL.load(Relaxed), usage_tier(used, room));

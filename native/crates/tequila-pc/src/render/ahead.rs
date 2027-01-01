@@ -486,10 +486,27 @@ pub(super) const V37_DRAW: Name = 0x28689539bf92b82128491fa6bb3c5bab;
 pub(super) fn v37_promote(
     local: &mut [Wanted], prefix: usize, room: usize, cached: impl FnOnce(&Pipeline, bool) -> bool,
 ) -> (usize, usize) {
+    promote_draw(local, prefix, room, (0xf46f46aac4e16157, 0x407b96a376ce4acb, V37_DRAW), cached)
+}
+
+// v3.8, 1440p Quality: a first draw waited 749 ms for a valid disk restore.
+// Drawn history now contains this state. Move it before optional tail work
+// only after checking the actual adapter cache. No new descriptions or jobs.
+pub(super) const V39_DRAW: Name = 0x609f6a68bd9050878212654b9117af4a;
+
+pub(super) fn v39_promote(
+    local: &mut [Wanted], prefix: usize, room: usize, cached: impl FnOnce(&Pipeline, bool) -> bool,
+) -> (usize, usize) {
+    promote_draw(local, prefix, room, (0xbbf4820279cfaf66, 0xff767686f866607a, V39_DRAW), cached)
+}
+
+fn promote_draw(
+    local: &mut [Wanted], prefix: usize, room: usize, (mesh, pixel, draw): (u64, u64, Name),
+    cached: impl FnOnce(&Pipeline, bool) -> bool,
+) -> (usize, usize) {
     if prefix >= room.min(local.len()) { return (0, 0) }
     let Some(offset) = local[prefix..].iter().position(|(p, q)| {
-        !*q && p.mesh == Some(0xf46f46aac4e16157) && p.pixel == Some(0x407b96a376ce4acb)
-            && name_of(p, *q) == V37_DRAW
+        !*q && p.mesh == Some(mesh) && p.pixel == Some(pixel) && name_of(p, false) == draw
     }) else { return (0, 0) };
     let i = prefix + offset;
     if !cached(&local[i].0, local[i].1) { return (i + 1, 0) }
@@ -820,6 +837,33 @@ mod tests {
             assert_eq!(v37_promote(&mut history, prefix, room, |_, _| panic!("unmatched state")), (0, 0));
             assert_eq!(ids(&history), original);
         }
+    }
+
+    #[test]
+    fn v39_draw_checks_full_state_and_keeps_quota_and_prefix() {
+        let (mesh, pixel) = (0xbbf4820279cfaf66, 0xff767686f866607a);
+        let mut p = of(&pair(1, pixel));
+        p.vertex = None;
+        p.mesh = Some(mesh);
+        let mut other = p.clone();
+        other.form = 1;
+        let target = (mesh, pixel, name_of(&p, false));
+        let mut history = vec![(Pipeline::compute(9, 0), false), (p.clone(), true), (other, false), (p, false)];
+        let ids = |states: &[Wanted]| states.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let mut expected = ids(&history);
+        // A matching shader pair alone is insufficient. Neither a different
+        // form nor a quad variant may trigger a disk probe.
+        assert_eq!(v39_promote(&mut history, 1, 2, |_, _| panic!("wrong state")), (0, 0));
+        assert_eq!(promote_draw(&mut history, 1, 1, target, |_, _| panic!("no room")), (0, 0));
+        assert_eq!(promote_draw(&mut history, 1, 2, target, |_, _| false), (4, 0));
+        assert_eq!(ids(&history), expected);
+        assert_eq!(promote_draw(&mut history, 1, 2, target, |p, q| {
+            assert_eq!(name_of(p, q), target.2);
+            true
+        }), (4, 1));
+        expected[1..].rotate_right(1);
+        assert_eq!(ids(&history), expected);
+        assert_eq!(promote_draw(&mut history, 2, 4, target, |_, _| panic!("already protected")), (0, 0));
     }
 
     #[test]

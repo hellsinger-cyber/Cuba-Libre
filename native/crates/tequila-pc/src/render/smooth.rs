@@ -26,6 +26,37 @@ fn water_pressure(last: &AtomicU64, frame: u64, tight: bool) -> bool {
     frame.checked_sub(last.load(Relaxed)).is_some_and(|gap| gap <= 1)
 }
 
+// Only damp repeated pressure around the existing 256 MiB boundary. Sample
+// once per frame in card::look, never per dispatch. No extra DXGI query.
+// 0 = settled, 1..=9 = a single event and up to eight clear frames,
+// 10..=13 = renewed pressure, then one to three clear frames.
+static RECOVERY: AtomicU8 = AtomicU8::new(0);
+static HELD_PASSES: AtomicU64 = AtomicU64::new(0);
+
+fn next_recovery(old: u8, tight: bool, free: Option<u64>) -> u8 {
+    if tight {
+        return if old == 0 || old == 1 { 1 } else { 10 };
+    }
+    // A missing reading cannot leave recovery latched indefinitely.
+    // The existing water_pressure gate still handles the first clear frame.
+    if free.is_none_or(|n| n >= (384 << 20)) { return 0; }
+    match old {
+        1..=8 | 10..=12 => old + 1,
+        9 | 13 => 0,
+        _ => 0,
+    }
+}
+
+pub(super) fn water_frame(tight: bool, free: Option<u64>) {
+    static ENABLE: OnceLock<bool> = OnceLock::new();
+    if !*ENABLE.get_or_init(|| super::dlss_inputs::says("CUBA_V391_WATER")) { return; }
+    RECOVERY.store(next_recovery(RECOVERY.load(Relaxed), tight, free), Relaxed);
+}
+
+pub(super) fn held_water_passes() -> u64 {
+    HELD_PASSES.load(Relaxed)
+}
+
 /// Called by pc-ahead after publishing its queue. Existing draw-time gates
 /// remain in charge of actually applying the filter and allocating history.
 pub(super) fn warm_water(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
@@ -49,7 +80,12 @@ impl Recorder {
         static WARNED: AtomicU8 = AtomicU8::new(0);
         let enabled = *ENABLED.get_or_init(|| std::env::var("TEQUILA_R4_WATER").as_deref() != Ok("0"));
         let now = self.shared().space.frames();
-        let state = route(enabled, raw_shadows::rr_active(now), water_pressure(&LAST_TIGHT, now, card::tight()));
+        let pressure = water_pressure(&LAST_TIGHT, now, card::tight());
+        let recovering = RECOVERY.load(Relaxed) >= 10;
+        let state = route(enabled, raw_shadows::rr_active(now), pressure || recovering);
+        if state == 3 && !pressure && recovering {
+            HELD_PASSES.fetch_add(1, Relaxed);
+        }
         if state != 0 {
             if LAST.swap(state, Relaxed) != state {
                 water::invalidate();
