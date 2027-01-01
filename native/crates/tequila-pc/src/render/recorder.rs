@@ -50,6 +50,7 @@ use super::targets::Targets;
 use super::textures::{COMPUTE, Shape, Tex, Textures};
 use super::waits::{self, Wait};
 use super::work;
+use super::vipt;
 use super::views::{BLOCK, Blocks, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -299,12 +300,22 @@ counts! {
     draw_slice_checks,
     draw_slice_hits,
     draw_slice_slots,
+    inner_hits,
+    inner_slots,
+    alias_rebinds_saved,
     draw_table_empty,
     draw_target_walks_saved,
     scissor_reused,
     stencil_saved,
     draw_copy_batches,
     draw_copy_calls_saved,
+    dispatch_copy_batches,
+    dispatch_copy_calls_saved,
+    async_copy_batches,
+    async_copy_saved,
+    dispatch_mask_tables,
+    dispatch_mask_words,
+    dispatch_table_retained,
     mask_tables,
     mask_words,
     window_light_waits,
@@ -552,6 +563,7 @@ impl Renderer {
         self.views.frame();
         self.rays.frame();
         self.views.light_frame(&self.rays);
+        vipt::frame(self);
     }
 
     pub(crate) fn line(&self) -> String {
@@ -618,7 +630,15 @@ impl Renderer {
             n(&c.colour_checks), n(&c.colour_skipped),
             n(&c.draw_table_empty), n(&c.draw_table_retained), n(&c.draw_target_walks_saved),
             n(&c.draw_slice_checks), n(&c.draw_slice_hits), n(&c.draw_slice_slots), n(&c.mask_tables), n(&c.mask_words), n(&c.extra_hits), n(&c.extra_bytes), super::smooth::held_water_passes(),
-        ) + &self.shelf.line()
+        ) + &format!(" ; v43_slices={} v43_inner_hits={} v43_inner_slots={} v43_root_saved={}",
+            u8::from(super::dlss_inputs::says("CUBA_V43_DRAW") && super::dlss_inputs::says("CUBA_V29_DRAW")),
+            n(&c.inner_hits), n(&c.inner_slots), n(&c.alias_rebinds_saved))
+            + &format!(" ; v45_draw={} v45_dispatch_batches={} v45_dispatch_copy_calls_saved={} v45_dispatch_mask_tables={} v45_dispatch_mask_words={} v45_dispatch_retained={}",
+                u8::from(super::dlss_inputs::says("CUBA_V45_DRAW")),
+                n(&c.dispatch_copy_batches), n(&c.dispatch_copy_calls_saved), n(&c.dispatch_mask_tables),
+                n(&c.dispatch_mask_words), n(&c.dispatch_table_retained))
+            + &format!(" ; v46_async_copy_batches={} v46_async_copy_calls_saved={}",
+                n(&c.async_copy_batches), n(&c.async_copy_saved)) + &self.shelf.line() + &vipt::line()
     }
 }
 
@@ -734,7 +754,7 @@ struct Table {
 }
 
 impl Table {
-    /// An absent graphics slot must forget *every* cached argument, including ready views.
+    /// An absent slot must forget *every* cached argument, including ready views.
     /// Keep only bounded CPU vector capacity, never descriptors, lifetimes or GPU data.
     #[inline]
     fn clear_draw_slot(&mut self) -> bool {
@@ -756,6 +776,19 @@ impl Table {
         self.words.clear();
         self.cells.capacity() > 0 || self.words.capacity() > 0
     }
+}
+
+// Only extend CPU descriptor preparation on direct lists. Keep the older
+// per-operation switches authoritative, including for the new path.
+#[inline]
+fn prepare_bindings(n: usize, draw_enabled: bool, dispatch_enabled: bool) -> bool {
+    draw_enabled && (n == 0 || (n == 1 && dispatch_enabled))
+}
+
+// A CPU descriptor copy can be batched independently of how the GPU
+// executes the commands. Keep the existing opt-outs authoritative.
+fn async_copy_enabled(compute_queue: bool, draws: bool, dispatches: bool, enabled: bool) -> bool {
+    compute_queue && draws && dispatches && enabled
 }
 
 /// A small two-way cache of immutable, frame-local upload offsets. The shader receives
@@ -1084,11 +1117,94 @@ impl DrawSlices {
         }
         None
     }
+
+    // Same immutable, list-local SRV copies as find(). Prefer an exact
+    // alias already bound at this parameter. Otherwise keep the old choice,
+    // or search inside the four short rows on a prefix/suffix miss only.
+    // No GPU addresses are dereferenced and no descriptor range grows.
+    #[inline]
+    fn refine(&self, from: &[u32], old: Option<u32>, bound: Option<u64>, gpu: impl Fn(u32) -> u64) -> Option<u32> {
+        if !(2..16).contains(&from.len()) || old.is_some() && (bound.is_none() || old.map(&gpu) == bound) {
+            return old;
+        }
+        let mut result = old;
+        for &(first, len, ref data) in &self.rows {
+            if len <= from.len() { continue; }
+            let last = len - from.len();
+            if let Some(handle) = bound
+                && (gpu(first)..=gpu(first + last as u32)).contains(&handle)
+            {
+                for offset in 0..=last {
+                    let at = first + offset as u32;
+                    if gpu(at) == handle && data[offset..offset + from.len()] == *from {
+                        return Some(at);
+                    }
+                }
+            }
+            if result.is_none() && last > 1
+                && let Some(i) = data[1..len - 1].windows(from.len()).position(|slice| slice == from)
+            {
+                result = Some(first + i as u32 + 1);
+                if bound.is_none() { break; }
+            }
+        }
+        result
+    }
 }
 
 #[cfg(test)]
 mod draw_slice_tests {
     use super::{DrawSlices, NULL};
+
+    #[test]
+    fn v43_interior_reuse_requires_the_entire_immutable_subrange() {
+        let mut saved = DrawSlices::default();
+        let mut views = [0; 9];
+        views[8] = 4;
+        let targets = Some((views, 6));
+        let gpu = |n: u32| 0x10000 + u64::from(n) * 32;
+        let row = [9, 14, NULL, 77, 12, 4, 17, 7, 9, 51, 81, 102, 41, 90, 8, 92];
+        saved.remember(&row, 810_000);
+        for len in 2..16 {
+            for start in 0..=row.len() - len {
+                let part = &row[start..start + len];
+                assert!(DrawSlices::eligible(part, &targets));
+                let original = saved.find(part);
+                assert_eq!(original.is_some(), start == 0 || start + len == row.len());
+                assert_eq!(saved.refine(part, original, None, gpu), Some(810_000 + start as u32));
+                let mut other = part.to_vec();
+                other[len / 2] = 1234;
+                assert_eq!(saved.refine(&other, None, Some(gpu(810_000 + start as u32)), gpu), None);
+            }
+        }
+        assert!(!DrawSlices::eligible(&[9, NULL + 1], &targets));
+        saved.clear();
+        assert_eq!(saved.refine(&row[1..3], None, Some(gpu(810_001)), gpu), None);
+    }
+
+    #[test]
+    fn v43_equivalent_root_alias_must_be_valid_aligned_and_in_this_list() {
+        let mut saved = DrawSlices::default();
+        let gpu = |n: u32| 0x10000 + u64::from(n) * 32;
+        saved.remember(&[31, 90, 72, 81], 812_000);
+        saved.remember(&[42, 31, 90, 43], 812_004);
+        let part = &[31, 90];
+        let old = saved.find(part);
+        assert_eq!(old, Some(812_000));
+        for bound in [None, Some(gpu(812_004)), Some(gpu(812_005) + 1), Some(gpu(812_007))] {
+            assert_eq!(saved.refine(part, old, bound, gpu), old);
+        }
+        let mut set = super::Set::default();
+        assert!(set.update(2, gpu(812_005)));
+        let new = saved.refine(part, old, Some(set.values[2]), gpu).unwrap();
+        assert_eq!(new, 812_005);
+        assert!(!set.update(2, gpu(new)));
+        set.anew(1);
+        assert_eq!(set.valid, 0);
+        assert!(set.update(2, gpu(new)));
+        saved.clear();
+        assert_eq!(saved.refine(part, saved.find(part), Some(gpu(new)), gpu), None);
+    }
 
     #[test]
     fn v29_srv_slices_compare_all_slots_and_keep_offsets() {
@@ -1141,6 +1257,7 @@ pub(crate) struct Recorder {
     /// Something was recorded that is worth running.
     worked: bool,
     pub(crate) tracker: Tracker,
+    vipt: paths::Segment,
     tally: Tally,
     /// Graphics, compute.
     sets: [Set; 2],
@@ -1156,11 +1273,14 @@ pub(crate) struct Recorder {
     stamps: u64,
     fixed: Fixed,
     draw_setup: bool,
+    dispatch_setup: bool,
+    async_copy: bool,
     trim_stencil: bool,
     colour_reuse: bool,
     draw_reuse: bool,
     draw_masks: bool,
     slice_reuse: bool,
+    refine_slices: bool,
     draw_slices: DrawSlices,
     vertices: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     state: usize,
@@ -1222,6 +1342,9 @@ fn peek<T: Copy>(place: usize) -> T {
     unsafe { get(place) }
 }
 
+#[path = "vipt/record.rs"]
+mod paths;
+
 #[path = "transfer.rs"]
 mod transfer;
 use transfer::{Asking, Queries, Uploads};
@@ -1238,6 +1361,10 @@ mod keep_draws;
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
     pub(crate) fn new(r: Arc<Renderer>, ctx: usize, compute_queue: bool, inbox: Arc<Inbox>) -> Result<Recorder, String> {
+        let draws = super::dlss_inputs::says("CUBA_V26_DRAW_SETUP");
+        let dispatches = super::dlss_inputs::says("CUBA_V45_DRAW");
+        let async_copy = async_copy_enabled(compute_queue, draws, dispatches,
+            compute_queue && super::dlss_inputs::says("CUBA_V46_ASYNC_COPY"));
         Ok(Recorder {
             targets: Targets::new(&r.device)?,
             r,
@@ -1252,6 +1379,7 @@ impl Recorder {
             barrier_scratch: Vec::new(),
             worked: false,
             tracker: Tracker::default(),
+            vipt: paths::Segment::default(),
             tally: Tally::default(),
             sets: Default::default(),
             tables: Default::default(),
@@ -1263,12 +1391,15 @@ impl Recorder {
             upload_hints: UploadHints::default(),
             stamps: 0,
             fixed: Fixed::default(),
-            draw_setup: !compute_queue && super::dlss_inputs::says("CUBA_V26_DRAW_SETUP"),
+            draw_setup: !compute_queue && draws,
+            dispatch_setup: !compute_queue && dispatches,
+            async_copy,
             trim_stencil: !compute_queue && super::dlss_inputs::says("CUBA_V37_STENCIL"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
             draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
             draw_masks: !compute_queue && super::dlss_inputs::says("CUBA_V38_DRAW"),
             slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
+            refine_slices: !compute_queue && super::dlss_inputs::says("CUBA_V43_DRAW"),
             draw_slices: DrawSlices::default(),
             vertices: Vec::new(),
             state: 0,
@@ -1716,6 +1847,7 @@ impl Recorder {
     pub(crate) fn segment(&mut self) {
         self.end();
         self.tracker.segment();
+        self.vipt = paths::Segment::default();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
         self.program = None;
@@ -1873,6 +2005,9 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
+            if vipt::open() {
+                self.vipt_lamps(work);
+            }
             if !self.arguments(&list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
@@ -2031,6 +2166,16 @@ impl Recorder {
             {
                 clock.compact_dispatch(open, compute_hash);
             }
+            let ours = if vipt::open() { self.vipt_before(pipe) } else { paths::Behind::Nothing };
+            if ours == paths::Behind::LeftOut {
+                // Only a completed VIPT gather for this frame may replace these passes.
+                r.counts.left_out.fetch_add(1, Relaxed);
+                self.write_down(pipe, "REPLACED (VIPT)", None, None, None);
+                if rr::on() {
+                    self.tell_of_rays(pipe);
+                }
+                return;
+            }
             let mut parts = parts::of(&made.plan, compute_hash, indirect.is_none().then_some(groups[0]));
             let (mut cut, mut pairs) = (None, 0);
             if (parts > 1 || made.paired)
@@ -2113,8 +2258,11 @@ impl Recorder {
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
             }
-            if raw::goes() {
+            if raw::goes() && !self.vipt_mirrors() {
                 self.follow_raw(pipe, indirect);
+            }
+            if ours != paths::Behind::Nothing {
+                self.vipt_behind(pipe, ours);
             }
             self.private_water(pipe);
         }
@@ -2749,9 +2897,14 @@ impl Recorder {
     /// Brings table `i` of a pipe up to date: a ready one of the engine's, or the entries of what is bound to the engine's slots now.
     unsafe fn table(&mut self, pipe: Pipe, n: usize, i: usize, roots: &Roots) {
         let Some(layout) = roots.layout(i) else {
-            if n == 0 && self.draw_reuse {
-                self.tally.draw_table_empty += 1;
-                self.tally.draw_table_retained += u64::from(self.tables[n][i].clear_draw_slot());
+            if prepare_bindings(n, self.draw_reuse, self.dispatch_setup) {
+                let retained = u64::from(self.tables[n][i].clear_draw_slot());
+                if n == 0 {
+                    self.tally.draw_table_empty += 1;
+                    self.tally.draw_table_retained += retained;
+                } else {
+                    self.tally.dispatch_table_retained += retained;
+                }
             } else {
                 self.tables[n][i] = Table { dirty: true, run: NONE, ..Default::default() };
             }
@@ -3153,10 +3306,15 @@ impl Recorder {
                 self.tables[n][i].cells.len() as u32
             };
             // (Looked up first: a view made on the way takes room of the ring, not of the words.)
-            let masks = if n == 0 && self.draw_masks && copies.is_empty() {
+            // Same sorted, slot-local membership for graphics-queue dispatches.
+            // bring(), overlap checks and substitutions above still run first.
+            let masks = if prepare_bindings(n, self.draw_masks, self.dispatch_setup) && copies.is_empty() {
                 WordMasks::for_table(count, numbers, halves)
             } else { None };
-            if masks.is_some() {
+            if masks.is_some() && n == 1 {
+                self.tally.dispatch_mask_tables += 1;
+                self.tally.dispatch_mask_words += u64::from(count);
+            } else if masks.is_some() {
                 self.tally.mask_tables += 1;
                 self.tally.mask_words += u64::from(count);
             }
@@ -3491,7 +3649,21 @@ impl Recorder {
                 && r.views.went() == self.went;
             if slices {
                 self.tally.draw_slice_checks += 1;
-                if let Some(first) = self.draw_slices.find(from) {
+                let old = self.draw_slices.find(from);
+                let selected = if self.refine_slices {
+                    let set = &self.sets[0];
+                    let bound = (set.valid & (1u64 << run.param) != 0).then(|| set.values[run.param as usize]);
+                    self.draw_slices.refine(from, old, bound, |slot| r.views.card(slot).ptr)
+                } else { old };
+                if let Some(first) = selected {
+                    if old.is_none() {
+                        self.tally.inner_hits += 1;
+                        self.tally.inner_slots += from.len() as u64;
+                    } else if old != selected {
+                        // Only a different, already-bound alias can displace an old hit.
+                        // set() compares this handle again before skipping the root call.
+                        self.tally.alias_rebinds_saved += 1;
+                    }
                     self.tally.draw_slice_hits += 1;
                     self.tally.draw_slice_slots += from.len() as u64;
                     self.runs.insert(key, (first, shifts));
@@ -3499,10 +3671,19 @@ impl Recorder {
                 }
             }
             let first = self.ring_slots(run.count);
-            // Only a new graphics table. All texture waits, lookups, shifts
-            // and substitutions above have already completed.
-            let saved = if n == 0 && self.draw_setup { r.views.copy_draw_batch(first, from) } else { 0 };
-            if saved != 0 {
+            // A fresh ring allocation after all waits, substitutions and
+            // resource tracking. On compute lists change only the CPU copy
+            // call. Keep source order, shifts, lifetimes and fences intact.
+            let asynchronous = n == 1 && self.async_copy;
+            let batch = asynchronous || prepare_bindings(n, self.draw_setup, self.dispatch_setup);
+            let saved = if batch { r.views.copy_draw_batch(first, from) } else { 0 };
+            if saved != 0 && asynchronous {
+                self.tally.async_copy_batches += 1;
+                self.tally.async_copy_saved += saved as u64;
+            } else if saved != 0 && n == 1 {
+                self.tally.dispatch_copy_batches += 1;
+                self.tally.dispatch_copy_calls_saved += saved as u64;
+            } else if saved != 0 {
                 self.tally.draw_copy_batches += 1;
                 self.tally.draw_copy_calls_saved += saved as u64;
             } else {
@@ -3535,6 +3716,36 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
         (Rectangles::Itself, Work::Vertices { count, instances, first }) => Some(Work::Vertices { count: 2 * count, instances, first: 2 * first }),
         _ => None,
     }
+}
+
+#[test]
+fn v46_async_copy_respects_queue_and_prior_opt_outs() {
+    for bits in 0u8..16 {
+        let yes = |n: u8| bits & n != 0;
+        assert_eq!(async_copy_enabled(yes(1), yes(2), yes(4), yes(8)), bits == 15);
+    }
+}
+
+#[test]
+fn v45_dispatch_setup_preserves_old_draw_switches_and_drops_stale_cells() {
+    for extended in [false, true] {
+        assert!(prepare_bindings(0, true, extended));
+        assert!(!prepare_bindings(0, false, extended));
+        assert_eq!(prepare_bindings(1, true, extended), extended);
+        assert!(!prepare_bindings(1, false, extended));
+        assert!(!prepare_bindings(2, true, extended));
+    }
+    let mut slot = Table {
+        layout: 16, ready: 256, dirty: false, run: 13, stamp: 1 << 40 | 13,
+        cells: vec![EMPTY; 8], words: vec![(true, 2, 1024)],
+    };
+    assert!(slot.clear_draw_slot());
+    assert!(slot.dirty && slot.cells.is_empty() && slot.words.is_empty());
+    assert_eq!((slot.layout, slot.ready, slot.run, slot.stamp), (0, 0, NONE, 0));
+    assert!(!slot.clear_draw_slot());
+    slot.cells.resize(65, EMPTY);
+    assert!(!slot.clear_draw_slot());
+    assert_eq!((slot.cells.capacity(), slot.words.capacity()), (0, 0));
 }
 
 #[test]

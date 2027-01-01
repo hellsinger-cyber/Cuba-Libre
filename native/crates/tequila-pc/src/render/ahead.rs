@@ -514,6 +514,212 @@ fn promote_draw(
     (i + 1, 1)
 }
 
+// v4.1 1440p: two real on-demand restores cost 24 and 21 ms. These
+// are draw IDs. Check the adapter-specific disk recipe separately. A matching pair of shaders is only
+// a prefilter. Do not warm a different variant, or expand the queue.
+pub(super) const V42_DRAW: [Name; 2] = [
+    0x94134891fe01d537a23c1e6947b204d7,
+    0xd27e66497532b9dd32735c6b17a54076,
+];
+
+pub(super) fn v42_promote(
+    local: &mut [Wanted], prefix: usize, room: usize,
+    draws: [Name; 2], mut disk: impl FnMut(&Pipeline, bool) -> Option<Name>,
+) -> ([usize; 2], usize) {
+    let mut ranks = [0; 2];
+    let mut count = 0;
+    for (slot, (mesh, vertex, pixel, quad)) in [
+        (Some(0x4426f8694d95ad43), None, 0x8ac6dfe16d3fc7cb, true),
+        (None, Some(0xebe1bce99c0003b7), 0x6f3b5fdad5b2e13c, false),
+    ].into_iter().enumerate() {
+        let front = prefix + count;
+        if front >= room.min(local.len()) { break }
+        let Some(offset) = local[front..].iter().position(|(p, q)| {
+            p.compute.is_none() && p.mesh == mesh && p.vertex == vertex && p.pixel == Some(pixel)
+                && *q == quad && name_of(p, quad) == draws[slot] && disk(p, quad).is_some()
+        }) else { continue };
+        let i = front + offset;
+        // An earlier rotation shifts the entries it overtakes one slot right.
+        // Report the rank in the original history, even when both were selected.
+        ranks[slot] = if slot == 1 && ranks[0] > i { i } else { i + 1 };
+        local[front..=i].rotate_right(1);
+        count += 1;
+    }
+    (ranks, count)
+}
+
+// The seven 4.2.1 on-demand restores above 150 ms, longest first. The log
+// prints Made::name (draw state), not the blob key. A mesh/pixel pair is
+// insufficient: the last two entries differ in the quad mask.
+pub(super) const V43_WAITS: [(u64, u64, bool, Name); 7] = [
+    (0xaad489ec3c15475a, 0x25fef3c933c4270d, false, 0xf468cc7149e30a590a060fc4082fc145), // 402 ms
+    (0x4d1b3782375df5b7, 0x44d74bab89876122, false, 0x01b8ffa09c6d8ba6ef0a02d182748c01), // 393 ms
+    (0xc5ecbaebf8b9b9cd, 0xfda00e3ae15deb2c, false, 0x7bf138d6b4e3c1e6b8d233bf142e56eb), // 370 ms
+    (0xe623f331d6ed3c4e, 0xae44b70b22729343, false, 0x1658fa8e6a79756510ddd9a954172e6c), // 345 ms
+    (0xc5525b4ece0c12ff, 0x1e723cc6dd913cc5, false, 0xa1a6923c78102e660ed5538982a9b79a), // 343 ms
+    (0x6a5bd8f04f115293, 0x734238889bec8b4a, true,  0x8283a681bfa5b6a736a0c3f6425b226d), // 157 ms
+    (0x6a5bd8f04f115293, 0x734238889bec8b4a, false, 0xb1dd61d7c41943df2c6eae70173b4a66), // 154 ms
+];
+
+// v4.3.0, 1440p Quality, XeSS 2x. The ten longest waits were new to local
+// draw history. Recent-use ordering remembers these at first but later lists
+// and the existing prewarm priorities can displace them. Keep these exact
+// variants in front of optional restores while they have valid disk recipes.
+// The first stage (mesh, or compute when pixel is None) is a cheap filter.
+// The complete draw name includes the quad bit of the actual local entry.
+pub(super) const V44_WAITS: [(u64, Option<u64>, Name); 15] = [
+    (0x47ebb200c3968320, Some(0x267b5652a7f9d7c7), 0xeee2dd781e4dd92069b860e8b9a6d2d3), // 377 ms
+    (0x430c02579005e7be, Some(0x38115362ff4d0755), 0x01e675c1a46e90f069f222d971d55826), // 376 ms
+    (0x1e5d81bc6d22d9ac, Some(0x11b1da4ffbca172b), 0x3543c8ba949d4d87b9a571238fefeada), // 351 ms
+    (0xa4a0259d6cec13a4, Some(0x4c9855b8c06923b6), 0x078036bcd660de1b55ec4371fdfd83f8), // 200 ms
+    (0x9f93bc046cedba8f, Some(0x9aa43ee5f380725e), 0xcba4e92b9d476fd2082298a005dcfe22), // 167 ms
+    (0x84878bb3774fc488, Some(0xdabc99309d9350db), 0xbc8aa8757e992ba918aa1911245e4cb5), // 146 ms
+    (0x1921f28ef78e3a4b, Some(0xb96c5e91293dae68), 0xe6a661f3242bfbb43412da9994216528), // 140 ms
+    (0x66a8e9be73e9b15a, Some(0x15af7ff048633380), 0x8fedc7f6799e46ee316daa7e3a09ac4e), // 117 ms
+    (0xacb6c23d09b83ef4, Some(0xa9bab77a572cb777), 0xa4860f9f2c267c5a2e9bde5a268add65), // 113 ms
+    (0xffdf2d21168ee7f3, Some(0x1073555ba1e6db56), 0x4f32e99d074eb6f67bb59144b3c72365), // 104 ms
+    (0x5cd572aad08f2dcc, Some(0xddaef4c4152584ef), 0x3626d81bdc7682033e7bfff78ecae8ae), // 32 ms
+    (0x9bae60eb37b623dd, Some(0xb4a9418db38ef5ee), 0xc35ce5cb926a76586558f1fdb7aadebe), // 24 ms
+    (0x81fae919505cf70a, Some(0x07f1c16df26bed93), 0xe2592c659717bd732fbbc4ff997b2cac), // 24 ms
+    (0xb0c25c474da417b3, Some(0x9a3acc60433be38a), 0xd8ce734360a3bf708656a0026b1e234b), // 22 ms
+    (0x595f2141e585c320, None, 0xd6517726749f5105ee2f2b4e0b57b9ad), // 21 ms
+];
+
+// HF2 1440p Quality, 2027-01-01. These waited >30 ms on first use
+// even though a disk blob existed. Four were absent from the previous
+// play history. These are draw identities, never keys for driver blobs.
+pub(super) const HF3_WAITS: [(u64, Option<u64>, Name); 10] = [
+    (0x4f6cacd2d193c747, Some(0x08bfc47b68a5c08c), 0x6197cddc4f41bdbd617dc7d51ceffcef), // 1171 ms
+    (0x4237c4c1d032ca4c, Some(0x3606017b8c0f75a3), 0x00c6f7984618fd34825d7ea809b8f937), // 932 ms
+    (0x212223f6706294f8, Some(0x07d0c21b7a7b7664), 0x6fa8e56d46298e6122010598965de301), // 463 ms
+    (0xc6323aa4dfcc36f9, Some(0x71ba7ab7daa6c600), 0x152c9b7c38699a9b317aeb84879b54c9), // 182 ms
+    (0x41d9434155880e8a, None, 0x12d073eb479b1911b121267a039961a9), // 120 ms
+    (0x9ac4b1d124bf5473, None, 0x311fe558da9caae0263149a4752d33fa), // 88 ms
+    (0x26fbf87d883e1381, None, 0xb2fd13b210e7f7c93889ab9f0817176c), // 41 ms
+    (0x4b4661fd9113cd4a, None, 0xe3decd876ffac927736d5605a7cbbeca), // 38 ms
+    (0x50949ebfee9eb51d, None, 0x8a94393189c0bf5d262ad16ddc258543), // 32 ms
+    (0x825e3b3e54c8d3b4, Some(0x21f3f82f40c85bad), 0x80b1c07d28b1312026e86233c3c23059), // 31 ms
+];
+
+// Reuse the existing catalog only for exact, non-quad states missing
+// from local history. Resolve the real cache key on this adapter. No
+// new preparation list, touches to Drawn, or additional worker budget.
+pub(super) fn hf3_restore<'a, const N: usize>(
+    local: &mut Vec<Wanted>, prefix: usize, room: usize,
+    catalog: impl IntoIterator<Item = &'a Pipeline>, targets: &[(u64, Option<u64>, Name); N],
+    mut disk: impl FnMut(&Pipeline, bool) -> Option<Name>,
+) -> ([usize; N], usize, usize) {
+    let mut ranks = [0; N];
+    if prefix >= room || prefix > local.len() || N == 0 { return (ranks, 0, 0); }
+    let slot = |p: &Pipeline| {
+        if p.vertex.is_some() { return None }
+        let stage = match (p.mesh, p.compute, p.pixel) {
+            (Some(m), None, Some(_)) => m,
+            (None, Some(c), None) => c,
+            _ => return None,
+        };
+        targets.iter().position(|&(s, pixel, draw)| s == stage && pixel == p.pixel && name_of(p, false) == draw)
+    };
+    let mut existing = [None; N];
+    for (i, (p, quad)) in local.iter().enumerate() {
+        if !*quad && let Some(n) = slot(p) {
+            existing[n].get_or_insert(i);
+        }
+    }
+    let mut missing = existing.iter().filter(|v| v.is_none()).count();
+    let mut fallback = [None; N];
+    if missing != 0 {
+        for p in catalog {
+            if let Some(n) = slot(p) && existing[n].is_none() && fallback[n].is_none() {
+                fallback[n] = Some(p);
+                missing -= 1;
+                if missing == 0 { break }
+            }
+        }
+    }
+    let original = local.len();
+    let mut positions = [0; N];
+    let mut count = 0;
+    for n in 0..N {
+        if count == room - prefix { break }
+        let at = if let Some(i) = existing[n] {
+            if i < prefix || disk(&local[i].0, false).is_none() { continue }
+            ranks[n] = i + 1;
+            i
+        } else if let Some(p) = fallback[n] {
+            if disk(p, false).is_none() { continue }
+            local.push((p.clone(), false));
+            local.len() - 1
+        } else { continue };
+        positions[count] = at;
+        count += 1;
+    }
+    move_to_prefix(local, prefix, &mut positions[..count]);
+    (ranks, count, local.len() - original)
+}
+
+pub(super) fn v44_promote<const N: usize>(
+    local: &mut [Wanted], prefix: usize, room: usize, targets: &[(u64, Option<u64>, Name); N],
+    disk: impl FnMut(&Pipeline, bool) -> Option<Name>,
+) -> ([usize; N], usize) {
+    promote_cached(local, prefix, room, targets, disk, |p, quad, &(stage, pixel, draw)| {
+        let matches = match pixel {
+            Some(ps) => p.mesh == Some(stage) && p.compute.is_none() && p.pixel == Some(ps),
+            None => !quad && p.compute == Some(stage) && p.mesh.is_none() && p.pixel.is_none(),
+        };
+        matches && p.vertex.is_none() && name_of(p, quad) == draw
+    })
+}
+
+/// Reorder existing local history only. Look up at most one disk recipe per
+/// exact draw, using this adapter's pack and root signature. Never submit work
+/// here. Ranks are one-based before promotion, zero for ineligible entries.
+pub(super) fn v43_promote<const N: usize>(
+    local: &mut [Wanted], prefix: usize, room: usize, targets: &[(u64, u64, bool, Name); N],
+    disk: impl FnMut(&Pipeline, bool) -> Option<Name>,
+) -> ([usize; N], usize) {
+    promote_cached(local, prefix, room, targets, disk, |p, q, &(mesh, pixel, quad, draw)| {
+        q == quad && p.mesh == Some(mesh) && p.pixel == Some(pixel) && p.compute.is_none()
+            && p.vertex.is_none() && name_of(p, quad) == draw
+    })
+}
+
+fn promote_cached<T, const N: usize>(
+    local: &mut [Wanted], prefix: usize, room: usize, targets: &[T; N],
+    mut disk: impl FnMut(&Pipeline, bool) -> Option<Name>,
+    matches: impl Fn(&Pipeline, bool, &T) -> bool,
+) -> ([usize; N], usize) {
+    let mut ranks = [0; N];
+    let capacity = room.min(local.len()).saturating_sub(prefix);
+    if capacity == 0 { return (ranks, 0) }
+    let mut positions = [0; N];
+    let mut count = 0;
+    for (slot, target) in targets.iter().enumerate() {
+        let Some(offset) = local[prefix..].iter().position(|(p, q)| matches(p, *q, target)) else { continue };
+        let at = prefix + offset;
+        if positions[..count].contains(&at) || disk(&local[at].0, local[at].1).is_none() { continue }
+        ranks[slot] = at + 1;
+        positions[count] = at;
+        count += 1;
+        if count == capacity { break }
+    }
+    move_to_prefix(local, prefix, &mut positions[..count]);
+    (ranks, count)
+}
+
+fn move_to_prefix(local: &mut [Wanted], prefix: usize, positions: &mut [usize]) {
+    let count = positions.len();
+    // Preserve all other descriptions in their previous order, including
+    // displaced tail entries that the existing memory-limited plan may admit.
+    for i in 0..count {
+        let at = positions[i];
+        local[prefix + i..=at].rotate_right(1);
+        for next in &mut positions[i + 1..count] {
+            if *next < at { *next += 1 }
+        }
+    }
+}
+
 /// The ordered local history is unique. The old frequent tail substituted up
 /// to eight locals, so include those displaced entries before the overflow.
 /// Never broaden the OFTEN list or change the history passed to preparation.
@@ -837,6 +1043,149 @@ mod tests {
             assert_eq!(v37_promote(&mut history, prefix, room, |_, _| panic!("unmatched state")), (0, 0));
             assert_eq!(ids(&history), original);
         }
+    }
+
+    #[test]
+    fn hf3_catalog_needs_exact_state_and_current_disk_recipe() {
+        let cs = Pipeline::compute(9, 0);
+        let mut mesh = of(&pair(1, 2));
+        mesh.vertex = None;
+        mesh.mesh = Some(3);
+        let mut other = mesh.clone();
+        other.form ^= 1;
+        let targets = [(3, Some(2), name_of(&mesh, false)), (9, None, name_of(&cs, false))];
+        let mut h = vec![(other.clone(), false), (mesh.clone(), true)];
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let original = ids(&h);
+        assert_eq!(hf3_restore(&mut h, 0, 3, [&other], &targets, |_, _| panic!()), ([0, 0], 0, 0));
+        assert_eq!(hf3_restore(&mut h, 0, 3, [&cs, &mesh], &targets, |_, _| None), ([0, 0], 0, 0));
+        assert_eq!(ids(&h), original);
+        let mut checked = 0;
+        let result = hf3_restore(&mut h, 1, 2, [&cs, &mesh, &mesh], &targets, |_, q| {
+            assert!(!q); checked += 1; Some(4)
+        });
+        assert_eq!(checked, 1);
+        assert_eq!(result, ([0, 0], 1, 1));
+        assert_eq!(ids(&h), [original[0], targets[0].2, original[1]]);
+        assert_eq!(hf3_restore(&mut h, 2, 2, [&cs], &targets, |_, _| panic!()), ([0, 0], 0, 0));
+    }
+
+    #[test]
+    fn hf3_protects_prior_slots_and_limits_catalog_to_absent_draws() {
+        let mut history: Vec<_> = (0..5).map(|i| (Pipeline::compute(i, 0), false)).collect();
+        let wanted = |n| (n, None, name_of(&Pipeline::compute(n, 0), false));
+        let targets = [wanted(0), wanted(4), wanted(1), wanted(6)];
+        let missing = Pipeline::compute(6, 0);
+        let mut seen = Vec::new();
+        let r = hf3_restore(&mut history, 1, 4, [&missing, &missing], &targets, |p,_| {
+            seen.push(p.compute.unwrap()); Some(1)
+        });
+        assert_eq!(r, ([0, 5, 2, 0], 3, 1));
+        assert_eq!(seen, [4, 1, 6]);
+        assert_eq!(history.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>(), [0,4,1,6,2,3]);
+        let never = std::iter::from_fn(|| -> Option<&Pipeline> { panic!("catalog in spite of local hit") });
+        assert_eq!(hf3_restore(&mut history, 4, 6, never, &targets, |_, _| panic!()), ([0;4], 0, 0));
+        assert!(HF3_WAITS.iter().enumerate().all(|(i, t)| HF3_WAITS[..i].iter().all(|prev| prev.2 != t.2)));
+    }
+
+    #[test]
+    fn v44_mesh_mask_compute_and_recipe_must_all_match() {
+        let mut mesh = of(&pair(1, 2));
+        mesh.vertex = None;
+        mesh.mesh = Some(3);
+        let cs = Pipeline::compute(3, 0);
+        let targets = [(3, Some(2), name_of(&mesh, true)), (3, None, name_of(&cs, false))];
+        let mut h = vec![(mesh.clone(), false), (cs.clone(), true)];
+        assert_eq!(v44_promote(&mut h, 0, 2, &targets, |_, _| panic!()), ([0, 0], 0));
+        h.extend([(cs, false), (mesh, true)]);
+        assert_eq!(v44_promote(&mut h, 0, 2, &targets, |_, _| None), ([0, 0], 0));
+        assert_eq!(v44_promote(&mut h, 0, 2, &targets, |_, _| Some(1)), ([4, 3], 2));
+        for (i, &(_, _, draw)) in targets.iter().enumerate() {
+            assert_eq!(name_of(&h[i].0, h[i].1), draw);
+        }
+    }
+
+    #[test]
+    fn v44_preserves_prefix_and_reserved_capacity() {
+        let mut h: Vec<_> = (1..=6).map(|id| (Pipeline::compute(id, 0), false)).collect();
+        let target = |i: usize| (h[i].0.compute.unwrap(), None, name_of(&h[i].0, false));
+        let order = [target(0), target(5), target(5), target(2), target(4)];
+        let mut checked = Vec::new();
+        let result = v44_promote(&mut h, 2, 4, &order, |p, _| {
+            checked.push(p.compute.unwrap());
+            Some(1)
+        });
+        assert_eq!(result, ([0, 6, 0, 3, 0], 2));
+        assert_eq!(checked, [6, 3]);
+        assert_eq!(h.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>(), [1, 2, 6, 3, 4, 5]);
+    }
+
+    #[test]
+    fn v43_exact_quad_and_disk_eligibility() {
+        let mut mesh = of(&pair(1, 2));
+        mesh.vertex = None;
+        mesh.mesh = Some(3);
+        let mut history = vec![(Pipeline::compute(9, 0), false), (mesh.clone(), false), (mesh, true)];
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let orig = ids(&history);
+        assert_ne!(orig[1], orig[2]);
+        let wrong = [(3, 2, false, orig[2]), (3, 2, true, orig[1])];
+        assert_eq!(v43_promote(&mut history, 1, 3, &wrong, |_, _| panic!()), ([0, 0], 0));
+        let wanted = [(3, 2, true, orig[2]), (3, 2, false, orig[1])];
+        assert_eq!(v43_promote(&mut history, 1, 3, &wanted, |_, _| None), ([0, 0], 0));
+        assert_eq!(ids(&history), orig);
+        // The disk recipe ID need not equal the logged draw ID.
+        assert_eq!(v43_promote(&mut history, 1, 3, &wanted, |_, q| q.then_some(123)), ([3, 0], 1));
+        assert_eq!(ids(&history), [orig[0], orig[2], orig[1]]);
+    }
+
+    #[test]
+    fn v43_stable_bounded_history_and_no_duplicate_work() {
+        let make = |n| {
+            let mut p = of(&pair(1, 2));
+            p.vertex = None;
+            p.mesh = Some(n);
+            (p, false)
+        };
+        let mut history: Vec<_> = (1..=7).map(make).collect();
+        let id = |i: usize| name_of(&history[i].0, false);
+        let targets = [(1, 2, false, id(0)), (7, 2, false, id(6)), (7, 2, false, id(6)),
+                       (3, 2, false, id(2)), (4, 2, false, id(3))];
+        for (prefix, room) in [(1, 1), (2, 1), (8, 9)] {
+            assert_eq!(v43_promote(&mut history, prefix, room, &targets, |_, _| panic!()), ([0; 5], 0));
+        }
+        let mut probes = Vec::new();
+        let result = v43_promote(&mut history, 1, 3, &targets, |p, _| {
+            probes.push(p.mesh.unwrap());
+            Some(321)
+        });
+        assert_eq!(result, ([0, 7, 0, 3, 0], 2));
+        assert_eq!(probes, [7, 3]);
+        assert_eq!(history.iter().map(|(p, _)| p.mesh.unwrap()).collect::<Vec<_>>(), [1, 7, 3, 2, 4, 5, 6]);
+    }
+
+    #[test]
+    fn v42_only_exact_disk_recipes_with_room() {
+        let mut mesh = of(&pair(1, 0x8ac6dfe16d3fc7cb));
+        mesh.vertex = None;
+        mesh.mesh = Some(0x4426f8694d95ad43);
+        let vert = of(&pair(0xebe1bce99c0003b7, 0x6f3b5fdad5b2e13c));
+        let mut states = vec![(Pipeline::compute(9, 0), false), (mesh.clone(), false),
+                              (vert, false), (mesh, true)];
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let before = ids(&states);
+        let draws = [before[3], before[2]];
+        let disk = |_: &Pipeline, _: bool| Some(123);
+        assert_eq!(v42_promote(&mut states, 1, 1, draws, |_, _| panic!()), ([0, 0], 0));
+        assert_eq!(v42_promote(&mut states, 1, 4, draws, |_, _| None), ([0, 0], 0));
+        assert_eq!(v42_promote(&mut states, 1, 4, V42_DRAW, |_, _| panic!()), ([0, 0], 0));
+        assert_eq!(ids(&states), before);
+        let mut both = states.clone();
+        assert_eq!(v42_promote(&mut both, 1, 4, draws, disk), ([4, 3], 2));
+        assert_eq!(v42_promote(&mut states, 1, 2, draws, disk), ([4, 0], 1));
+        assert_eq!(v42_promote(&mut states, 2, 4, draws, disk), ([0, 4], 1));
+        assert_eq!(ids(&states), vec![before[0], before[3], before[2], before[1]]);
+        assert_eq!(v42_promote(&mut states, 3, 4, draws, |_, _| panic!()), ([0, 0], 0));
     }
 
     #[test]

@@ -1,15 +1,8 @@
 ![Illustration of the Cuba Libre garage by the bay at night](docs/cuba-libre/garage.png)
 
-# Install Cuba Libre v4.1.0 Stability on Windows
+# Install Cuba Libre v4.6.0 Stability HF3 on Windows
 
-> [!IMPORTANT]
-> **Optimized specifically for my desktop**
->
-> I tune Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM, Windows 11 and a 2560×1440 G-SYNC monitor**. My reference profile uses Series S, 1440p DLSS Quality, hardware ray tracing and XeSS frame generation 2×.
->
-> I cannot guarantee the same performance, stability or image quality on another system. Drivers, laptop power limits and available memory all matter.
-
-[Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
+[Back to Cuba Libre](README.md) · [Graphics settings](#3-choose-graphics-settings) · [Fast-Stream Cache](#fast-stream-cache) · [VIPT](#vipt-042) · [Saves and updates](#saves-and-updates) · [Troubleshooting](#troubleshooting)
 
 ## Before you start
 
@@ -20,16 +13,27 @@
 
 ## 1. Extract the Windows release
 
-Download **Cuba-Libre-v4.1.0-Windows-x64.zip** from the release assets. Extract the entire archive to a new writable directory such as C:\Games\Cuba-Libre-v4.1.0. If you have an earlier version, leave it in place and back up your profile before importing any saves. The matching source archive is for developers.
+Download **Cuba-Libre-v4.6.0-hf3-Windows-x64.zip** from the [release assets](https://github.com/hellsinger-cyber/Cuba-Libre/releases/tag/v4.6.0-hf3). The source ZIP is for developers. Compare the download's SHA-256 with the corresponding line in **SHA256SUMS.txt**. In PowerShell from the download folder, run
+
+```powershell
+Get-FileHash -LiteralPath '.\Cuba-Libre-v4.6.0-hf3-Windows-x64.zip' -Algorithm SHA256
+```
+
+Extract the entire archive into a new writable directory on an SSD. Keep the old folder and [back up your saves](#saves-and-updates). Open **Cuba Libre.exe** and check for **Stability HF3**. The app version remains 4.6.0. The archive contains no user profile.
+
+**First launch** checks compatible shader and pipeline caches. Upgrading from an older release can require substantial preparation. Let it finish. Leave old caches intact. A new installation does not automatically inherit another folder's cache or story progress.
+
+**Auto workers** can request six recording workers with five shared compute contexts on an eligible i5-10400F. The fallback keeps the original pool. The settings below describe the developer's reference setup.
 
 ```text
-Cuba-Libre-v4.1.0/
+Cuba-Libre-v4.6.0-hf3/
   Cuba Libre.exe            Open this application
   INSTALL.md
   Play/
     tequila.exe             Native host and preparation tool
     D3D12/                  Microsoft Agility runtime
     native/                 Native runtime and its D3D12 copy
+      DirectStorage/        DirectStorage 1.4 runtime and Microsoft notices
     xess/                   Intel XeSS runtime
     SDL3.dll
 ```
@@ -40,10 +44,14 @@ Cuba-Libre-v4.1.0/
 
 1. Open **Cuba Libre.exe**. The first launch creates a local `Profile` with default controls. It does not import another install.
 2. Click **Choose Folder**. Select the folder that directly contains `game_scarlett_master.exe` and its accompanying game files. Select the enclosing folder. The second check identifies the included runtime.
-3. Run **PC Setup** and resolve any missing files. In **Runtimes**, the three bundled components are Microsoft Agility, SDL3 and Intel XeSS. Use **Recheck** if needed.
-4. If you have existing saves, [check the save instructions](#saves-and-updates) first. Then click **Play**. The first start builds local files and prepares pipelines for this PC. This can take half an hour or more. Leave the progress window open. The separate **Prepare Shaders** button requests a fuller preparation and is optional.
+3. Run **PC Setup** and resolve any missing files. In **Runtimes**, use **Recheck** for Microsoft Agility, SDL3 and Intel XeSS. Fast-Stream checks DirectStorage separately before use.
+4. Click **Play**. The first start builds local files and prepares pipelines for this PC. This can take half an hour or more. Leave the progress window open. The separate **Prepare Shaders** button requests a fuller preparation and is optional.
 
 ![Choose Folder on the first launch, shown with example data](docs/cuba-libre/setup.png)
+
+### Pipeline preparation
+
+Give the first launch time to finish. HF3 moves matching slow pipelines earlier and can submit another batch when the queue drains. **Play Now** still works, but the game may have to finish more work during play. A change of installation path, driver or shader recipe can trigger preparation. Keep your previous cache intact. HF3 uses the same shader recipe and cache format as HF2.
 
 ## 3. Choose graphics settings
 
@@ -55,15 +63,38 @@ The Native engine stays enabled. On Series S, select a specific supported resolu
 
 With Native PC, an RTX card and DLSS selected, Series S offers DLAA at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 and 2560×1440. Choose a specific size instead of Auto.
 
-The reference desktop uses **Series S**, **2560×1440**, hardware RT, DLSS **Quality** (1712×960 internally), **Smooth** lighting, **Fidelity** water, **XeSS 2×** and **0.3** sharpening. At 1080p, DLSS Quality+ remains available. [Compare the modes](README.md#graphics-settings).
+My HF3 reference profile uses **Series S**, **2560×1440**, hardware RT, DLSS **Quality** (1712×960), **Smooth**, **Adaptive** water, **XeSS 2×** and **0.3** sharpening. To test native temporal AA, stop the game and select Upscaler Off. Restart if Ray Reconstruction keeps DLSS active. For an even comparison use the same scene, lighting and weather. Keep DLSS Quality and XeSS 2× for the first drive.
 
-![Example graphics controls with Smooth lighting, Fidelity reflections and XeSS 2×](docs/cuba-libre/quick-settings.png)
+The screenshots in this guide illustrate existing controls. The HF3 launcher also includes the two options below.
 
-*Example settings from the launcher. Availability varies with the hardware and installed runtimes.*
+### Fast-Stream Cache
+
+With the game closed, open **Quick Settings → Fast-Stream Cache**. New profiles start with **Off**. Keep it off for your first drive. To try the optional texture cache, choose **8 GiB** when you have enough free SSD space. This uses disk space, separate from your graphics card’s VRAM. Changing the selection takes effect on the next launch. You can keep the shader, pipeline and existing unpacked texture caches in place.
+
+| Selection | Free space for a new cache |
+| --- | ---: |
+| 8 GiB | 48 GiB |
+| 16 GiB | 56 GiB |
+| 32 GiB | 72 GiB |
+| Full | 230 GiB |
+
+When resuming, existing Fast-Stream data segments count toward the selected size. The launcher reserves 40 GiB of free space. The bounded modes recycle space. **Full** grows as you play, with an estimated size of 190 GiB and no fixed size cap. HF3 has no offline prebuilder. Limited space can suspend writes.
+
+The cache uses the **fast-stream-14** folder under the configured cache directory. It needs both Microsoft DirectStorage 1.4.0 x64 libraries and supported GPU decompression. Detected mods, an uncertain mod state, or an unavailable runtime can send requests back to normal reads. Check the [runtime notes](ATTRIBUTION.md#microsoft-directstorage) before replacing any files.
+
+During loading, **waiting for world** is expected. The renderer waits for 32 consecutive qualifying world frames before reading or filling the store. If loading fails, close the game, choose **Off** and retry. Leave the existing cache in place.
+
+To verify reuse, drive the same route twice. The first drive can populate the cache. Check the Native log for `v46_stream=ready` and a rising `sum_v46_stream_hits` on the second drive. A ready store can still have zero hits. See [diagnostics](BUILD.md#v460-diagnostics).
+
+### VIPT 0.4.2
+
+**Quick Settings → VIPT 0.4.2 (test)** starts **Off**. Leave it off for the RTX 3050 reference run with XeSS 2×. To test path tracing separately, enable hardware RT, use NVIDIA DLSS or DLAA and confirm that Ray Reconstruction is running. Start with **Light**. The other options are **Normal**, **High** and **Max**. They can require more GPU time.
+
+**VIPT split view** appears after you choose a profile. When VIPT is active, compare the ordinary lighting on the left with VIPT on the right. HF3 leaves your Ray Reconstruction preference alone. If the driver, lighting path or current video memory budget cannot support VIPT, the engine can keep its usual lighting. Check the [log instructions](RELEASE-NOTES.md#verify-hf3) before judging the result.
 
 ### Water reflections
 
-Use **Water reflections → Fidelity** in Quick Settings. Close the game before changing this switch. **Original** selects the earlier R5 filter. For a comparison with v1.5.0, use Fidelity in both installations with the same resolution, lighting and frame generation settings.
+Start with **Water reflections → Adaptive** in Quick Settings. Select a mode before launching. Adaptive runs the same filter as Fidelity and can release its buffers under sustained VRAM pressure. Until they return, the engine keeps rendering the original reflections. **Fidelity** retains the v4.3.0 pressure policy. **Original** disables the extra filter, including its history buffers. These settings are independent of Rain Fidelity and car paint.
 
 Choose a canal with reflections of narrow poles, a retaining wall and trees. Pause the camera, pan slowly, then drive past the water. Compare the definition of edges, the visibility of ripples, and any trailing or flickering near the bank. Watch for bright grain when the sun is low. A rippled surface should still distort the reflection.
 
@@ -88,7 +119,7 @@ For this comparison turn Rain Fidelity off. Change one option in **Play → Quic
 1. Choose **Smooth** or **High**, DLSS Ultra Quality, 1920×1080 or 2560×1440, and RCAS with a nonzero strength. Keep the same time of day and weather. Look at a parked car in the sun, then move the camera slowly. Compare **Daylight edges** on and off while **Sun shadow distance (test)** stays off.
 2. With Daylight edges on, compare **Sun shadow distance (test)** separately. Check the shadows of cars, fences and roadside trees at medium distance. Keep it off if edges look harder or shadows change abruptly. This changes only the maximum search width of the two middle cascades where soft shadows are active. An explicit width override wins.
 
-**Daylight edges** defaults to on. It needs the NVIDIA HDR RCAS path and the expected Ultra Quality input dimensions. Native / DLAA, Ray Reconstruction, other scaling modes and Original retain their previous sharpening path. The launcher shows Standby for known incompatible selections. Look for `Daylight edges active` in the session's Native log to confirm actual use. Turning off both controls restores the 1.1.0 behavior at the same lighting preset. Neither control forces higher RT settings.
+**Daylight edges** defaults to on. It needs the NVIDIA HDR RCAS path and matching input dimensions for DLSS Quality, 1080p Quality+ or Ultra Quality. Native / DLAA, Ray Reconstruction, other scaling modes and Original retain their previous sharpening path. The launcher shows Standby for known incompatible selections. Look for `Daylight edges active` in the session's Native log to confirm actual use. Turning off both controls restores the 1.1.0 behavior at the same lighting preset. Neither control forces higher RT settings.
 
 ### Memory and local light controls
 
@@ -107,7 +138,7 @@ A new path can require automatic pipeline preparation. Keep the cache intact. Th
 
 ## Saves and updates
 
-**Keep the old installation.** Close the game and both launchers. Copy each existing `Profile` folder to a separate safe location. If space is limited, copy the entire `7952987A` folder from each profile at a minimum, including the folders beside `saves`. Extract v4.1.0 separately. Choosing the same game folder does not transfer your progress.
+**Keep the old installation.** Close the game and both launchers. Copy each existing `Profile` folder to a separate safe location. If space is limited, copy the entire `7952987A` folder from each profile at a minimum, including the folders beside `saves`. Extract v4.6.0 HF3 separately. Choosing the same game folder does not transfer your progress.
 
 ### Find a missing save first
 

@@ -574,7 +574,26 @@ fn a_long_dispatch_runs_in_parts() {
     d.quiet();
 }
 
+#[test]
+fn v46_async_copy_preserves_bound_descriptors_and_results() {
+    // The existing direct-list fixture exercises both CPU copy routes on
+    // identical GPU inputs. A six-entry bundle includes duplicates and gaps.
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n{FINDS}{READS}")) else {
+        eprintln!("v46 descriptor GPU check skipped: DXC unavailable");
+        return;
+    };
+    if !check_reads("v46_simple", 0, code.clone(), Some(false)) {
+        eprintln!("v46 descriptor GPU check skipped: test device unavailable");
+        return;
+    }
+    assert!(check_reads("v46_batch", 0, code, Some(true)));
+}
+
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
+    check_reads(name, flags, code, None)
+}
+
+fn check_reads(name: &str, flags: u32, code: Vec<u8>, async_copy: Option<bool>) -> bool {
     let data = Data {
         stage: COMPUTE,
         // (Number, title's parameter, source, dword.)
@@ -590,13 +609,22 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         cbvs: vec![[128, u32::from(TABLE_A), 4]],
         raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
         srvs: [(2, 10), (2, 10), (7, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
-        bundle: 2,
+        bundle: if async_copy.is_some() { 6 } else { 2 },
         flags,
         ..Data::default()
     };
     let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
     let Some(mut d) = Desk::new(name, &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return false };
+    if let Some(batched) = async_copy {
+        // Leave the actual command list and queue untouched. Isolate
+        // descriptor-copy policy from every other recorder optimization.
+        d.rec.draw_setup = false;
+        d.rec.dispatch_setup = false;
+        d.rec.async_copy = batched;
+    }
     persistent(&d);
+    let sources = |d: &Desk| [7, 8, 9, 10].map(|s| (d.r.views.va(s), d.r.views.word(s, false), d.r.views.word(s, true)));
+    let before_copy = async_copy.map(|_| sources(&d));
     let floats = |f: [f32; 8]| f.map(f32::to_bits);
     d.write(HIGH + 0x100, &[0, 70, 71, 72, 73]);
     d.write(HIGH + 0x200, &[0, 0, 80, 81, 82]);
@@ -637,6 +665,17 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let mut want = [1234, 12, 72, 52, 200, 211, 222, 80, 42, 9.25f32.to_bits(), 0.5f32.to_bits(), 10.5f32.to_bits(), 80, 0, 1, 71, 81, 9.25f32.to_bits()];
     assert_eq!(d.results(want.len()), want);
     assert_eq!((d.ran.lock().unwrap().tokens.len(), d.count(|c| &c.lists), d.count(|c| &c.dispatches)), (1, 1, 1));
+
+    if let Some(enabled) = async_copy {
+        d.rec.tell();
+        assert_eq!(before_copy, Some(sources(&d)));
+        assert_eq!(d.count(|c| &c.async_copy_batches), u64::from(enabled));
+        // Source slots 9,9,10,7,9,8 require five ordered simple copies.
+        assert_eq!(d.count(|c| &c.async_copy_saved), if enabled { 4 } else { 0 });
+        assert_eq!(d.count(|c| &c.dispatch_copy_batches), 0);
+        d.quiet();
+        return true;
+    }
 
     // The same again: nothing is put together anew but what a new list has to have.
     unsafe {

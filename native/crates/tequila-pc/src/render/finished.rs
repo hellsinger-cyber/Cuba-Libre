@@ -24,6 +24,31 @@ pub(super) struct Finished {
 }
 
 impl Finished {
+    // A nonempty D3DSCache folder can contain only the database header. Treat
+    // this as unconfirmed, not as evidence that any PSO should be discarded.
+    // Tequila RC1's size sanity check is specific to large NVIDIA inventories.
+    // Small inventories may still be in the WAL. Compare only the matching
+    // per-path names, never the size of the shared first-half cache.
+    fn plausible(bytes: u64, names: u64, nvidia: bool) -> bool {
+        bytes > 4096 && names > 0 && (!nvidia || names < 4096 || bytes >= names.saturating_mul(256))
+    }
+
+    /// Read-only, after the compiler closes its files. Never repair, truncate
+    /// or delete a journal while inspecting it, including an older path's.
+    pub(super) fn confirmed(folder: &Path, head: &[u8; HEAD], place: &Place) -> bool {
+        let Ok(mut file) = File::open(folder.join(format!("finished-{}.bin", place.name))) else { return false };
+        let Ok(meta) = file.metadata() else { return false };
+        let mut header = [0; 8 + HEAD + 8];
+        if file.read_exact(&mut header).is_err() || !header.starts_with(TAG) || &header[8..8 + HEAD] != head
+            || header[8 + HEAD..] != place.made.to_le_bytes()
+        {
+            return false;
+        }
+        let payload = meta.len().saturating_sub(header.len() as u64);
+        let nvidia = head[8..12] == super::driver_profile::NVIDIA.to_le_bytes();
+        payload % EACH as u64 == 0 && Self::plausible(place.bytes, payload / EACH as u64, nvidia)
+    }
+
     /// `folder`: where the first halves are kept, `head`: what theirs begin with ([`super::compiled::card`]).
     pub(super) fn open(folder: &Path, head: &[u8; HEAD], place: &Place) -> std::io::Result<Finished> {
         let begins = [&TAG[..], head, &place.made.to_le_bytes()].concat();
@@ -61,6 +86,38 @@ impl Finished {
 mod tests {
     use super::*;
     use crate::render::compiled::tests::folder;
+
+    #[test]
+    fn v421_windows_size_is_only_a_sanity_check() {
+        assert!(!Finished::plausible(4096, 4096, true));
+        assert!(!Finished::plausible(65536, 4096, true));
+        assert!(!Finished::plausible(1 << 20, 0, true));
+        assert!(Finished::plausible(1 << 20, 4096, true));
+        assert!(Finished::plausible(65536, 4095, true));
+        assert!(Finished::plausible(65536, 4096, false));
+    }
+
+    #[test]
+    fn v421_confirming_never_rewrites_a_partial_or_foreign_journal() {
+        let at = folder("v421-finished");
+        std::fs::create_dir_all(&at).unwrap();
+        let place = Place { name: "11".into(), made: 21, bytes: 8192 };
+        let head = [5; HEAD];
+        assert!(!Finished::confirmed(&at, &head, &place));
+        Finished::open(&at, &head, &place).unwrap().add(7);
+        assert!(Finished::confirmed(&at, &head, &place));
+        let path = at.join("finished-11.bin");
+        let original = std::fs::read(&path).unwrap();
+        assert!(!Finished::confirmed(&at, &[6; HEAD], &place));
+        assert!(!Finished::confirmed(&at, &head, &Place { made: 22, ..place.clone() }));
+        assert!(!Finished::confirmed(&at, &head, &Place { bytes: 4096, ..place.clone() }));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let short = &original[..original.len() - 1];
+        std::fs::write(&path, short).unwrap();
+        assert!(!Finished::confirmed(&at, &head, &place));
+        assert_eq!(std::fs::read(&path).unwrap(), short);
+        let _ = std::fs::remove_dir_all(&at);
+    }
 
     #[test]
     fn what_is_finished_is_known_the_next_time_for_the_same_driver_and_place() {

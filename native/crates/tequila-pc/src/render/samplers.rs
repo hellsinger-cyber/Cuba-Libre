@@ -23,10 +23,18 @@ pub(super) type Desc = [u32; 13];
 /// That without anything added, and the engine's second number for the level.
 type Said = [u32; 14];
 
+/// Which ordinary trilinear samplers can be promoted. Existing anisotropy is independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Promote {
+    None,
+    Repeating,
+    All,
+}
+
 pub(super) struct Samplers {
     numbers: Numbers<Said>,
-    /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
-    finer: (u32, bool),
+    /// Minimum anisotropy and the rule for promoting trilinear samplers.
+    finer: (u32, Promote),
     /// What is added to the level they read.
     bias: fn(f32, f32) -> f32,
 }
@@ -57,15 +65,27 @@ impl Samplers {
 
 /// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one; so does Tequila's `LARP_ANISO_16=0`). `LARP_ANISO_ALL=0`:
 /// only samplers already asking for anisotropy. Darner 261a761 (GPL-3.0-or-later).
-fn finer() -> (u32, bool) {
-    static SAID: OnceLock<(u32, bool)> = OnceLock::new();
-    *SAID.get_or_init(|| filtering(|name| std::env::var(name).ok()))
+fn finer() -> (u32, Promote) {
+    static SAID: OnceLock<(u32, Promote)> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        let (texels, promote) = filtering(|name| std::env::var(name).ok());
+        tracing::info!(v42_filter = ?promote, texels, "Cuba Libre 4.2: sampler policy");
+        (texels, promote)
+    })
 }
 
-fn filtering(var: impl Fn(&str) -> Option<String>) -> (u32, bool) {
+fn filtering(var: impl Fn(&str) -> Option<String>) -> (u32, Promote) {
     let own = var("LARP_ANISO_16").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
     let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if own { 0 } else { 16 }, |n| n.min(16));
-    (texels, var("LARP_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
+    // Explicit overrides keep their former meaning, including forcing promotion on.
+    let promote = match var("LARP_ANISO_ALL") {
+        Some(v) if v.trim() == "0" => Promote::None,
+        Some(_) => Promote::All,
+        // Keep v4.1 detail on decals unless the selective A/B test was requested.
+        None if var("CUBA_V42_FILTER").is_some_and(|v| v.trim() == "1") => Promote::Repeating,
+        None => Promote::All,
+    };
+    (texels, promote)
 }
 
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`larp_game::settings::Target::MipBias`]).
@@ -137,11 +157,39 @@ fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     }
 }
 
-/// The picture setting of every game on the PC: surfaces seen at a slant are read with up to `texels` samples, by those that [look][looks].
-fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, all): (u32, bool)) -> D3D12_SAMPLER_DESC {
+/// Addressing is a heuristic for tiled surfaces. A border on either axis wins
+/// over repetition on the other. MIRROR_ONCE does not tile.
+fn repeating(d: &D3D12_SAMPLER_DESC) -> bool {
+    let border = d.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER || d.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    let tiles = |a| a == D3D12_TEXTURE_ADDRESS_MODE_WRAP || a == D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+    if !border && (tiles(d.AddressU) || tiles(d.AddressV)) {
+        return true;
+    }
+
+    // Registration attempts only, including duplicates. Never run on reads or draws.
+    static BORDER: AtomicU32 = AtomicU32::new(0);
+    static NON_TILED: AtomicU32 = AtomicU32::new(0);
+    let counter = if border { &BORDER } else { &NON_TILED };
+    let count = counter.fetch_add(1, Relaxed).wrapping_add(1);
+    if count.is_power_of_two() {
+        tracing::info!(
+            v42_filter_candidates = count, border, address_u = d.AddressU.0, address_v = d.AddressV.0,
+            "Cuba Libre 4.2: selective filter candidate"
+        );
+    }
+    false
+}
+
+/// Surfaces seen at a slant are read with up to `texels` samples, by those that [look][looks].
+fn sharpened(mut d: D3D12_SAMPLER_DESC, (texels, promote): (u32, Promote)) -> D3D12_SAMPLER_DESC {
     let filter = d.Filter.0;
     let (several, two_levels) = (filter & 0x40 != 0, filter & 0x15 == 0x15);
-    if texels >= 2 && looks(&d) && (several || two_levels && all) {
+    if texels < 2 || !looks(&d) {
+        return d;
+    }
+    // Only at sampler registration. Keep the same candidate counts in both runs.
+    let candidate = !several && two_levels && promote != Promote::None;
+    if several || candidate && (repeating(&d) || promote == Promote::All) {
         d.Filter = D3D12_FILTER_ANISOTROPIC;
         d.MaxAnisotropy = d.MaxAnisotropy.max(texels).min(16);
     }
@@ -187,16 +235,82 @@ mod tests {
         };
         let defaults = filtering(|_| None);
         assert_eq!(of([1, 1, 2], 0, 0, defaults), (D3D12_FILTER_ANISOTROPIC, 16));
-        assert_eq!(filtering(|k| (k == "LARP_ANISO_ALL").then(|| "0".into())), (16, false));
-        assert_eq!(filtering(|k| (k == "LARP_ANISO_16").then(|| "off".into())), (0, true));
-        assert_eq!(filtering(|k| (k == "LARP_ANISO").then(|| "0".into())), (0, true));
-        assert_eq!(of([3, 3, 2], 0, 0, (16, false)), (D3D12_FILTER_ANISOTROPIC, 16));
-        assert_eq!(of([3, 3, 2], 0, 0, (0, false)), (D3D12_FILTER_ANISOTROPIC, 1));
-        assert_eq!(of([1, 1, 2], 0, 0, (16, false)), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
-        assert_eq!(of([1, 1, 2], 0, 0, (8, true)), (D3D12_FILTER_ANISOTROPIC, 8));
-        assert_eq!(of([1, 1, 2], 0, 4, (8, true)), (D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, 1));
-        assert_eq!(of([3, 3, 2], 2, 0, (8, true)), (D3D12_FILTER_MAXIMUM_ANISOTROPIC, 1));
-        assert_eq!(of([3, 3, 0], 0, 0, (8, true)), (D3D12_FILTER_ANISOTROPIC, 1), "one level");
+        assert_eq!(filtering(|k| (k == "LARP_ANISO_ALL").then(|| "0".into())), (16, Promote::None));
+        assert_eq!(filtering(|k| (k == "LARP_ANISO_16").then(|| "off".into())), (0, Promote::All));
+        assert_eq!(filtering(|k| (k == "LARP_ANISO").then(|| "0".into())), (0, Promote::All));
+        assert_eq!(of([3, 3, 2], 0, 0, (16, Promote::None)), (D3D12_FILTER_ANISOTROPIC, 16));
+        assert_eq!(of([3, 3, 2], 0, 0, (0, Promote::None)), (D3D12_FILTER_ANISOTROPIC, 1));
+        assert_eq!(of([1, 1, 2], 0, 0, (16, Promote::None)), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));
+        assert_eq!(of([1, 1, 2], 0, 0, (8, Promote::All)), (D3D12_FILTER_ANISOTROPIC, 8));
+        assert_eq!(of([1, 1, 2], 0, 4, (8, Promote::All)), (D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, 1));
+        assert_eq!(of([3, 3, 2], 2, 0, (8, Promote::All)), (D3D12_FILTER_MAXIMUM_ANISOTROPIC, 1));
+        assert_eq!(of([3, 3, 0], 0, 0, (8, Promote::All)), (D3D12_FILTER_ANISOTROPIC, 1), "one level");
+    }
+
+    #[test]
+    fn v42_filter_respects_explicit_overrides() {
+        let policy = |all: Option<&str>, flag: Option<&str>| filtering(|key| match key {
+            "LARP_ANISO_ALL" => all.map(String::from),
+            "CUBA_V42_FILTER" => flag.map(String::from),
+            _ => None,
+        });
+        assert_eq!(policy(None, None), (16, Promote::All));
+        assert_eq!(policy(None, Some(" 1 ")), (16, Promote::Repeating));
+        assert_eq!(policy(None, Some(" 0 ")), (16, Promote::All));
+        assert_eq!(policy(Some("1"), Some("1")), (16, Promote::All));
+        assert_eq!(policy(Some(" 0 "), Some("0")), (16, Promote::None));
+        assert_eq!(policy(Some("0"), Some("1")), (16, Promote::None));
+    }
+
+    #[test]
+    fn v42_only_ordinary_trilinear_non_tiled_or_border_samplers_change() {
+        let mut changed = Vec::new();
+        let mut cases = 0;
+        // D3D12 address values 1..4 are WRAP, MIRROR, CLAMP and BORDER.
+        for u in 1..=4 {
+            for v in 1..=4 {
+                for filter in [0, 0x10, 0x04, 0x14, 0x15, 0x55] {
+                    for reduction in 0..4 {
+                        for levels in [0, 2] {
+                            let mut w = described([1, 1, levels], 0, 0);
+                            (w[6], w[7]) = (u, v);
+                            let mut d = plain(&w);
+                            d.Filter = D3D12_FILTER((reduction << 7) | filter);
+                            let original = sharpened(d, (16, Promote::All));
+                            let selected = sharpened(d, (16, Promote::Repeating));
+                            cases += 1;
+                            assert_eq!(sharpened(d, (0, Promote::Repeating)), d);
+                            if selected != original {
+                                assert_eq!((filter, reduction, levels), (0x15, 0, 2));
+                                assert_eq!(selected, d);
+                                assert_eq!(original.Filter, D3D12_FILTER_ANISOTROPIC);
+                                changed.push((u, v));
+                            }
+                            assert_eq!(moved(selected, -0.5).MipLODBias, moved(original, -0.5).MipLODBias);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 768);
+        assert_eq!(changed, [(1, 4), (2, 4), (3, 3), (3, 4), (4, 1), (4, 2), (4, 3), (4, 4)]);
+    }
+
+    #[test]
+    fn v42_mirror_once_does_not_tile_and_original_anisotropy_survives() {
+        let samplers = Samplers { numbers: Numbers::new(4), finer: (8, Promote::Repeating), bias: |_, _| -0.25 };
+        let mut w = described([1, 1, 2], 0, 0);
+        w[6..9].copy_from_slice(&[5, 3, 1]);
+        let read = |words: &[u32; 27]| samplers.read(&samplers.record(words).unwrap()).unwrap();
+        let d = read(&w);
+        assert_eq!((d.Filter, d.MaxAnisotropy, d.MipLODBias), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, -0.75));
+        w[7] = 2;
+        assert_eq!(read(&w).Filter, D3D12_FILTER_ANISOTROPIC);
+        w[7] = 4;
+        w[1] = 3;
+        w[13] = 16;
+        let d = read(&w);
+        assert_eq!((d.Filter, d.MaxAnisotropy), (D3D12_FILTER_ANISOTROPIC, 16));
     }
 
     #[test]
@@ -211,7 +325,7 @@ mod tests {
 
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: |_, _| 0.0 };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, Promote::None), bias: |_, _| 0.0 };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);

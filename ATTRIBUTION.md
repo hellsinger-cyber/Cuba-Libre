@@ -1,27 +1,51 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v4.1.0 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v4.6.0 Stability HF3 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
 
-## Feature origins
+## v4.6.0 Stability HF3 technical references
 
-This is a guide to selected features in the current release. Some arrived with the original Tequila base. Others were adapted later. The source paths below refer to the matching v4.1.0 source archive. Renderer paths beginning with `render/` and `system/` are relative to `native/crates/tequila-pc/src/`.
+Cuba Libre adapts selected public Native code from [Ememas07/tequila v1.2.0-rc2](https://github.com/Ememas07/tequila/tree/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42) at commit `d0396d1eb9095c14f2454ae4d34975c5cf2e4e42`, under GPL-3.0-or-later. See the [upstream changelog](https://github.com/Ememas07/tequila/blob/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42/CHANGELOG.md) and [upstream attribution](https://github.com/Ememas07/tequila/blob/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42/ATTRIBUTION.md).
 
-| Origin | How this build uses it | Source files |
-| --- | --- | --- |
-| [Tequila 0.7.2](https://github.com/recompdev/tequila/tree/207a096cdfc867c6cf7e9d3525ffe75e02b3a330) via Tequila Private R21 | Native D3D12 and the original launcher. Cuba Libre exposes Series S DLAA, 1080p Quality+, Smooth/High lighting controls and portable profiles. | `launcher/src/main.ts`, `render/dlss.rs` |
-| VODKA and larp-more-better via tequila-smooth | Inherited save discovery and staged replacement. Cuba Libre adds the Native Save Manager workflow and rolling local snapshots before normal Play. | `launcher/src-tauri/src/saves.rs`, `launcher/src/main.ts` |
-| Darner and PengVIn, 7eff0099 | Water reflection gathering and tests. The water filter and rain controls are separate. | `render/smooth.rs`, `native/crates/tequila-pc/shaders/water_gather.hlsl` |
-| Darner, 529881de and 738fa445 | References for bounded texture allocation and reuse. The v4.1.0 check for optional moves into existing free space is local to Cuba Libre. | `render/files_card.rs` |
-| LarpSandwich Native by MochaMishu | WDDM memory signals and Native XeSS integration, with earlier Tequila and MrEikka/jaxe work. | `render/governor.rs`, `render/residency.rs`, `render/xefg.rs` |
-| [Tequila #392](https://github.com/recompdev/tequila/pull/392) and [#570](https://github.com/recompdev/tequila/pull/570) | Selected descriptor checks and repeated reads up to 8 MiB within the existing adaptive RAM budget. | `render/views.rs`, `system/warm.rs` |
-| [Tequila #615](https://github.com/recompdev/tequila/pull/615) | Automatic DLSS Super Resolution exposure uses 0.25. Native DLAA, engine-provided exposure and Ray Reconstruction retain 1.0. | `render/dlss.rs` |
-| [Ememas07/tequila #153](https://github.com/Ememas07/tequila/pull/153) by aa-stdioh | Guarded omission of backing for an unused console builder workspace. The active DXR scratch buffers retain their lifetime. | `render/ray_scratch.rs` |
-| [Ememas07/tequila #87](https://github.com/Ememas07/tequila/pull/87) by freshdyn0, after LarpSandwich | Temporal sampling for hair, foliage and soft shadow edges on matched writes. | `render/long_noise.rs` |
-| DKSuspect, Suspect v3.1.1 | Local light descriptor handling behind an optional RT control. | `render/views.rs` |
-| Beer-XOF via [Tequila v1.1.0](https://github.com/recompdev/tequila/tree/v1.1.0) | Indirect lighting shader. Cuba Libre adds compatibility checks and controls. | `render/pack_r7.rs`, `native/crates/tequila-pc/shaders/programs/34fb51b8a0312e82.compute.hlsl` |
+- **Nerr 7.1** contributed the shared async compute context design. Cuba Libre applies its own eligibility checks and worker policy in `engine/threads.rs` and `engine/beside.rs`.
+- **Sebastiannnnnnnnnnnnnnnn** contributed the sharded view table optimization in [Ememas07/tequila #110](https://github.com/Ememas07/tequila/pull/110). The local `render/views.rs` adaptation retains the existing slot sweep and eviction checks.
+- **thefrizzynero** adapted the SSA shader optimization passes and the fog adjustment from the work of **SavageCore** and **EngineHook**.
+- **Fast-Stream Cache** draws on the RC2 implementation by **thefrizzynero** and the work of **SavageCore/EngineHook** (`d20f72b`) and **Volteone/EngineHook-Revamped** (`8246067`, v0.1.4), GPL-3.0-or-later. Their work informed the GDeflate codec, DirectStorage queue, disk index, eviction and fallback reads. Additional upstream credits include **Gamerviciado**, **Leila**, **VIctory**, **larp** and the **Darner** contributors. HF3 adapts the cache to local launch options, mod checks, storage limits and runtime verification.
+- **[VIPT 0.4.2](https://github.com/noasden/VIPT)** by **noasden** comes through Tequila RC2. The original project states GPL-3.0-only. Tequila [records the authors' permission](https://github.com/Ememas07/tequila/blob/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42/ATTRIBUTION.md#L86) for GPL-3.0-or-later for the code included there. See the [included shader notes](native/crates/tequila-pc/shaders/vipt/README.md), `build_vipt.rs` and `src/render/vipt/` under `native/crates/tequila-pc/`. Cuba Libre adds local budget checks and the `CUBA_VIPT` and `CUBA_VIPT_SPLIT` controls.
+- **[kole07139's input fix](https://github.com/Ememas07/tequila/pull/155)** preserves the keyboard layout across the weapon wheel. More RC2 input changes route scripted camera movement and paired triggers in `native/crates/tequila-input/src/`. **[napfkuchen1's test-camera fix](https://github.com/recompdev/tequila/pull/552)** delays destruction of a released scene camera. HF3 checks the current camera owner before release.
+- **Tequila Native's worker polling code** informed the `LARP_PC_JOBS_OPT2` change in `engine/jobs.rs`. Cuba Libre limits it to the default polling schedule.
+
+Cuba Libre adds compute-queue descriptor batching and per-worker upload layout reuse in `render/recorder.rs`, `render/files_card.rs` and `render/files_tiles.rs`. Paths beginning with `engine/` or `render/` are relative to `native/crates/tequila-pc/src/`.
+
+The Cuba Libre HF2 and HF3 changes cover the Fast-Stream loading guard and file lifetimes, memory-pressure checks, and the startup selection and refill logic in `render/ahead.rs` and `render/start.rs`. The ten priority states were identified from a local HF2 session. The release includes no personal pipeline history.
+
+### Microsoft DirectStorage
+
+The Windows HF3 package uses [Microsoft.Direct3D.DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) for Windows x64. Keep the following files together under `Play/native/DirectStorage/`.
+
+| Files | Source and terms |
+| --- | --- |
+| `dstorage.dll` and `dstoragecore.dll` | Microsoft DirectStorage runtime. See the Microsoft DirectStorage SDK software license terms in `LICENSE.txt`. |
+| `LICENSE-CODE.txt` | Microsoft copyright notice and MIT license for the code it covers. |
+| `distributable_files.txt` | File list from the Microsoft package. |
+| `NOTICES.txt` | Third-party notices and information from the Microsoft package. |
+
+Review the supplied terms before distribution. The Microsoft runtime retains its own terms. For the separate Microsoft Direct3D 12 Agility SDK and other dependencies, see [third-party notices](THIRD-PARTY-NOTICES.md).
+
+## v4.2.1 technical references
+
+This hotfix draws on the [Tequila RC1 public source](https://github.com/Ememas07/tequila/tree/manual-1.2.0-rc2) at revision 27310bc, published by Ememas07 and the Tequila contributors under GPL-3.0-or-later. The tag contains RC1 code. Cuba Libre uses the following references under native/crates/tequila-pc/src/render.
+
+- true_native.rs and upscaler.rs adapt the temporal resolution correction after EngineHook. The explicit local scale override remains in effect.
+- pace.rs and reflex.rs use the EngineHook and Tequila principle of waiting before input, with local safeguards for generated frames, existing clocks and window focus.
+- prepare.rs, finished.rs and driver.rs apply independent Windows and disk checks inspired by Tequila's cache persistence work. Existing local cache formats and the distinction between full and focused preparation are preserved.
+
+## v4.2.0 technical references
+
+- LarpCity v1.4.3, revision 64c1b7de, larp/crates/larp-gpu/src/texheap.rs. The small secondary texture heap inspired a separate, rate-limited D3D12 allocation path in Cuba Libre. Its trigger uses Cuba Libre’s WDDM and queue measurements.
+- [CNF v2 settings documentation](https://git.gtahub.st/recklessfish/cnf-v2), sections on pipeline preparation and anisotropic filtering. The optional sampler choice and the ordering of two locally observed disk recipes use Cuba Libre’s own implementation. No executable, shader, pipeline, or texture file from either fork is distributed here.
 
 ## Rain Fidelity
 

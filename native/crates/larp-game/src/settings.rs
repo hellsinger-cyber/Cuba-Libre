@@ -844,7 +844,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.",
+        about: "Off uses the game's temporal AA at 1:1 on supported outputs unless overridden. Auto or an unavailable provider may fall back to the game's original scale. DLSS, FSR and XeSS use the selected upscaler mode.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,

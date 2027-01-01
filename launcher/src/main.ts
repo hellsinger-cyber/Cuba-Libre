@@ -861,10 +861,38 @@ function scheduleColorSave(): void {
 
 // Only show paths observed in the current game session. A queue can be
 // available while the title submits no work to it.
-const runtime = { told: false, workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false }
-/** Whether the line says any of it. (Those of the native engine do not.) */
+const runtime = { told: false, workers: 0, stream: '', async: 'waiting', direct: false, ahead: false, cpuDetile: false }
+/** Native reports its selected worker pool before it submits the first frame. */
 function observeRuntime(text: string): boolean {
-  if (!/Tequila runtime |on larp-submit-ahead|LARP_(?:REBAR_FAST_PATH|(?:HEAP|OBJECT)_DIRECT)/.test(text)) return false
+  if (text.includes('v46_stream=off')) { runtime.stream = 'off'; return true }
+  if (/v46_stream=(?:read_failure|fallback)|hf2_bypass=1\b/.test(text)) { runtime.stream = 'fallback'; return true }
+  if (text.includes('v46_stream=ready')) { runtime.stream = 'waiting for world'; return true }
+  if (runtime.stream !== 'fallback' && runtime.stream !== 'off') {
+    if (text.includes('v46_stream=world_ready')) { runtime.stream = 'ready'; return true }
+    const frames = text.match(/\bhf2_stable=(\d+)/)
+    if (frames && Number(frames[1]) < 32) { runtime.stream = 'waiting for world'; return true }
+    const hit = text.match(/\bsum_v46_stream_hits=(\d+)/)
+    if (hit && Number(hit[1]) > 0) { runtime.stream = 'hit'; return true }
+  }
+  if (!/Tequila runtime |the compute queue worked |v46_workers=|on larp-submit-ahead|LARP_(?:REBAR_FAST_PATH|(?:HEAP|OBJECT)_DIRECT)/.test(text)) return false
+  // Native GPU timings are emitted separately from the legacy runtime status.
+  // A queue being available or an empty timestamp interval does not establish work.
+  if (text.includes('the compute queue worked ')) {
+    const sample = text.match(/the compute queue worked (\d+(?:\.\d+)?) ms of [\d.]+ in (\d+) lists?\b/)
+    if (!sample || Number(sample[1]) <= 0 || Number(sample[2]) <= 0 || runtime.async.startsWith('off')) return false
+    runtime.told = true
+    runtime.async = 'GPU work observed'
+    return true
+  }
+  const pool = text.match(/\bv46_workers=([5-8])\b/)
+  if (pool) {
+    runtime.told = true
+    runtime.workers = Number(pool[1])
+    if (/\bv46_async_requested=false\b/.test(text)) runtime.async = 'off'
+    else if (/\bv46_force_sync=true\b/.test(text)) runtime.async = 'off (fallback)'
+    else if (/\bv46_lending=true\b/.test(text)) runtime.async = 'shared contexts ready'
+    else if (/\bv46_async_requested=true\b/.test(text)) runtime.async = 'requested'
+  }
   if (text.includes('Tequila runtime ')) runtime.told = true
   const workers = text.match(/Tequila runtime workers=([5-8])\b/)
   if (workers) runtime.workers = Number(workers[1])
@@ -877,7 +905,7 @@ function observeRuntime(text: string): boolean {
 }
 
 function resetLiveMetrics(kind: ProcessKind): void {
-  Object.assign(runtime, { told: false, workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
+  Object.assign(runtime, { told: false, workers: 0, stream: '', async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   nativePreparation = null
   if (kind === 'shaders') {
@@ -1265,6 +1293,14 @@ function formatSliderReadout(
   }
 }
 
+const fastStreamSizes: Record<LaunchOptions['gdeflateCacheMode'], string> = {
+  off: 'Off',
+  '8gb': '8 GiB',
+  '16gb': '16 GiB',
+  '32gb': '32 GiB',
+  full: 'Full (~190 GiB)',
+}
+
 function renderResolutionSelectHtml(id: string): string {
   const current = config.launch.resolution
   return `
@@ -1388,10 +1424,11 @@ function updateHeroLiveReadout(): void {
   const effective = el('telemetry-runtime')
   if (effective) {
     effective.hidden = !runtime.told
-    const asyncState = runtime.workers > 5 ? 'off (worker limit)' : runtime.async
+    // The engine can share contexts. A worker count alone says nothing about queue activity.
     effective.textContent = [
       'Workers ' + (runtime.workers || '…'),
-      'Game async ' + asyncState,
+      'Game async ' + runtime.async,
+      ...(runtime.stream ? ['Fast-Stream ' + runtime.stream] : []),
       ...(runtime.direct ? ['ReBAR writes active'] : []),
       ...(runtime.ahead ? ['Submit ahead active'] : []),
       ...(runtime.cpuDetile ? ['CPU detiling requested'] : []),
@@ -1640,13 +1677,9 @@ function engineProfileSummary() {
   const selected = id === 'auto' ? hardware?.cpuAuto?.values : id === 'custom'
     ? { workers: config.launch.subrenderWorkers, asyncCompute: config.launch.asyncCompute }
     : preset
-  if (!selected) return { label, note: 'Checking CPU settings for the next launch.', conflict: false }
-  const { workers, asyncCompute } = selected
-  const conflict = workers > 5 && asyncCompute
-  const note = conflict
-    ? 'Above 5 workers, async compute turns off. Select Auto or 5 to allow it.'
-    : `Next launch · ${workers || 'Auto'} workers · Async compute ${asyncCompute ? 'on' : 'off'}`
-  return { label, note, conflict }
+  if (!selected) return { label, note: 'Checking CPU settings for the next launch.' }
+  const note = `Next launch · ${describeCpuValues(selected.workers, selected.asyncCompute)}`
+  return { label, note }
 }
 
 function daylightStandby(): string {
@@ -1662,6 +1695,18 @@ function daylightStandby(): string {
   return ''
 }
 
+function quickScaleHint(up: string, mode: string, resolution: string): string {
+  if (up === 'off') return 'Requests 1:1 rendering with the game’s temporal AA. Higher resolutions can cost more GPU time.'
+  if (mode === 'native' && up === 'dlss') return 'Native / DLAA uses the selected resolution on supported hardware.'
+  if (mode === 'quality+' && up === 'dlss' && resolution === '1920x1080') return 'DLSS Quality+ renders at 1360×768 for 1920×1080 output.'
+  if (mode === 'quality' && up === 'dlss') {
+    if (resolution === '2560x1440') return 'DLSS Quality targets 1712×960 and upscales to 2560×1440.'
+    if (resolution === '1920x1080') return 'DLSS Quality targets 1280×720 and upscales to 1920×1080.'
+  }
+  if (up === 'default') return 'Auto chooses an available upscaler. Select Off for the game’s temporal AA.'
+  return 'The upscaler mode controls the internal render resolution.'
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
   const fg = settingValue('frame_generation')
@@ -1675,8 +1720,8 @@ function renderQuickGraphicsInner(): string {
   const nvidia = isNvidiaGpu()
   const rrRequested = settingValue('ray_reconstruction') === 'on' && (up === 'dlss' || up === 'default')
   const wetFilter = config.launch.daylightEdges !== false && !dayReason && !rrRequested
-  const visualSwitch = (key: 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections' | 'finerHair' | 'steadyIndirect', label: string, hint: string, ready: boolean) => {
-    const on = config.launch[key] ?? !['distanceShadows', 'finerHair', 'steadyIndirect'].includes(key)
+  const visualSwitch = (key: 'viptSplit' | 'rainFidelity' | 'daylightEdges' | 'distanceShadows' | 'paintReflections' | 'finerHair' | 'steadyIndirect', label: string, hint: string, ready: boolean) => {
+    const on = config.launch[key] ?? !['viptSplit', 'distanceShadows', 'finerHair', 'steadyIndirect'].includes(key)
     return `
       <div class="quick-item">
         <div class="quick-copy">
@@ -1724,10 +1769,7 @@ function renderQuickGraphicsInner(): string {
       ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         'Upscaler',
-        settingValue('upscaler_mode') === 'quality+' ? 'Quality+ renders at 1360×768 for 1920×1080 output.'
-          : config.launch.console === 'series-s' && up === 'dlss'
-            ? allowsNative() ? 'Native / DLAA renders at the selected resolution.' : 'DLAA requires RTX and a supported size such as 1920×1080.'
-            : 'Draws at a lower resolution and upscales the picture.',
+        quickScaleHint(up, settingValue('upscaler_mode'), config.launch.resolution),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
@@ -1745,24 +1787,48 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         'FPS cap',
-        'Highest frame rate the game runs at.',
+        'Sets a frame rate limit. Leave Auto selected to keep the default timing.',
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
-      <div class="quick-item">
-        <div class="quick-copy">
-          <label class="quick-label" for="quick-water-ab">Water reflections</label>
-          <small class="quick-hint">${rrRequested && config.launch.fidelityWater
-            ? 'The water filter pauses while Ray Reconstruction is active.'
-            : 'Reduces smearing on moving reflections. Can pause under VRAM pressure.'}</small>
-        </div>
-        <div class="quick-pair">
-          <label class="switch">
-            <input id="quick-water-ab" aria-label="Cuba Libre water reflections" type="checkbox" data-option="fidelityWater"${config.launch.fidelityWater ? ' checked' : ''}>
-            <span class="switch-track"></span>
-          </label>
-          <small class="quick-hint engine-state" data-no-i18n>${config.launch.fidelityWater ? 'Fidelity' : 'Original'}</small>
-        </div>
-      </div>
+      ${row(
+        'Water reflections',
+        rrRequested && config.launch.waterMode !== 'original'
+          ? 'The water filter pauses while Ray Reconstruction is active.'
+          : config.launch.waterMode === 'original' ? 'Use the engine’s water reflections without the extra filter.'
+          : config.launch.waterMode === 'fidelity' ? 'Filter moving reflections as in v4.3.0. VRAM safeguards stay active.'
+          : 'Use the Fidelity filter when VRAM allows. Keep the original reflections under pressure.',
+        renderSegmentedHtml('option', 'waterMode', config.launch.waterMode, [
+          { value: 'original', label: 'Original', title: 'Engine reflections only. No extra water history buffers.' },
+          { value: 'adaptive', label: 'Adaptive', title: 'Use Fidelity when memory allows and recover after pressure subsides.' },
+          { value: 'fidelity', label: 'Fidelity', title: 'Keep the v4.3.0 filter and its safety limits.' },
+        ]),
+      )}
+      ${row(
+        'Fast-Stream Cache',
+        'Experimental SSD texture cache. Reads start after 32 world frames. Off keeps cached files. Applies at launch.',
+        `<div class="select-wrap">
+          <select id="quick-gdeflateCacheMode" class="select-native" aria-label="Fast-Stream Cache" data-option="gdeflateCacheMode">
+            ${Object.entries(fastStreamSizes).map(([value, label]) =>
+              `<option value="${value}"${(config.launch.gdeflateCacheMode ?? 'off') === value ? ' selected' : ''}>${label}</option>`).join('')}
+          </select>
+          <span class="select-chevron" aria-hidden="true">${icons.chevron}</span>
+        </div>`,
+      )}
+      ${row(
+        'VIPT 0.4.2 (test)',
+        nvidia && rrRequested ? 'Path tracing needs spare VRAM. Off keeps standard lighting and your ray tracing settings.' :
+          'Path tracing requires NVIDIA RTX, DLSS and Ray Reconstruction. Choosing a profile leaves those settings unchanged.',
+        `<div class="select-wrap">
+          <select id="quick-viptProfile" class="select-native" aria-label="VIPT" data-option="viptProfile">
+            ${['off', 'light', 'normal', 'high', 'max'].map(value =>
+              `<option value="${value}"${(config.launch.viptProfile ?? 'off') === value ? ' selected' : ''}>${value[0].toUpperCase()+value.slice(1)}</option>`).join('')}
+          </select>
+          <span class="select-chevron" aria-hidden="true">${icons.chevron}</span>
+        </div>`,
+      )}
+      ${config.launch.viptProfile && config.launch.viptProfile !== 'off'
+        ? visualSwitch('viptSplit', 'VIPT split view', 'Compare both lighting paths while VIPT is active.', nvidia && rrRequested)
+        : ''}
       ${visualSwitch('rainFidelity', 'Rain Fidelity',
         wetFilter ? 'Boosts rain during showers. The Daylight edges filter also softens spray.'
           : 'Boosts rain during showers. Extra spray smoothing applies only when Daylight edges is active.', true)}
@@ -1778,7 +1844,7 @@ function renderQuickGraphicsInner(): string {
       <div class="quick-item quick-item-engine">
         <div class="quick-copy">
           <span class="quick-label">Tequila Engine Optimizations</span>
-          <small class="quick-hint" data-standby="${cpu.conflict}">${esc(cpu.note)}</small>
+          <small class="quick-hint">${esc(cpu.note)}</small>
         </div>
         <div class="quick-pair">
           <span class="teq-engine-badge" title="Selected CPU profile" data-no-i18n>${esc(cpu.label)}</span>
@@ -2034,8 +2100,8 @@ function renderTitleSettingRow(def: Definition): string {
 }
 
 function describeCpuValues(workers: number, asyncCompute: boolean): string {
-  const w = workers === 0 ? 'engine Auto workers' : `${workers} workers`
-  return `${w}, async compute ${asyncCompute ? 'on' : 'off'}`
+  const w = workers === 0 ? 'Auto workers' : `${workers} workers requested`
+  return `${w} · Async compute ${asyncCompute ? 'requested' : 'off'}`
 }
 
 function nativeMfgNote(): string {
@@ -2057,7 +2123,7 @@ function cpuProfileNotes(): string {
       : 'Detecting your CPU…'
   } else {
     const p = hardware?.cpuProfiles.find(profile => profile.id === id)
-    detail = p ? `Applies ${describeCpuValues(p.workers, p.asyncCompute)}.` : ''
+    detail = p ? `Next launch · ${describeCpuValues(p.workers, p.asyncCompute)}` : ''
   }
   return `
         <p class="setting-desc exp-note">Experimental — values are still being tuned with tester feedback. Switch back to Custom if anything gets worse.</p>
@@ -2084,10 +2150,6 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let extraAction = ''
-  if (field.key === 'asyncCompute' && !dim.disabled && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
-    desc = 'Inactive with the selected worker count. Select Auto or 5 in Subrender Workers to enable game async compute.'
-  }
-
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
     desc = 'Save your preference for DLSS frame generation or Auto. XeSS and FSR work independently.'
@@ -4090,16 +4152,19 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   if (key === 'engine' || nativeNotes[key]) return
   const consoleChange = key === 'console' && typeof value === 'string' && value !== config.launch.console
+  if (key === 'viptProfile' && value === 'off') config.launch.viptSplit = false
+  if (key === 'waterMode') config.launch.fidelityWater = value !== 'original'
   Object.assign(config.launch, { [key]: value })
   if (key === 'console' || key === 'resolution') ensureCompatibleMode()
   // Each console has its preset: graphics quality back to the game's own for that
   // console, Series S lighter, Series X with the finest textures (↺ restores).
   if (consoleChange) void replaceSettings('apply_console_preset', value as string)
   const field = launchFields.find(f => f.key === key)
-  const label = key === 'finerHair' ? 'Finer hair' : key === 'steadyIndirect' ? 'Steady indirect light' : key === 'paintReflections' ? 'Car paint reflections' : key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'fidelityWater' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : field?.label ?? key
+  const label = key === 'gdeflateCacheMode' ? 'Fast-Stream Cache' : key === 'viptProfile' ? 'VIPT' : key === 'viptSplit' ? 'VIPT split view' : key === 'finerHair' ? 'Finer hair' : key === 'steadyIndirect' ? 'Steady indirect light' : key === 'paintReflections' ? 'Car paint reflections' : key === 'rainFidelity' ? 'Rain Fidelity' : key === 'daylightEdges' ? 'Daylight edges' : key === 'distanceShadows' ? 'Sun shadow distance' : key === 'adaptiveHeaps' ? 'Texture memory' : key === 'rtLightFix' ? 'RT light fix' : key === 'privateLight' ? 'Light & shadows' : key === 'waterMode' ? 'Water reflections' : key === 'resolution' ? 'Resolution' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
   const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : (key === 'cpuProfile' || key.startsWith('troph')) && choiceLabel ? choiceLabel : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
-  void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+  const savedChoice = key === 'gdeflateCacheMode' ? fastStreamSizes[config.launch.gdeflateCacheMode] : valStr
+  void saveConfig(`${label}: ${savedChoice}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
   if (key.startsWith('troph') && tab === 'Trophies') trophiesPage.changed(key)
 }
@@ -6170,7 +6235,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · Stability</span>
+                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · Stability HF3</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>

@@ -1,6 +1,6 @@
-# Build Cuba Libre v4.1.0 Stability on Windows
+# Build Cuba Libre v4.6.0 Stability HF3 on Windows
 
-For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v4.1.0 source.
+For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v4.6.0 source.
 
 ## Tools
 
@@ -11,13 +11,13 @@ Use 64-bit Windows, Visual Studio C++ Build Tools with the MSVC x64 toolchain, W
 Open a Developer PowerShell for Visual Studio. Choose a **new output directory outside this repository**. The build downloads Rust and npm dependencies as needed. The runtime helper requests Microsoft Direct3D 12 Agility, Intel XeSS and SDL3 from their respective publishers. It checks the hashes in the scripts and the release manifest. No game installation, account, profile, access token or previous Cuba Libre installation is required.
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-410
+powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-460
 ```
 
 With a full local npm and Cargo dependency cache and the matching runtime files, the offline equivalent is
 
 ```powershell
-powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-410-offline -RuntimeSource C:\Runtimes\CubaLibre -Offline
+powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\Builds\CubaLibre-460-offline -RuntimeSource C:\Runtimes\CubaLibre -Offline
 ```
 
 `-RuntimeSource` must contain the relative filenames and SHA-256 values in `packaging/runtimes.json`. A clean release's `Play` directory is a valid source. The build reads only the listed files. Use `-Jobs 2` to limit parallel compilation. If your SDK is installed elsewhere, set `DXC` to the full path of its x64 compiler.
@@ -27,9 +27,57 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 1. Compiles the TypeScript frontend and uses its local assets.
 2. Builds the Native library and bootstrap, then the x86-64-v3 host with `native-pack`. The host embeds the matching Native files, the Agility core and a pipeline descriptor list. The compressed input in `packaging` contains program identifiers and state descriptions. It is independent of the player's hardware and contains no compiled driver cache.
 3. Runs targeted launcher tests in temporary directories, then builds the Tauri launcher. Each invocation generates a shared build ID for its binaries. Do not mix builds.
-4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v4.1.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
+4. Runs `scripts/package-windows.cjs`. Its manifests restrict the package to the selected runtime, replacement shader and notice files. It validates embedded content and emits `FILES.sha256`. The final folder is `Cuba-Libre-v4.6.0` under the requested output location. The public entry point is `Cuba Libre.exe`.
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
+
+## HF3 packaging
+
+The Windows release includes the x64 DirectStorage 1.4 runtime. The default source build downloads only Agility, XeSS and SDL3. To include Fast-Stream when building from source, supply a clean runtime folder with `-RuntimeSource`. The unmodified `Play` directory from this release is suitable. The packaging script checks the additional files against `packaging/directstorage.json` and includes them in `FILES.sha256`. If the DirectStorage folder is missing, the renderer can use ordinary reads.
+
+To assemble the runtime input yourself, start with the files listed in `packaging/runtimes.json`. Obtain [Microsoft.Direct3D.DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) from Microsoft. Under the runtime input, create `native/DirectStorage/` and place the two DLLs from the package’s `native/bin/x64/` there with `LICENSE.txt`, `LICENSE-CODE.txt`, `NOTICES.txt` and `distributable_files.txt` from the package root. Review the [Microsoft notices](ATTRIBUTION.md#microsoft-directstorage) before redistribution.
+
+| File | Expected SHA-256 |
+| --- | --- |
+| `dstorage.dll` | `7f8d110fff4aaba15ba50135daf0584faa098942dc24f5853abfc66bd617e19d` |
+| `dstoragecore.dll` | `7a5d3c9b5dee9ac9ac10af6761f5bb46b498f57c45b87bfa50aaf95210490cd8` |
+
+The renderer checks both libraries in `render/gdeflate_mod_guard.rs`. An incomplete or different runtime leaves normal texture reads available. The [space requirements](INSTALL.md#fast-stream-cache) apply at launch.
+
+`native/crates/tequila-pc/build_vipt.rs` builds the [VIPT shader sources](native/crates/tequila-pc/shaders/vipt/README.md) at compile time. Supply a working x64 DXC and its matching DXIL library. Check build warnings because a successful Native compilation can still lack VIPT programs. The v4.6.0 shader preparation settings for SSA and fog remain in place.
+
+## v4.6.0 diagnostics
+
+Run `cargo test --release --locked -p tequila-pc --lib -- v46_ --test-threads=1` from the `native` workspace for focused checks. Tests that require D3D12 need a compatible device. The v4.6.0 SSA and fog recipe has its own preparation path. Keep previous caches in place and let the launcher validate compatible entries. Measure gameplay only after preparation finishes.
+
+For a controlled comparison, keep workers on Auto and async compute enabled. Set one environment variable at a time before starting the launcher. Restart the launcher after each change and remove the variable to restore its default.
+
+| Control | Effect |
+| --- | --- |
+| `CUBA_V46_ASYNC=0` | Disable shared contexts. Auto keeps the five-worker path on the reference i5-10400F. |
+| `CUBA_V46_ASYNC_COPY=0` | Disable descriptor batching on the asynchronous compute queue. |
+| `CUBA_V46_VIEWS=0` | Restore the previous view maps and lock layout. |
+| `CUBA_V46_ROWS=0` | Calculate texture upload layouts separately for every read. |
+| `LARP_PC_JOBS_OPT2=0` | Always count polling workers. HF3 skips the shared counter only for the implicit unlimited 30 µs schedule. Manual and mixed schedules retain the counter. |
+
+The Native log reports `v46_views`, `v46_rows`, `v46_async_copy_batches` and `v46_async_copy_calls_saved`. The cumulative `sum_v46_row_hits`, `sum_v46_row_misses` and `sum_v46_row_fallbacks` count upload layout decisions. A hit still reads and converts the current pixels. These counters do not measure disk cache hits or FPS.
+
+### HF3 runtime checks
+
+- **Pipeline selection.** Read `hf3_enabled`, `hf3_selected`, `hf3_catalog`, `hf3_outside` and `hf3_ranks` together. A target with a prior rank of zero was absent from recent history. Catalog recovery requires an exact draw and a compatible on-disk entry. A selected item can still miss the startup deadline.
+- **Optional work.** Check `hf3_refill`, `v35_queued`, `v35_unsent` and `v35_stop` in the startup log. The last three names retain their earlier prefix. Offered work may still be pending. For a controlled test, set `CUBA_HF3_PSO=0` or `CUBA_HF3_REFILL=0` separately for one launch. Leave both unset for the standard path. [Reference checks](docs/cuba-libre/hf3-validation.md)
+- **Loading.** Fast-Stream starts Off in a new profile. With the optional store enabled, the renderer uses ordinary reads until 32 consecutive qualifying world frames. Check `hf2_bypass` after a failed batch. `hf2_rest_queued_bytes` measures proposed memory releases. Use residency measurements to assess the actual effect.
+
+- **Workers.** Check `v46_workers`, `v46_lending`, `v46_async_contexts` and `v46_force_sync` before interpreting the count. `v46_skip_poll_counter` reports the polling decision. A shared context pool can be ready before there is work on the compute queue.
+- **Fast-Stream.** When enabled, the launcher selects the GDeflate store under `fast-stream-14/cuba-v46-gdeflate`. Check `v46_stream=ready`, `v46_stream=fallback` and `v46_stream_disk_writable`. Compare changes in `sum_v46_stream_hits`, `sum_v46_stream_misses` and `sum_v46_stream_failures` over matching drives.
+- **VIPT.** The launcher supplies `CUBA_VIPT` (`off`, `light`, `normal`, `high`, `max`) and `CUBA_VIPT_SPLIT` (`0` or `1`) to Native. Set them in Quick Settings. `render/vipt.rs` checks hardware RT, DLSS or DLAA, active Ray Reconstruction, the shadow path and the live DXGI budget. `render/vipt/world.rs` allows for the path buffer and a reserve, with a larger margin on small cards.
+
+From `native`, these test filters cover the changes to worker polling, camera cleanup and input. The first command checks the CPU work and camera lifetime independently of the GPU tests.
+
+```powershell
+cargo test --release --locked -p tequila-pc --lib -- engine::jobs::tests:: scene::camera::tests:: --test-threads=1
+cargo test --release --locked -p tequila-input --lib -- native_actions::tests:: scripted_scene a_scene_takes the_shooting_range literal_triggers cinematic_camera_active --test-threads=1
+```
 
 ## Project map
 

@@ -674,9 +674,12 @@ impl Pipelines {
     // A description alone does not establish a disk hit. Check the real shader,
     // root signature, disk index and broken-program list without starting a compile.
     pub(super) fn cached_for_start(&self, of: &Pipeline, quad: bool) -> bool {
-        self.missing(of, quad).is_ok_and(|(state, id)| {
-            state == Missing::Nothing && self.shared.compiled.as_ref().is_some_and(|c| c.has(id))
-        })
+        self.cached_id_for_start(of, quad).is_some()
+    }
+
+    pub(super) fn cached_id_for_start(&self, of: &Pipeline, quad: bool) -> Option<Name> {
+        let (state, id) = self.missing(of, quad).ok()?;
+        (state == Missing::Nothing && self.shared.compiled.as_ref()?.has(id)).then_some(id)
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -3120,6 +3123,211 @@ pub(crate) mod tests {
             assert!(t.state.is_some() && t.given.is_some() && t.name == id);
             println!("v39 driver accepted archived state in {:?}", t.took);
         }
+    }
+
+    #[test]
+    #[ignore = "read-only check of two 4.1 restores with TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v42_real_cached_variants() {
+        use crate::render::ahead::{self, Wanted, name_of, V42_DRAW};
+        let (root, pipelines, matching) = read_only_test_pipelines();
+        let folder = root.join("Profile/cache/pipelines/pc");
+        let mut history = ahead::read_history(&folder);
+        let mut catalog = created::pipelines(&root.join("Play/native/render.pipelines")).unwrap();
+        catalog.extend(created::pipelines(&folder.join("created.bin")).unwrap());
+        let room = 6144;
+        let cached = |p: &Pipeline, quad| pipelines.cached_for_start(p, quad);
+        ahead::prioritize(&mut history, room, include_str!("private_priority.txt"));
+        let (protected, _) = ahead::protect(&mut history, room, &catalog, WarmSet::Cuba34, cached);
+        let prefix = protected + ahead::v35_promote(&mut history[protected..], cached);
+        let prefix = prefix + ahead::v37_promote(&mut history, prefix, room, cached).1;
+        let prefix = prefix + ahead::v39_promote(&mut history, prefix, room, cached).1;
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let mut expected = ids(&history);
+        let disk = |p: &Pipeline, q| pipelines.cached_id_for_start(p, q);
+        let (ranks, count) = ahead::v42_promote(&mut history, prefix, room, V42_DRAW, disk);
+        println!("v42 prefix={prefix} count={count} ranks={ranks:?} matching={matching}");
+        assert_eq!(count, 2, "expected both 4.1 draw IDs in the reference fixture");
+        for (i, &draw) in V42_DRAW.iter().enumerate() {
+            if ranks[i] == 0 { continue }
+            let at = prefix + ranks[..i].iter().filter(|&&n| n != 0).count();
+            let end = ranks[i] + usize::from(i == 1 && ranks[0] > ranks[1]);
+            expected[at..end].rotate_right(1);
+            let (p, q) = &history[at];
+            assert_eq!(name_of(p, *q), draw);
+            let id = disk(p, *q).unwrap();
+            assert!(!pipelines.shared.compiled.as_ref().unwrap().get(id).unwrap().is_empty());
+            if matching {
+                let t = pipelines.trial(p, *q, None, None).unwrap();
+                assert!(t.state.is_some() && t.given.is_some() && t.name == id);
+                println!("v42 driver accepted {id:032x} in {:?}", t.took);
+            }
+        }
+        assert_eq!(ids(&history), expected);
+        assert_eq!(count, ranks.iter().filter(|&&n| n != 0).count());
+    }
+
+    #[test]
+    #[ignore = "read-only v4.2.1 history, TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v43_real_cached_variants() {
+        check_cached_variants(false);
+    }
+
+    #[test]
+    #[ignore = "read-only v4.3.0 history, TEQUILA_TEST_R7 and TEQUILA_TEST_PACK"]
+    fn v44_real_cached_variants() {
+        check_cached_variants(true);
+    }
+
+    fn check_cached_variants(v44: bool) {
+        use crate::render::ahead::{self, V43_WAITS, V44_WAITS, Wanted, name_of};
+        let (root, pipelines, matching) = read_only_test_pipelines();
+        let folder = root.join("Profile/cache/pipelines/pc");
+        let mut history = ahead::read_history(&folder);
+        let mut catalog = created::pipelines(&real().with_extension("pipelines")).unwrap();
+        catalog.extend(created::pipelines(&folder.join("created.bin")).unwrap());
+        let room = 6144;
+        let cached = |p: &Pipeline, q| pipelines.cached_for_start(p, q);
+        let disk = |p: &Pipeline, q| pipelines.cached_id_for_start(p, q);
+        ahead::prioritize(&mut history, room, include_str!("private_priority.txt"));
+        let (protected, _) = ahead::protect(&mut history, room, &catalog, WarmSet::Cuba34, cached);
+        let prefix = protected + ahead::v35_promote(&mut history[protected..], cached);
+        let prefix = prefix + ahead::v37_promote(&mut history, prefix, room, cached).1;
+        let prefix = prefix + ahead::v39_promote(&mut history, prefix, room, cached).1;
+        let prefix = prefix + ahead::v42_promote(&mut history, prefix, room, ahead::V42_DRAW, disk).1;
+        if v44 {
+            let prefix = prefix + ahead::v43_promote(&mut history, prefix, room - 32, &V43_WAITS, disk).1;
+            let before = history.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+            let (ranks, count) = ahead::v44_promote(&mut history, prefix, room - 32, &V44_WAITS, disk);
+            println!("v44 prefix={prefix} count={count} ranks={ranks:?} matching={matching}");
+            assert_eq!(prefix, 162, "v4.3 reference cache must preserve the previous prefix");
+            let mut expected = before.clone();
+            let mut keys = std::collections::HashSet::new();
+            for (i, &(_, _, draw)) in V44_WAITS.iter().enumerate() {
+                let old = before.iter().position(|&id| id == draw).expect("4.3 draw absent from the reference history");
+                assert_eq!(ranks[i], old + 1, "draw {draw:032x}");
+                let at = prefix + i;
+                let from = expected.iter().position(|&id| id == draw).unwrap();
+                expected[at..=from].rotate_right(1);
+                let (p, quad) = &history[at];
+                assert_eq!(name_of(p, *quad), draw);
+                let id = disk(p, *quad).unwrap();
+                assert!(keys.insert(id));
+                let blob = pipelines.shared.compiled.as_ref().unwrap().get(id).unwrap();
+                assert!(!blob.is_empty());
+                println!("v44 draw={draw:032x} disk={id:032x} quad={quad} rank={} -> {} bytes={}", old + 1, at + 1, blob.len());
+                if matching {
+                    let t = pipelines.trial(p, *quad, None, None).unwrap();
+                    assert!(t.state.is_some() && t.given.is_some() && t.name == id);
+                    println!("v44 driver accepted {id:032x} in {:?}", t.took);
+                }
+            }
+            assert_eq!(history.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>(), expected);
+            assert_eq!(count, V44_WAITS.len());
+            return;
+        }
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let before = ids(&history);
+        let (ranks, count) = ahead::v43_promote(&mut history, prefix, room - 32, &V43_WAITS, disk);
+        println!("v43 prefix={prefix} count={count} ranks={ranks:?} matching={matching}");
+        let mut expected = before.clone();
+        for (i, &(_, _, quad, draw)) in V43_WAITS.iter().enumerate() {
+            let old = before.iter().position(|&id| id == draw).expect("4.2.1 draw absent from the reference history");
+            let at = if old < prefix {
+                assert_eq!(ranks[i], 0);
+                old
+            } else {
+                assert_eq!(ranks[i], old + 1, "draw {draw:032x}");
+                let at = prefix + ranks[..i].iter().filter(|&&rank| rank != 0).count();
+                let from = expected.iter().position(|&id| id == draw).unwrap();
+                expected[at..=from].rotate_right(1);
+                at
+            };
+            let (p, q) = &history[at];
+            assert_eq!((*q, name_of(p, *q)), (quad, draw));
+            let id = disk(p, *q).unwrap();
+            let blob = pipelines.shared.compiled.as_ref().unwrap().get(id).unwrap();
+            assert!(!blob.is_empty());
+            println!("v43 draw={draw:032x} disk={id:032x} quad={quad} rank={} -> {} bytes={}", old + 1, at + 1, blob.len());
+            if matching {
+                let t = pipelines.trial(p, *q, None, None).unwrap();
+                assert!(t.state.is_some() && t.given.is_some() && t.name == id);
+                println!("v43 driver accepted {id:032x} in {:?}", t.took);
+            }
+        }
+        assert_eq!(ids(&history), expected);
+        assert_eq!(count, ranks.iter().filter(|&&n| n != 0).count());
+    }
+
+    // Run in its own process with the local Agility runtime. All history
+    // permutations stay in memory and the driver's disk archive is read-only.
+    #[test]
+    #[ignore = "requires an HF2 archive, NVIDIA D3D12 and a pre-ride history"]
+    fn hf3_real_restore() {
+        use crate::render::ahead::{self, HF3_WAITS, Wanted, name_of};
+        let (root, pipelines, matching) = read_only_test_pipelines();
+        assert!(matching);
+        let folder = root.join("Profile/cache/pipelines/pc");
+        let prior = std::path::PathBuf::from(std::env::var_os("CUBA_HF3_PRIOR").unwrap());
+        let disk = |p: &Pipeline, q| pipelines.cached_id_for_start(p, q);
+        let cached = |p: &Pipeline, q| disk(p, q).is_some();
+        let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
+        let mut checked = std::collections::HashSet::new();
+        for (case, dir) in [("before", &prior), ("recent", &folder), ("aged", &folder)] {
+            let mut catalog = created::pipelines(&real().with_extension("pipelines")).unwrap();
+            catalog.extend(created::pipelines(&dir.join("created.bin")).unwrap());
+            let mut h = ahead::read_history(dir);
+            if case == "aged" {
+                h.retain(|(p,q)| !HF3_WAITS.iter().any(|t| t.2 == name_of(p,*q)));
+            }
+            let room = 6144;
+            let quota = room - 32;
+            ahead::prioritize(&mut h, room, include_str!("private_priority.txt"));
+            let (prefix, _) = ahead::protect(&mut h, room, &catalog, WarmSet::Cuba34, cached);
+            let prefix = prefix + ahead::v35_promote(&mut h[prefix..], cached);
+            let prefix = prefix + ahead::v37_promote(&mut h, prefix, room, cached).1;
+            let prefix = prefix + ahead::v39_promote(&mut h, prefix, room, cached).1;
+            let prefix = prefix + ahead::v42_promote(&mut h, prefix, room, ahead::V42_DRAW, disk).1;
+            let prefix = prefix + ahead::v43_promote(&mut h, prefix, quota, &ahead::V43_WAITS, disk).1;
+            let prefix = prefix + ahead::v44_promote(&mut h, prefix, quota, &ahead::V44_WAITS, disk).1;
+            let old = ids(&h);
+            let (ranks, selected, recovered) = ahead::hf3_restore(&mut h, prefix, quota, &catalog, &HF3_WAITS, disk);
+            let new = ids(&h);
+            println!("HF3 case={case} prefix={prefix} ranks={ranks:?} selected={selected} recovered={recovered}");
+            assert_eq!(prefix, 177);
+            assert_eq!(old[..prefix], new[..prefix]);
+            assert_eq!(new.len(), old.len() + recovered);
+            let rest = |v: Vec<u128>| v.into_iter().filter(|id| !HF3_WAITS.iter().any(|t| t.2 == *id)).collect::<Vec<_>>();
+            assert_eq!(rest(old), rest(new.clone()));
+            for (slot, &(_,_,draw)) in HF3_WAITS.iter().enumerate() {
+                let at = new.iter().position(|&id| id == draw).unwrap();
+                assert_eq!(at, prefix + slot, "exact priority for {draw:032x}");
+                assert!(at < quota && !new[at + 1..].contains(&draw));
+                let (p, q) = &h[at];
+                let key = disk(p, *q).unwrap();
+                if case == "before" && slot < 4 { assert_eq!(ranks[slot], 0); }
+                if checked.insert(draw) {
+                    let blob = pipelines.shared.compiled.as_ref().unwrap().get(key).unwrap();
+                    assert!(!blob.is_empty());
+                    let result = pipelines.trial(p, *q, None, None).unwrap();
+                    assert!(result.state.is_some() && result.given.is_some() && result.name == key);
+                    println!("HF3 driver accepted {key:032x} draw={draw:032x} rank={} took={:?}", at + 1, result.took);
+                }
+            }
+            assert_eq!(selected, HF3_WAITS.len());
+            if case == "before" { assert!(recovered >= 4); }
+            if case == "recent" { assert_eq!(recovered, 0); }
+            if case == "aged" { assert_eq!(recovered, HF3_WAITS.len()); }
+            let frequent = ahead::often(ahead::OFTEN, &catalog, &h);
+            let (batch, common) = ahead::frequent_tail(&h[quota..room], &frequent, WarmSet::Cuba34, |p| cached(p, false));
+            assert_eq!(batch.len(), room - quota);
+            assert!(common <= 8);
+            let (more, _) = ahead::v35_extension(&h[quota..], &batch, 768, cached);
+            assert!(more.len() <= 768);
+            let mut distinct: std::collections::HashSet<_> = new[..quota].iter().copied().collect();
+            for (p,q) in batch.iter().chain(&more) { assert!(distinct.insert(name_of(p,*q))); }
+            println!("HF3 case={case} quota={room} common={common} optional={} distinct={}", more.len(), distinct.len());
+        }
+        assert_eq!(checked.len(), HF3_WAITS.len());
     }
 
     fn read_only_test_pipelines() -> (std::path::PathBuf, Pipelines, bool) {

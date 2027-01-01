@@ -123,8 +123,11 @@ fn meant(which: u32, there: impl Fn(Who) -> bool) -> Who {
 }
 
 fn asked() -> Choice {
-    let who = super::raw::held_by(meant(ASKED.load(Relaxed), Who::there));
-    Choice { who, part: if who == Who::Own { crate::scale::wished() } else { ASKED_PART.load(Relaxed) } }
+    // One snapshot distinguishes deliberate Off from Auto or a missing provider.
+    let which = ASKED.load(Relaxed);
+    let who = super::raw::held_by(meant(which, Who::there));
+    let part = if who == Who::Own { super::true_native::part(which) } else { ASKED_PART.load(Relaxed) };
+    Choice { who, part }
 }
 
 /// Who does it if it goes as the player wishes.
@@ -256,6 +259,7 @@ extern "system" fn pick() -> u32 {
 const GRID: i32 = 16;
 /// It counts so many of them in a row. Beyond pixel 4096 nothing is lit: at 5120 the right side had no lamps.
 const SQUARES: i32 = 256;
+pub(super) const LIT_LIMIT: i32 = SQUARES * GRID;
 
 /// With the settings of the smaller console (`LARP_CONSOLE=series-s`) the engine draws as much as is shown, or nearly, only for DLSS, only at all of it,
 /// and only for these outputs; else two thirds.
@@ -275,7 +279,7 @@ fn for_console(small: bool, who: Who, output: [i32; 2], part: f32) -> f32 {
 fn drawn(series_s: bool, who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
     let part = for_console(series_s, who, output, part);
     // One part for both sides, so that the picture keeps its shape.
-    let part = part.min((SQUARES * GRID) as f32 / output[0].max(output[1]).max(1) as f32);
+    let part = part.min(LIT_LIMIT as f32 / output[0].max(output[1]).max(1) as f32);
     // (DLSS at the full size takes the output as it is, 1080 lines too.)
     let unit = if who == Who::Dlss && part == 1.0 { 1 } else { GRID };
     output.map(|n| ((f64::from(n) * f64::from(part) / f64::from(unit)).round() as i32).min(n / unit).max(1) * unit)
@@ -335,6 +339,8 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
         // SAFETY: by contract; the bytes are compared.
         unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original) }.map_err(|e| format!("the engine: {what} at +{:#x}: {e}", f.rva))?;
     }
+    // SAFETY: scale::install has completed and no title thread has started.
+    unsafe { super::true_native::install(base) };
     tracing::info!("upscaler: {}", asked());
     // SAFETY: by contract.
     unsafe { super::rr::filters_off(base) };
@@ -350,6 +356,23 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v421_external_modes_keep_series_s_render_sizes() {
+        assert_eq!(meant(0, |_| true), Who::Own);
+        assert_eq!(meant(NOTHING, |_| true), Who::Dlss);
+        assert_eq!(meant(NOTHING, |who| who == Who::Fsr), Who::Fsr);
+        for who in [Who::Dlss, Who::Fsr, Who::Xess] {
+            let quality = Choice { who, part: PART.to_bits() };
+            assert_eq!(quality.for_output(true, [1920, 1080]), [1280, 720]);
+            assert_eq!(quality.for_output(true, [2560, 1440]), [1712, 960]);
+        }
+        let dlaa = Choice { who: Who::Dlss, part: 1.0f32.to_bits() };
+        for output in [[1920, 1080], [2560, 1440]] {
+            assert_eq!(dlaa.for_output(true, output), output);
+        }
+        assert_eq!(Choice { who: Who::Dlss, part: QUALITY_PLUS }.for_output(true, [1920, 1080]), [1360, 768]);
+    }
 
     #[test]
     fn v39_series_s_menu_matches_xess_fixture_sizes() {

@@ -1,4 +1,5 @@
-//! More recording threads than the title's build has: eight, or what
+// Adapted for Cuba Libre v4.6.0 from Ememas07/tequila d0396d1eb9095c14f2454ae4d34975c5cf2e4e42.
+//! More recording threads than the title's build has: up to eight, or what
 //! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
@@ -35,12 +36,9 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven). So whoever wants it gets the title's own five
-//! threads ([`crate::settings::begins_async`]), unless
-//! `LARP_SUBRENDER_WORKERS` asks for a number.
+//! The render thread and the drawing contexts use one slot each. With async compute on,
+//! lend the remaining slots to jobs that need them (Nerr 7.1, GPL-3.0-or-later).
+//! With lending off the original five workers each keep a private second context.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -51,7 +49,10 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use larp_game::subrender::{Act, By, Fill, Subrender, Table};
+use larp_game::subrender::{Act, By, Fill, Site, Subrender, Table};
+use larp_loader::Moved;
+
+use super::{beside, patch_pair::SavedPatch};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -63,15 +64,21 @@ struct Live {
     homes: Vec<usize>,
     /// The index bytes of the threads added.
     added: &'static [u8],
+    /// The adapter check made at activation, even when lending was explicitly requested.
+    discrete: bool,
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
 
-// LIVE is already set while placing the hooks. Only the last patch changes the count.
-static EXPANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Moving arrays runs alongside device creation. Defer activation until the selected adapter is known.
+static PREPARED: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
+
+// Only used by settings::held to decide whether expansion precludes async compute.
+// A pool with lent contexts still supports the title's switch.
+static FORCES_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn expanded() -> bool {
-    EXPANDED.load(Ordering::Acquire)
+    FORCES_SYNC.load(Ordering::Acquire)
 }
 
 /// The element of an added thread (its number among the added ones, its
@@ -101,6 +108,10 @@ fn room(t: &Table, highest: u8) -> usize {
 }
 
 impl Live {
+    fn discrete_lending_workers(&self, published: bool) -> Option<usize> {
+        (self.discrete && published).then_some(BUILT + self.added.len())
+    }
+
     /// Calls `each` with the address of every added thread's element in
     /// every row of array `i`, and of the build's last element in that row.
     fn added_elements(&self, i: usize, mut each: impl FnMut(usize, usize)) {
@@ -116,7 +127,7 @@ impl Live {
 }
 
 const SHARDS: usize = 64;
-const TRACK_CACHE_LEN: usize = 256;
+const TRACK_CACHE_LEN: usize = 1024;
 const VIEW_CACHE_LEN: usize = 64;
 
 #[derive(Default)]
@@ -168,7 +179,13 @@ fn cache_slot(hash: u64, len: usize) -> usize {
 type TrackCells = [AtomicU64; 6];
 type ViewKey = (usize, usize, usize);
 
+fn track_slot(entry: usize, large: bool) -> usize {
+    let hash = (entry >> 4) as u64;
+    if large { cache_slot(hash, TRACK_CACHE_LEN) } else { cache_slot(hash, 256) }
+}
+
 thread_local! {
+    static LARGE_TRACK_CACHE: bool = super::enabled("LARP_PC_TRACK_CACHE");
     static TRACK_CACHE: [Cell<(usize, Option<&'static TrackCells>)>; TRACK_CACHE_LEN] =
         const { [const { Cell::new((0, None)) }; TRACK_CACHE_LEN] };
     static VIEW_CACHE: [Cell<(ViewKey, usize)>; VIEW_CACHE_LEN] =
@@ -186,7 +203,7 @@ static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPT
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
     let cells = TRACK_CACHE.with(|cache| {
-        let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
+        let cached = &cache[LARGE_TRACK_CACHE.with(|&large| track_slot(entry, large))];
         let (key, cells) = cached.get();
         if key == entry && let Some(cells) = cells {
             return cells;
@@ -252,6 +269,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn larger_cache_separates_records_that_shared_a_slot() {
+        TRACK_CACHE.with(|cache| assert_eq!(size_of_val(cache), 16 << 10));
+        let entries = (1..=4096).map(|i| i * 64);
+        let mut slots = [false; TRACK_CACHE_LEN];
+        for entry in entries {
+            let slot = track_slot(entry, true);
+            assert_eq!(slot / 4, track_slot(entry, false));
+            slots[slot] = true;
+        }
+        assert!(slots.into_iter().all(|used| used));
+    }
+
+    #[test]
+    fn the_switch_for_async_compute_is_written_as_off() {
+        let s = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender).expect("the table");
+        let site = &s.async_compute;
+        let mut piece = site.old.to_vec();
+        let base = (piece.as_mut_ptr() as usize).wrapping_sub(site.rva);
+        // SAFETY: this test's own buffer.
+        unsafe { async_compute_off(s, base) }.unwrap();
+        let (last, rest) = piece.split_last().unwrap();
+        assert_eq!((*last, rest), (0, &site.old[..site.old.len() - 1]));
+        // SAFETY: as above; already patched bytes must fail verification.
+        assert!(unsafe { async_compute_off(s, base) }.is_err());
+        assert_eq!(piece[0], site.old[0]);
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -288,6 +333,54 @@ mod tests {
         assert_ne!(shadow_view(row, (BUILT + 1) * 16, 0), view);
     }
 
+    /// The original file is hashed and mapped into test memory. No title code runs.
+    #[test]
+    #[ignore = "requires TEQUILA_TEST_PROGRAM and LARP_PC_BESIDE=0x5c43"]
+    fn retail_lending_and_order_hooks_fit_together() {
+        let hooks = super::super::places().unwrap();
+        let s = hooks.subrender.unwrap();
+        let ring = &hooks.render_phases.as_ref().unwrap().ring;
+        let base = super::super::program_tests::lay_out().base;
+        beside::verify(base, s, &ring.take).unwrap();
+        assert_eq!(beside::goes_to(base, &s.beside.unlock), base + 0x4E9_B630);
+        // SAFETY: a private writable copy of the verified image, with no thread executing it.
+        unsafe {
+            let byte = (base + s.beside.general.last().unwrap().rva) as *mut u8;
+            byte.write(byte.read() ^ 1);
+            assert!(beside::verify(base, s, &ring.take).is_err());
+            assert!(super::super::image::matches(base, s.beside.place.rva, s.beside.place.old));
+            byte.write(byte.read() ^ 1);
+            larp_loader::taken_for_own_program();
+            recording_threads(base);
+            activate(base).unwrap();
+            let b = beside::get().expect("lending installed");
+            let workers = installed_workers().unwrap();
+            assert_eq!(b.may(), 0x5c43);
+            assert_eq!(b.contexts() as usize, 11 - workers);
+            assert_eq!(((base + s.count.rva + 6) as *const u32).read_unaligned() as usize, workers);
+            assert!(!expanded(), "settings must still permit async compute");
+            assert!(super::super::image::matches(base, s.async_compute.rva, s.async_compute.old));
+            super::super::order::install(base, hooks).unwrap();
+            assert_ne!(super::super::image::matches(base, ring.take.rva, &ring.take.bytes), true);
+            assert_eq!(super::super::split::active(), super::super::split::wanted());
+        }
+    }
+
+    #[test]
+    fn v46_async_auto_uses_six_on_twelve_and_preserves_manual_workers() {
+        let automatic = |logical, enabled, split| workers(None, true, v46_can_lend(enabled, split, false, logical), 8, logical);
+        assert_eq!(automatic(12, true, false), Some(6));
+        assert_eq!(automatic(12, false, false), None);
+        assert_eq!(automatic(12, true, true), None);
+        assert_eq!(automatic(10, true, false), None);
+        assert_eq!(workers(Some("5"), true, true, 8, 12), None);
+        assert_eq!(workers(Some("7"), true, true, 8, 12), Some(7));
+        assert_eq!(workers(Some("8"), true, false, 8, 12), Some(8));
+        assert_eq!(workers(Some("0"), true, true, 8, 12), Some(6));
+        assert_eq!(workers(Some("auto"), false, false, 8, 12), None);
+        assert!(v46_can_lend(true, false, true, 10));
+    }
+
     #[test]
     fn default_recording_workers_keep_five_below_sixteen_logical_processors() {
         assert_eq!(default_workers(8, 8), None);
@@ -312,12 +405,48 @@ mod tests {
     }
 
     #[test]
-    fn async_compute_begins_with_the_title_s_five_unless_a_number_is_asked_for() {
-        for auto in [None, Some("auto"), Some(""), Some("bad")] {
-            assert_eq!([false, true].map(|on| workers(auto, on, 8, 24)), [Some(8), None], "{auto:?}");
+    fn lighting_uses_the_activated_adapter_and_only_published_lending_contexts() {
+        let table = super::super::places().unwrap().subrender.unwrap();
+        for workers in [6, 7] {
+            let mut live = Live { table, base: 0, homes: Vec::new(), added: &table.added[..workers - BUILT], discrete: false };
+            assert_eq!(live.discrete_lending_workers(true), None, "forcing lending on UMA cannot enable automatic splitting");
+            live.discrete = true;
+            assert_eq!(live.discrete_lending_workers(false), None, "private or failed installation");
+            assert_eq!(live.discrete_lending_workers(true), Some(workers));
         }
-        assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, 8, 24)), [Some(8), Some(6), None]);
     }
+
+    #[test]
+    fn lighting_split_can_use_five_private_workers_without_forcing_sync() {
+        let private = workers(None, true, false, 8, 12);
+        assert_eq!(private, None);
+        assert_eq!(split_workers(private, false), None);
+        assert_eq!(split_workers(private, true), Some(BUILT));
+        assert_eq!(split_workers(workers(Some("5"), true, true, 8, 24), true), Some(BUILT));
+        assert_eq!(split_workers(workers(None, true, true, 8, 12), true), Some(6));
+        assert_eq!(split_workers(Some(8), false), None);
+        assert_eq!(split_workers(Some(8), true), Some(8));
+    }
+
+    #[test]
+    fn lending_scales_with_the_frame_pool_and_honours_explicit_counts() {
+        for auto in [None, Some("auto"), Some(""), Some("0"), Some("bad")] {
+            assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
+            assert_eq!(workers(auto, true, false, 8, 24), None);
+            assert_eq!(workers(auto, false, false, 8, 24), Some(8));
+        }
+        assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, true, 8, 24)), [Some(8), Some(6), None]);
+        assert_eq!(workers(None, true, true, 5, 24), None);
+        assert_eq!(workers(None, true, true, 6, 24), Some(6));
+        let t = &super::super::places().unwrap().subrender.unwrap().beside;
+        assert_eq!(kinds(t, None, true), Some(vec![0x5c43]));
+        assert_eq!(kinds(t, None, false), None);
+        assert_eq!(kinds(t, Some("on"), false), Some(vec![t.all_kinds]));
+        for off in ["0", " OFF ", "bad mask"] {
+            assert_eq!(kinds(t, Some(off), true), None);
+        }
+    }
+
 }
 
 unsafe extern "C" {
@@ -616,7 +745,8 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
-        let Some(live) = LIVE.get() else { return };
+        // LIVE can outlast a failed expansion. Only committed workers need copies and replay.
+        let Some(live) = active_pool() else { return };
         let s = live.table;
         for (i, t) in s.tables.iter().enumerate() {
             if t.fill == Fill::Copy {
@@ -838,9 +968,14 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     (most > BUILT && logical_frame_threads >= 16).then_some(most)
 }
 
-/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty and `auto` are [`default_workers`].
+fn is_auto_text(text: &str) -> bool {
+    let t = text.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto") || t == "0"
+}
+
+/// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty, `0` and `auto` are [`default_workers`].
 fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
-    let Some(text) = asked.filter(|text| !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case("auto")) else {
+    let Some(text) = asked.filter(|text| !is_auto_text(text)) else {
         return default_workers(most, logical_frame_threads);
     };
     match text.trim().parse::<usize>() {
@@ -864,29 +999,39 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
     }
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
-/// effective title/frame processor pool.
-fn asked(most: usize) -> Option<usize> {
-    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
-    workers(text.as_deref(), crate::settings::begins_async(), most, logical)
+/// Nerr 7.1 (GPL-3.0-or-later). The render thread leaves eleven slots for workers and loans.
+fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, logical: usize) -> Option<usize> {
+    if !asynchronous || is_count(asked) {
+        return resolve_workers(asked, most, logical);
+    }
+    if !lend || most <= BUILT {
+        return None;
+    }
+    let count = (logical / 2).clamp(BUILT + 1, most.min(7));
+    if let Some(text) = asked.filter(|v| !is_auto_text(v)) {
+        tracing::warn!("recording threads: invalid LARP_SUBRENDER_WORKERS={text}, using {count}");
+    }
+    Some(count)
 }
 
-/// Asynchronous compute has places for the title's own threads only. A number that somebody asks for comes first.
-fn workers(asked: Option<&str>, asynchronous: bool, most: usize, logical: usize) -> Option<usize> {
-    let usual = resolve_workers(asked, most, logical);
-    if !asynchronous || is_count(asked) {
-        return usual;
+fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bool) -> Option<Vec<u32>> {
+    match asked {
+        None => discrete.then(|| vec![table.good_kinds]),
+        Some(text) => {
+            let masks = beside::asked(text, table.all_kinds);
+            if masks.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "" | "0" | "off") {
+                tracing::warn!("recording threads: invalid LARP_PC_BESIDE={text}, keeping private contexts");
+            }
+            masks
+        }
     }
-    if usual.is_some() {
-        tracing::info!("recording threads: the title's own {BUILT}, for asynchronous compute");
-    }
-    None
 }
 
 fn is_count(asked: Option<&str>) -> bool {
-    asked.is_some_and(|text| text.trim().parse::<usize>().is_ok())
+    asked.is_some_and(|text| {
+        let t = text.trim();
+        t != "0" && t.parse::<usize>().is_ok()
+    })
 }
 
 /// Whether somebody asked for a number of recording threads.
@@ -894,8 +1039,18 @@ pub(crate) fn counted() -> bool {
     is_count(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref())
 }
 
+// Do not combine lending with the v4.5 optional lighting scheduler. Its work
+// selection does not account for borrowed contexts. Keep small CPUs on five by default.
+fn v46_can_lend(enabled: bool, split: bool, explicit: bool, logical: usize) -> bool {
+    enabled && !split && (explicit || logical >= 12)
+}
+
+fn v46_lending_allowed(explicit: bool, logical: usize) -> bool {
+    v46_can_lend(super::enabled("CUBA_V46_ASYNC"), super::split::wanted(), explicit, logical)
+}
+
 /// Gives the title in the image at `base` the recording threads
-/// [`asked`] says, if it is a build we have the table
+/// requested, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
@@ -905,19 +1060,27 @@ pub fn recording_threads(base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let most = (BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8);
+    let asked = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let asynchronous = crate::settings::begins_async();
+    let option = std::env::var("LARP_PC_BESIDE").ok();
+    let logical = super::placement::frame_threads();
+    let lend = asynchronous
+        && v46_lending_allowed(is_count(asked.as_deref()), logical)
+        && kinds(&s.beside, option.as_deref(), true).is_some();
+    let Some(threads) = workers(asked.as_deref(), asynchronous, lend, most, logical) else { return };
     let added = &s.added[..threads - BUILT];
-    let Some(tls) = larp_loader::title_tls_index() else {
+    if larp_loader::title_tls_index().is_none() {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
     // 1. The arrays.
-    let moved: Vec<larp_loader::Moved> = s
+    let moved: Vec<Moved> = s
         .tables
         .iter()
-        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
@@ -930,7 +1093,88 @@ pub fn recording_threads(base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
+    *PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Live { table: s, base, homes, added, discrete: false });
+}
+
+/// Device creation and array relocation have both completed. DXGI exposes a non-local
+/// video memory budget on discrete adapters. On UMA or a failed query keep private contexts.
+///
+/// # Safety
+/// The same verified image as recording_threads, before the title runs.
+pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
+    // SAFETY: the same verified, idle image. Resolve lending before deciding which pool will split.
+    unsafe { activate_prepared(base)? };
+    // Resolve the title field through the same settings table used by the native menu.
+    let requested = larp_game::settings::SETTINGS.iter()
+        .find(|s| s.key == "async_compute_enabled")
+        .and_then(|s| crate::settings::wanted(s.target));
+    if active_pool().is_none() && requested == Some(0.0)
+        && let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender)
+    {
+        // Keep FORCES_SYNC false so the five-worker path does not misreport as expanded.
+        // SAFETY: verified idle image; original bytes are checked before writing.
+        match unsafe { async_compute_off(s, base) } {
+            Ok(()) => tracing::info!("recording threads: keeping the title's {BUILT}; async compute switch forced off"),
+            Err(why) => tracing::warn!("recording threads: {why}; async compute stays on"),
+        }
+    }
+    if active_pool().is_none() && super::split::wanted() {
+        install_split_on_built(base);
+    }
+    tracing::info!(
+        v46_workers = active_pool().map_or(BUILT, |live| BUILT + live.added.len()),
+        v46_async_contexts = beside::get().map_or(0, |sender| sender.contexts()),
+        v46_async_requested = crate::settings::begins_async(),
+        v46_lending = beside::get().is_some(),
+        v46_force_sync = expanded(),
+        v46_logical = super::placement::frame_threads(),
+        "Cuba Libre v4.6 recording workers"
+    );
+    Ok(())
+}
+
+/// Forces the title's async-compute enable switch to zero at its verified write site.
+///
+/// # Safety
+/// `s` describes the verified idle image mapped at `base`.
+unsafe fn async_compute_off(s: &Subrender, base: usize) -> Result<(), String> {
+    let site = &s.async_compute;
+    let mut new = site.old.to_vec();
+    *new.last_mut().ok_or("async compute's switch: no bytes")? = 0;
+    // SAFETY: by contract; original bytes verified before patching.
+    unsafe { super::change(base, site.rva, site.old, &new, "async compute's switch") }
+}
+
+/// # Safety
+/// As for [`activate`].
+unsafe fn activate_prepared(base: usize) -> Result<(), String> {
+    let Some(mut live) = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return Ok(()) };
+    if live.base != base {
+        return Err("recording threads: another image was prepared".into());
+    }
+    let (s, added) = (live.table, live.added);
+    let threads = BUILT + added.len();
+    let tls = larp_loader::title_tls_index().ok_or("recording threads: lost the title's TLS index")?;
+    let may = if crate::settings::begins_async() && v46_lending_allowed(counted(), super::placement::frame_threads()) {
+        let option = std::env::var("LARP_PC_BESIDE").ok();
+        live.discrete = crate::render::is_nvidia() && crate::render::figures::memory()[1].is_some_and(|[_, non_local]| non_local != 0);
+        kinds(&s.beside, option.as_deref(), live.discrete)
+    } else {
+        None
+    };
+    if may.is_none() && crate::settings::begins_async() && !counted() {
+        tracing::info!("recording threads: keeping the title's five private async contexts");
+        return Ok(());
+    }
+    if may.is_some() {
+        let phases = super::known(super::places()?.render_phases.as_ref(), "the recording jobs")?;
+        if let Err(why) = beside::verify(base, s, &phases.ring.take) {
+            tracing::warn!("recording threads: {why}, keeping the title's five private async contexts");
+            return Ok(());
+        }
+    }
+    LIVE.set(live).map_err(|_| "recording threads: already installed")?;
+    let live = LIVE.get().ok_or("recording threads: lost what was just installed")?;
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
@@ -938,23 +1182,100 @@ pub fn recording_threads(base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => {
-            EXPANDED.store(true, Ordering::Release);
-            tracing::info!(
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-            );
-            if super::split::wanted() {
-                super::split::install(crate::title::BUILD, s, base, threads);
-            }
+    if let Err(why) = place(s, base, tls) {
+        tracing::warn!("recording threads: {why}, keeping the title's {BUILT}");
+        return Ok(());
+    }
+    let mut saved = Vec::new();
+    let commit = || -> Result<_, String> {
+        // SAFETY: verified idle image. Save each successful change before attempting the next.
+        let sender = may.map(|masks| unsafe { beside::install(&s.beside, base, threads, masks, &mut saved) }).transpose()?;
+        let mut patch = |site: &Site, last: &[u8]| -> Result<(), String> {
+            let mut bytes = site.old.to_vec();
+            let at = bytes.len() - last.len();
+            bytes[at..].copy_from_slice(last);
+            unsafe { super::change(base, site.rva, site.old, &bytes, "recording threads") }?;
+            saved.push(SavedPatch { addr: base + site.rva, orig: site.old.to_vec() });
+            Ok(())
+        };
+        if sender.is_none() {
+            patch(&s.async_compute, &[0])?;
         }
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        patch(&s.context_slots, &[((1u32 << threads) - 1) as u8])?;
+        patch(&s.count, &(threads as u32).to_le_bytes())?;
+        Ok(sender)
+    };
+    match commit() {
+        Ok(Some(sender)) => {
+            tracing::info!(threads, contexts = sender.contexts(), kinds = format_args!("{:#x}", sender.may()), "recording threads: lending async contexts");
+            beside::publish(sender)?;
+        }
+        Ok(None) => {
+            FORCES_SYNC.store(true, Ordering::Release);
+            tracing::info!("recording threads: {threads}, async compute off");
+        }
+        Err(why) => {
+            for patch in saved.iter().rev() {
+                // SAFETY: exclusively owned changes to the idle image.
+                unsafe { patch.restore() }.map_err(|e| format!("recording threads: {why}, rollback failed: {e}"))?;
+            }
+            tracing::warn!("recording threads: {why}, restored the title's {BUILT}");
+            return Ok(());
+        }
+    }
+    tracing::debug!(?added, replayed = s.replay.len(), "recording threads: arrays and setters installed");
+    Ok(())
+}
+
+fn active_pool() -> Option<&'static Live> {
+    if expanded() || beside::get().is_some() { LIVE.get() } else { None }
+}
+
+/// With five private workers only the frame hook is needed here. order::install owns
+/// the worker lock and installs the split scheduler once, after checking its original bytes.
+fn install_split_on_built(base: usize) {
+    // A failed count or context patch can leave the frame hook in place.
+    if RUN_PHASES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender) else { return };
+    if let Err(why) = place_run_phases(s, base) {
+        tracing::warn!("lighting split: {why}, keeping default job order");
     }
 }
 
-/// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn split_workers(pool: Option<usize>, phases_ready: bool) -> Option<usize> {
+    phases_ready.then(|| pool.unwrap_or(BUILT))
+}
+
+/// How many workers the optional lighting scheduler may use once the frame hook is live.
+pub(super) fn installed_workers() -> Option<usize> {
+    let pool = active_pool().map(|live| BUILT + live.added.len());
+    split_workers(pool, RUN_PHASES.load(Ordering::Acquire) != 0)
+}
+
+/// Only a published lender qualifies. Preparation and even LIVE can precede a failed installation.
+pub(super) fn discrete_lending_workers() -> Option<usize> {
+    LIVE.get()?.discrete_lending_workers(beside::get().is_some())
+}
+
+fn place_run_phases(s: &Subrender, base: usize) -> Result<(), String> {
+    let rva = s.run_phases;
+    // SAFETY: the verified image is mapped at base and no title thread runs yet.
+    let end = unsafe { larp_loader::function_ends(base, &[rva as u32]) }[0]
+        .ok_or_else(|| format!("frame_run_render_phases at title+{rva:#x} is no function of the image"))?;
+    // The loader can supply a trampoline before writing the entry jump fails.
+    // Publish it to the scheduler only once both steps succeeded.
+    let original = AtomicUsize::new(0);
+    // SAFETY: the whole function above, with the same signature as run_phases.
+    unsafe { larp_loader::detour_found(base + rva, base + end as usize, run_phases as *const () as usize, &original) }
+        .map_err(|e| format!("frame_run_render_phases at title+{rva:#x} not placed: {e}"))?;
+    RUN_PHASES.store(original.load(Ordering::Acquire), Ordering::Release);
+    Ok(())
+}
+
+/// Expand per-worker data before the sender, mask and worker count are committed.
+fn place(s: &'static Subrender, base: usize, tls: u32) -> Result<(), String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -1054,9 +1375,5 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     }
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    place_run_phases(s, base)
 }

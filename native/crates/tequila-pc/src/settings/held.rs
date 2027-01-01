@@ -123,7 +123,7 @@ pub(super) fn tex_upgrades_turn() -> bool {
 }
 
 /// Whether the title computes beside the graphics queue where the player says nothing, and the end of a frame does not run beside the next one
-/// ([`ours`]). (Its own value is off. It takes the title's own five recording threads, so this also settles how many there are: [`begins_async`].)
+/// ([`ours`]). The worker allocator checks this preference before startup ([`begins_async`]).
 const ASYNC_BY_ITSELF: bool = true;
 
 /// The end of a frame beside the next one wants the card's units for computing at the same time as the title's own work there, and brings more: with
@@ -172,8 +172,8 @@ fn at_start(chosen: Option<f64>, queues: bool, by_itself: bool) -> bool {
     async_compute(chosen, false, queues, by_itself).is_some_and(|v| v != 0.0)
 }
 
-/// Whether the title is to begin with asynchronous compute. That is settled together with the number of its recording threads, before it runs: with
-/// more than its own five there are no places for the contexts of it.
+/// Whether to request asynchronous compute at startup. Both five private workers and a shared pool
+/// can record asynchronously. Only a wider private pool forces synchronous recording.
 pub(crate) fn begins_async() -> bool {
     at_start(super::value_of("async_compute_enabled"), has_queues(), ours(ASYNC_BY_ITSELF, crate::render::will_end_beside()))
 }

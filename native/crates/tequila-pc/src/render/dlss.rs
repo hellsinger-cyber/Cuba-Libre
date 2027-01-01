@@ -22,6 +22,7 @@ use super::recorder::Recorder;
 use super::raw;
 use super::raw_shadows;
 use super::rr;
+use super::vipt;
 use super::sharpen;
 use super::upscaler::{self, Who};
 
@@ -284,6 +285,8 @@ struct Asked {
     /// The one that takes the noise out of rays too ([`super::rr`]), and how many pictures in a row it made.
     rays: Option<Feature>,
     steady: u32,
+    /// A change of lighting source invalidates the previous denoising history.
+    of_paths: bool,
     /// So many pictures in a row went without what Ray Reconstruction wants to know, and without the wish for it.
     missed: u32,
     unwanted: u32,
@@ -931,11 +934,17 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
 }
 
 /// What Ray Reconstruction is told on top of that.
-fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, (paths, turned): (Option<&vipt::guides::Told>, bool), evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let map = Map(f.params as *mut Params);
     let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
     names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
     map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+    if let Some(paths) = paths {
+        paths.names.iter().for_each(|(name, texture)| map.resource(name, texture.as_raw()));
+    } else if turned {
+        // NGX keeps parameters between evaluations. Clear VIPT's extra guide on fallback.
+        map.resource(vipt::guides::RESPONSE, std::ptr::null_mut());
+    }
     // (It reads them during the call.)
     let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
     map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
@@ -1145,7 +1154,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let area = if vectors_at_output { output } else { render };
     // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`overlap`]).
-    let goes_on = asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
+    let frame = renderer.space.frames();
+    // VIPT's guides read the active path buffer. Keep them on the current graphics list
+    // until the regular RR pipeline is active again, including its first reset.
+    let goes_on = !vipt::guides::wanted(frame) && !asked.of_paths && asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
     let beside = found.as_ref().filter(|_| goes_on && r.may_end_beside()).zip(asked.rays.as_ref()).zip(NGX.get());
     overlap::lives(beside.is_some());
     if let Some(((found, f), ngx)) = beside {
@@ -1206,7 +1218,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     numbers: &numbers,
                     reset: false,
                 };
-                done = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
+                done = tell_guides(f, found, &guides, (None, false), || tell(ngx, list, f, &told));
                 finish_output(list, &out.resource, between.as_ref(), done.is_ok(), |temp| {
                     sharpen::record(&renderer.device, list, temp, &out, output, hdr, sharpen::Route::Ordinary);
                 });
@@ -1218,6 +1230,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         match made {
             Ok(()) => {
                 rr::made();
+                vipt::pictured(render, frame, true);
                 raw::made(true);
                 raw_shadows::took(true, renderer.space.frames());
                 asked.steady += 1;
@@ -1286,9 +1299,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         begin_output(list, &out.resource, between.as_ref());
         let clean = if plainly { [None, None] } else { dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]) };
         // What both of its kinds are told; the answer of the library.
-        let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
+        let source = clean[0].as_ref().unwrap_or(&color.resource);
+        let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>, colour: &ID3D12Resource| {
             let told = Told {
-                color: clean[0].as_ref().unwrap_or(&color.resource),
+                color: colour,
                 depth: &depth.resource,
                 vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
                 exposure: exposure.as_ref().map(|t| &t.resource),
@@ -1308,11 +1322,24 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
-                    tell_guides(f, found, &guides, || make(f, asked.last != Some(true) || raw::begins(), guides.mask.as_ref()))
+                    let paths = if vipt::guides::wanted(frame) {
+                        let given = vipt::guides::Given {
+                            guides: guides.surfaces.each_ref(),
+                            mask: guides.mask.as_ref(),
+                            colour: source,
+                            view: found.view.as_ref(),
+                        };
+                        // SAFETY: this is the same open list as the title's guides, before evaluation.
+                        unsafe { vipt::guides::tell(&renderer.device, list, frame, render, &given) }
+                    } else { None };
+                    let turned = std::mem::replace(&mut asked.of_paths, paths.is_some()) != paths.is_some();
+                    let (colour, mask) = paths.as_ref().map_or((source, guides.mask.as_ref()), |p| (&p.colour, Some(&p.mask)));
+                    tell_guides(f, found, &guides, (paths.as_ref(), turned), || make(f, asked.last != Some(true) || raw::begins() || turned, mask, colour))
                 })();
                 match made {
                     Ok(()) => {
                         rr::made();
+                        vipt::pictured(render, frame, true);
                         raw::made(true);
                         raw_shadows::took(true, renderer.space.frames());
                         asked.last = Some(true);
@@ -1336,6 +1363,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             asked.steady = 0;
+            vipt::pictured(render, frame, false);
             raw::made(false);
             raw_shadows::took(false, 0);
             if refused {
@@ -1355,7 +1383,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 None => None,
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
-            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask);
+            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask, source);
             // Once per observed pair and combiner result. These are input states,
             // not evidence of a particular road or wheel fragment in a guide.
             if crate::engine::rain::wet_strength() > 0.0 && done.is_ok() {

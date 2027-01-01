@@ -221,6 +221,7 @@ fn set_up() -> Result<Option<usize>, String> {
     render::begins_again(&places);
     // (Others' changes go into the program as it is, before ours.)
     mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    render::guard_fast_stream(&at.game);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));
@@ -286,6 +287,7 @@ fn set_up() -> Result<Option<usize>, String> {
         impulse::install();
         engine::finish(base, image.info());
     }
+    render::start_gdeflate_cache(&at.cache.cache_dir);
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LARP_PC_CENSUS`.)

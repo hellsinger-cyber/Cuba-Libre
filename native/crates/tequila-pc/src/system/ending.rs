@@ -146,6 +146,9 @@ fn last_things() {
     if let Some(stop) = STOPS.get() {
         stop();
     }
+    if crate::render::fast_stream_requested() && !within(Duration::from_secs(3), crate::render::flush_gdeflate_cache) {
+        tracing::warn!("Fast-Stream Cache shutdown timed out, committed segments remain valid");
+    }
 }
 
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)

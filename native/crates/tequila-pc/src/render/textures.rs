@@ -1206,6 +1206,7 @@ impl Textures {
             return;
         }
         let mut went = Vec::new();
+        let mut pressure_bytes = 0u64;
         let mut early_bytes = 0u64;
         let mut handoff_bytes = 0u64;
         {
@@ -1214,7 +1215,9 @@ impl Textures {
                 let (object, t) = &all[pick.index];
                 // (Somebody may have come for it meanwhile.)
                 if books.get(object).is_some_and(|b| b.id == t.id) && pick.valid(&self.rest, &t.turns, left, small) {
-                    if pick.early() {
+                    if pick.pressure {
+                        pressure_bytes += t.held_bytes();
+                    } else if pick.early() {
                         early_bytes += t.held_bytes();
                         if pick.handoff { handoff_bytes += t.held_bytes(); }
                     }
@@ -1231,6 +1234,9 @@ impl Textures {
             tell(&went.iter().map(|(t, _)| t.id).collect());
         }
         went.into_iter().for_each(|(t, handoff)| self.retire_tagged(t, handoff));
+        if pressure_bytes != 0 {
+            tracing::info!("Cuba Libre HF2: superseded pool target queued for normal retirement hf2_rest_queued_bytes={pressure_bytes}");
+        }
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.

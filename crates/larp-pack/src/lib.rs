@@ -18,6 +18,11 @@ use larp_shader::{Container, FourCC, HwStage, NativeProgram};
 pub mod bindings;
 mod handed;
 mod ours;
+mod eh_tuning_rows;
+pub mod ssa_passes;
+#[cfg(test)]
+#[allow(dead_code)]
+mod ballots;
 
 const TAG: &[u8; 8] = b"HUSTLER2";
 const HEAD: u64 = 16;
@@ -197,6 +202,10 @@ const MADE_AS: [&str; 4] = [
 /// in the environment) and this crate. Then one of each program of ours: the program it stands for, and a digest of it. Kept beside a pack, it
 /// tells the next maker what of that pack is as it would make it ([`Before`]).
 pub fn recipe(card: Card) -> String {
+    recipe_for(card, ssa_passes::Savings::of_environment(ssa_passes::Driver::of(card)))
+}
+
+fn recipe_for(card: Card, savings: ssa_passes::Savings) -> String {
     set_card(card);
     let mut all = blake3::Hasher::new();
     let mut part = |b: &[u8]| {
@@ -205,10 +214,14 @@ pub fn recipe(card: Card) -> String {
     part(card.to_string().as_bytes());
     larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
     part(&emit::settings_hash(&emit::effective_settings()));
-    if card.no_rays { MAKER } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
+    let optimizations = savings.fingerprint();
+    if let Some(key) = optimizations { part(&key); }
+    if card.no_rays || optimizations.is_some() { MAKER } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
     let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
     let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
-    format!("all {}{ours}", all.finalize().to_hex())
+    let mut recipe = format!("all {}{ours}", all.finalize().to_hex());
+    eh_tuning_rows::recipe(&mut recipe);
+    recipe
 }
 
 /// A pack another version made of the same game for the same card, and its [`recipe`].
@@ -230,6 +243,7 @@ impl Before<'_> {
 
 /// Says for which card programs are made from now on, in the whole process, and how the renderer lays out its heap.
 pub fn set_card(card: Card) {
+    ssa_passes::choose(card);
     emit::set_view_heap_limit(LAST_VIEW);
     emit::set_view_title_limit(NULL_VIEW);
     emit::set_host_nvidia(card.nvidia);
@@ -340,6 +354,12 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     }
     if let Some(own) = ours::native(hash, native.stage) {
         beside(own, &mut out);
+    }
+    // Do not change paired Cuba hair inputs, shadow tiles, native overrides or raw/RT forms.
+    for made in out.iter_mut().flatten().filter(|m| !m.ours && matches!(m.form, USUAL | PACKED)
+        && !SUN_TILES.contains(&m.hash) && ![0x1df9_1ec8_1a67_8fd0, 0x3c0e_9845_3749_9224].contains(&m.hash)) {
+        eh_tuning_rows::tune(container, &native, made);
+        made.code = ssa_passes::saved(std::mem::take(&mut made.code));
     }
     // (The usual form last: [`Pack::kept`] takes it for the sign that all of the program is there.)
     out.sort_by_key(|m| m.as_ref().is_ok_and(|m| m.form == USUAL));
@@ -464,7 +484,7 @@ impl Half<'_> {
                 host if same(&host) => host,
                 _ => link(true).ok().filter(same).ok_or("it binds something else than the usual form")?,
             };
-            Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code: host.dxil, ours: false, form: JOINED, note: None })
+            Ok(Made { hash: self.hash, stage: self.stage, bindings: Vec::new(), code: ssa_passes::saved(host.dxil), ours: false, form: JOINED, note: None })
         };
         made().map_err(|why| Missing { hash: self.hash, stage: Some(self.stage), why: format!("half of a pair: {why}") })
     }
@@ -551,8 +571,9 @@ struct Pack {
 impl Pack {
     fn open(work: &Path, card: Card) -> std::io::Result<Self> {
         let open = |path: &Path| File::options().read(true).write(true).create(true).truncate(false).open(path);
-        let path = work.join(format!("programs-{card}"));
-        let (mut file, mut journal) = (open(&path)?, open(&work.join(format!("list-{card}")))?);
+        let key = blake3::Hash::from(identity(card)).to_hex();
+        let path = work.join(format!("programs-{card}-{key}"));
+        let (mut file, mut journal) = (open(&path)?, open(&work.join(format!("list-{card}-{key}")))?);
         let mut rows = Vec::new();
         journal.read_to_end(&mut rows)?;
         let len = file.metadata()?.len();
@@ -851,6 +872,7 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     }
     all.and(failed.map_or(Ok(()), Err)).and_then(|()| pack.finish(out)).map_err(of)?;
     tell(total, total);
+    if let Some(saved) = ssa_passes::take_total() { eprintln!("{}: {saved}", ssa_passes::SWITCH); }
     went.missing.sort_by_key(|m| (m.hash, m.stage));
     Ok(went)
 }
@@ -882,7 +904,7 @@ mod tests {
             files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
             all.finalize().to_hex()[..16].to_owned()
         };
-        const LOOKED_AT: &str = "7c1085d60d04d547";
+        const LOOKED_AT: &str = "8260c41368058118";
         assert_eq!(word(&MAKER), LOOKED_AT);
         // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
@@ -960,7 +982,7 @@ mod tests {
         let (path, end) = (pack.path.clone(), pack.at);
         drop(pack);
         // Half a row more, as a stop in the middle leaves it; and nothing of it is lost.
-        std::fs::File::options().append(true).open(at.0.join(format!("list-{CARD}"))).unwrap().write_all(&[1; 20]).unwrap();
+        std::fs::File::options().append(true).open(at.0.join(format!("list-{CARD}-{}", blake3::Hash::from(identity(CARD)).to_hex()))).unwrap().write_all(&[1; 20]).unwrap();
         let mut pack = Pack::open(&at.0, CARD).unwrap();
         assert_eq!((pack.at, pack.list.len()), (end, 5));
         assert_eq!(pack.kept(3).unwrap().unwrap()[0].code, b"three");
@@ -1017,6 +1039,16 @@ mod tests {
         assert_eq!(Pack::open(&new, CARD).unwrap().list.len(), 4);
         std::fs::write(&before, b"no pack").unwrap();
         assert!(Pack::open(&new, CARD).unwrap().take_over(&before, &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn v46_recipe_protects_the_old_pack() {
+        let stock = recipe_for(CARD, ssa_passes::Savings::NONE);
+        let optimized = recipe_for(CARD, ssa_passes::Savings::of(ssa_passes::Driver::Nvidia));
+        assert_ne!(stock, optimized);
+        let prior = Before { pack: Path::new("x"), recipe: &stock };
+        assert_eq!(prior.changed(&optimized), None);
+        assert_eq!(prior.changed(&stock), Some(HashSet::new()));
     }
 
     #[test]

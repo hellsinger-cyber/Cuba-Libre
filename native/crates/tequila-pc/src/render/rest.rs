@@ -29,6 +29,16 @@ const DOUBLED: u32 = 5;
 const MOST: usize = 24;
 const MOST_BYTES: u64 = 128 << 20;
 
+// HF2: at 15 fps, eight scans already span at least 6.4 s. Only consider
+// first-use pool targets whose complete set of pages has newer writers.
+// A single extra candidate fits inside the existing scan and byte limits.
+const HF2_IDLE: u32 = 8;
+const HF2_MAX: u64 = 32 << 20;
+
+fn hf2_pressure(hint: super::governor::Hint) -> bool {
+    hint.demoted_pressure && hint.mid_trim && hint.urgent && !hint.recovering
+}
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_TEXTURES_REST").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
@@ -189,6 +199,7 @@ pub(super) struct Pick {
     // the object table write lock. Normal retirements keep their old test.
     early_use: Option<(u32, u32)>,
     pub(super) handoff: bool,
+    pub(super) pressure: bool,
 }
 
 impl Pick {
@@ -298,7 +309,11 @@ impl Books {
             looked.visit
         };
         if visit.open == 0 {
-            return self.select(all, left, small, visit, false);
+            static ENABLED: OnceLock<bool> = OnceLock::new();
+            let pressure = left != Left::Enough
+                && *ENABLED.get_or_init(|| super::dlss_inputs::says("CUBA_HF2_REST"))
+                && hf2_pressure(super::governor::hint());
+            return self.scan_pool(all, left, small, visit, false, false, pressure);
         }
         let free = if left == Left::Short && (visit.close == 0 || now == visit.close) {
             card::memory_used().map_or(0, |[used, budget]| budget.saturating_sub(used))
@@ -324,6 +339,13 @@ impl Books {
     }
 
     fn select_pool<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool, visit: Visit, protect: bool, track: bool) -> Vec<Pick> {
+        self.scan_pool(all, left, small, visit, protect, track, false)
+    }
+
+    fn scan_pool<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool,
+        visit: Visit, protect: bool, track: bool, pressure: bool) -> Vec<Pick> {
+        let pressure = pressure && small && left != Left::Enough && visit.open == 0 && !protect && !track;
+        let mut extra = None;
         let grace = first_rest(small, left);
         let now = self.now.fetch_add(1, Relaxed);
         let all: Vec<_> = all.collect();
@@ -353,6 +375,21 @@ impl Books {
             let handoff = track && can_hurry && visit.handoff(now, used, written, turns.menu_write.load(Relaxed));
             let early = handoff || (can_hurry && visit.reclaim(now, used, written));
             if !normal && !early {
+                // A later writer on only a subset of pages is not enough for
+                // this expedited path. Reject future stamps and compare the
+                // exact same use/write pair again under the object-table lock.
+                if pressure && back == 0 && written != 0 && written <= used
+                    && now.saturating_sub(used) >= HF2_IDLE
+                    && ((1u64 << 20)..=HF2_MAX).contains(bytes)
+                    && !turns.pages.is_empty()
+                    && turns.pages.iter().all(|&page| {
+                        let stamp = last[page as usize];
+                        stamp > used.saturating_add(1) && stamp <= now
+                    })
+                    && extra.is_none_or(|(size, _, _, _)| *bytes > size)
+                {
+                    extra = Some((*bytes, n, used, written));
+                }
                 continue;
             }
             let after = if early { visit.close } else { 0 };
@@ -383,9 +420,15 @@ impl Books {
             sum += if fits { bytes } else { 0 };
             fits
         };
-        let picks: Vec<_> = may.into_iter().filter(fits).take(MOST).map(|(_, _, index, early_use)| Pick {
+        let mut picks: Vec<_> = may.into_iter().filter(fits).take(MOST).map(|(_, _, index, early_use)| Pick {
             index, early_use, handoff: track && visit.close != 0 && early_use.is_some_and(|(u, _)| u >= visit.close),
+            pressure: false,
         }).collect();
+        if let Some((bytes, index, used, written)) = extra
+            && picks.len() < MOST && bytes <= MOST_BYTES.saturating_sub(sum)
+        {
+            picks.push(Pick { index, early_use: Some((used, written)), handoff: false, pressure: true });
+        }
         if track && visit.close != 0 {
             // Selection only. textures::let_rest verifies identity and turns
             // under the write lock and reports actual retirement separately.
@@ -478,6 +521,70 @@ mod tests {
     }
 
     include!("rest_map_tests.rs");
+
+    #[test]
+    fn hf2_rest_requires_persistent_current_demotion() {
+        let active = super::super::governor::Hint {
+            demoted_pressure: true, mid_trim: true, urgent: true, ..Default::default()
+        };
+        assert!(hf2_pressure(active));
+        for h in [
+            Default::default(),
+            super::super::governor::Hint { demoted_pressure: false, ..active },
+            super::super::governor::Hint { mid_trim: false, ..active },
+            super::super::governor::Hint { urgent: false, ..active },
+            super::super::governor::Hint { recovering: true, ..active },
+        ] { assert!(!hf2_pressure(h)); }
+    }
+
+    #[test]
+    fn hf2_rest_requires_full_overwrite_and_rechecks_use() {
+        let b = Books::default();
+        let [a, x, y] = [vec![1, 2], vec![1], vec![2]].map(Turns::of);
+        a.written(1);
+        x.written(4);
+        y.written(2);
+        let all = [(1, &a, 8*MIB), (2, &x, MIB), (3, &y, MIB)];
+        let scan = |now, left, small, visit, on| {
+            b.now.store(now, Relaxed);
+            b.scan_pool(all.iter().copied(), left, small, visit, false, false, on)
+        };
+        let v = Visit::default();
+        assert!(scan(9, Short, true, v, true).is_empty());
+        y.written(5);
+        assert!(scan(8, Short, true, v, true).is_empty());
+        assert!(scan(9, Short, true, v, false).is_empty());
+        assert!(scan(9, Enough, true, v, true).is_empty());
+        assert!(scan(9, Short, false, v, true).is_empty());
+        assert!(scan(9, Short, true, Visit { open: 1, ..v }, true).is_empty());
+        let picks = scan(9, Short, true, v, true);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].index, 0);
+        assert!(picks[0].pressure && !picks[0].handoff && picks[0].valid(&b, &a, Short, true));
+        b.went(1, 8*MIB);
+        b.made(1, 8*MIB);
+        assert!(scan(10, Little, true, v, true).is_empty());
+        a.used(b.now());
+        assert!(!picks[0].valid(&b, &a, Short, true));
+    }
+
+    #[test]
+    fn hf2_rest_keeps_existing_batch_priority_and_bounds() {
+        let b = Books::default();
+        let [a, c, large, writer, old] = [1, 1, 1, 1, 1].map(|p| Turns::of(vec![p]));
+        for t in [&a, &c, &large] { t.written(5); }
+        writer.written(11);
+        old.written(1);
+        let mut all = vec![(1, &a, 2*MIB), (2, &c, HF2_MAX), (3, &large, HF2_MAX + 1), (4, &writer, MIB)];
+        b.now.store(13, Relaxed);
+        let p = b.scan_pool(all.iter().copied(), Short, true, Visit::default(), false, false, true);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].pressure && p[0].index == 1);
+        all.push((5, &old, MOST_BYTES));
+        let p = b.scan_pool(all.iter().copied(), Short, true, Visit::default(), false, false, true);
+        assert_eq!(p.len(), 1);
+        assert!(!p[0].pressure && p[0].index == 4);
+    }
 
     #[test]
     fn private_r5_earlier_retirement_still_requires_a_later_overwrite() {

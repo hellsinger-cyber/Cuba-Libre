@@ -112,8 +112,15 @@ pub struct LaunchOptions {
     pub async_compute: bool,
     /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
-    /// Choose between the two Private water history shaders at startup.
+    /// Legacy water preference retained for v4.3 profiles.
     pub fidelity_water: bool,
+    /// Engine only, pressure-aware Fidelity, or the previous Fidelity policy.
+    #[serde(default)]
+    pub water_mode: String,
+    /// Independent of the decoded texture cache. No changes to settings.ini.
+    pub gdeflate_cache_mode: String,
+    pub vipt_profile: String,
+    pub vipt_split: bool,
     /// Per-run Native light and shadow comparison. No settings.ini writes.
     pub private_light: String,
     /// Revert both v1.1 texture heap changes together for a same-scene comparison.
@@ -178,6 +185,18 @@ fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<St
 impl<'de> Deserialize<'de> for LaunchOptions {
     fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let mut options = LaunchOptions::deserialize(input)?;
+        // A missing value is a legacy profile. Keep the user's old visual choice.
+        if !matches!(options.water_mode.as_str(), "original" | "adaptive" | "fidelity") {
+            options.water_mode = if options.fidelity_water { "fidelity" } else { "original" }.into();
+        }
+        options.fidelity_water = options.water_mode != "original";
+        if !matches!(options.gdeflate_cache_mode.as_str(), "off" | "8gb" | "16gb" | "32gb" | "full") {
+            options.gdeflate_cache_mode = "off".into();
+        }
+        if !matches!(options.vipt_profile.as_str(), "off" | "light" | "normal" | "high" | "max") {
+            options.vipt_profile = "off".into();
+        }
+        if options.vipt_profile == "off" { options.vipt_split = false; }
         if let Ok(offset) = options.mip_bias_mode.parse::<f32>() {
             options.mip_bias = Some(offset);
             options.mip_bias_mode = "stable".into();
@@ -261,6 +280,10 @@ impl Default for LaunchOptions {
             async_compute: true,
             weather_fix: true,
             fidelity_water: true,
+            water_mode: "adaptive".into(),
+            gdeflate_cache_mode: "off".into(),
+            vipt_profile: "off".into(),
+            vipt_split: false,
             private_light: "smooth".into(),
             adaptive_heaps: true,
             rt_light_fix: false,
@@ -401,9 +424,8 @@ impl Config {
                 if !config.launch.workers_reviewed {
                     if review_workers(&mut config.launch) {
                         eprintln!(
-                            "launcher: subrender workers moved from an inherited explicit count to Auto: \
-                             more than 5 workers turn the game's async compute off (1 + 2n > 12 context slots); \
-                             Auto still runs 8 when async_compute_enabled is off in settings.ini"
+                            "launcher: migrated an inherited subrender worker count to Auto. \
+                             Native selects workers and checks context sharing at startup."
                         );
                     }
                     dirty = true;
@@ -883,12 +905,9 @@ pub fn migrate_vodka_cache_dir(paths: &mut Paths, base: &Path) -> bool {
 
 pub const VODKA_PROFILE_DIR: &str = "app.skuza.vodka";
 
-/// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
-/// subrender workers by default, indistinguishable from a choice; with async
-/// compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
-/// async compute queue is switched off without a word. Such a profile goes to
-/// Auto (5 with async compute, 8 when the game's own async compute is off).
-/// Returns whether the count changed. A later explicit choice is kept.
+/// Profiles before 0.3.0 saved a default of eight workers as if explicitly
+/// selected. Preserve the one-time move to Auto for those legacy profiles.
+/// Current profiles keep manual counts even when async compute is requested.
 fn review_workers(launch: &mut LaunchOptions) -> bool {
     launch.workers_reviewed = true;
     if launch.subrender_workers > 5 && launch.async_compute {

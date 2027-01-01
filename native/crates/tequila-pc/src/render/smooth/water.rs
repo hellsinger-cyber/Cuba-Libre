@@ -3,8 +3,8 @@
 //! wave, and its own frames before (`shaders/water_gather.hlsl`).
 //!
 //! All it takes is in the table of the engine's step, right behind which it runs. Points that are no water keep what the engine wrote.
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::super::engine::Pipe;
 use super::super::passes::{Is, Pass, texture, turn_pair};
 use super::super::rays;
-use super::super::recorder::Recorder;
+use super::super::recorder::{Lists, Recorder};
 use super::super::records::Says;
 use super::super::textures::Tex;
 use super::{held, size};
@@ -44,7 +44,7 @@ const WATER_16: &[u8] = include_bytes!("../../../shaders/water_16.dxil");
 #[cfg(test)]
 const DRY_TILES: &[u8] = include_bytes!("../../../shaders/water_r10.dxil");
 fn fidelity_enabled() -> bool {
-    std::env::var("TEQUILA_R6_WATER").as_deref() != Ok("0")
+    matches!(super::water_mode(), super::WaterMode::Adaptive | super::WaterMode::Fidelity)
 }
 const WORDS: usize = 33;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -221,6 +221,8 @@ impl Water<'_> {
 }
 
 struct History {
+    // The actual list owner. An absent owner is only used by synchronous GPU tests.
+    owner: Option<Weak<dyn Lists>>,
     size: [u32; 2],
     /// Light, and of how many rays it is, in turns.
     pictures: [ID3D12Resource; 2],
@@ -233,13 +235,104 @@ struct Kept {
     pass: Option<Pass>,
     history: Option<History>,
     /// Those that lists on their way may still use.
-    left: Vec<(Instant, History)>,
+    left: Vec<(Arc<Instant>, History)>,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
 unsafe impl Send for Kept {}
 
 static KEPT: Mutex<Kept> = Mutex::new(Kept { pass: None, history: None, left: Vec::new() });
+
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+fn retire(k: &mut Kept, pending: &AtomicBool, reason: &str) {
+    if !k.left.is_empty() { return; }
+    if let Some(h) = k.history.take() {
+        // All recordings using this pair opened their list before this cutoff.
+        // No subsequent recording can see the detached history.
+        k.left.push((Arc::new(Instant::now()), h));
+        pending.store(true, Ordering::Release);
+        tracing::info!(reason, "Cuba Libre 4.4 water history detached, awaiting list completion");
+    }
+}
+
+pub(super) fn collect(pressure: bool) {
+    if pressure || PENDING.load(Ordering::Acquire) {
+        collect_from(&KEPT, &PENDING, pressure);
+    }
+}
+
+fn collect_from(slot: &Mutex<Kept>, pending: &AtomicBool, pressure: bool) {
+    let (marker, owner) = {
+        let Ok(mut k) = slot.try_lock() else { return };
+        if pressure { retire(&mut k, pending, "sustained pressure"); }
+        let Some((marker, h)) = k.left.first() else { return };
+        (marker.clone(), h.owner.as_ref().and_then(Weak::upgrade))
+    };
+    // Submission::through includes unsent and recording lists. land_after returns
+    // each pair only after its own queue fence and any dependent queues complete.
+    // Never call it under KEPT, never force a flush, never guess from elapsed time.
+    let Some(owner) = owner else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("Cuba Libre 4.4 water owner unavailable, retaining history"));
+        return;
+    };
+    if !owner.through(*marker) { return; }
+    let Ok(mut k) = slot.try_lock() else { return };
+    if !k.left.first().is_some_and(|(m, _)| Arc::ptr_eq(m, &marker)) { return; }
+    if let Some((_, h)) = k.left.pop() {
+        pending.store(false, Ordering::Release);
+        drop(k);
+        let kib = u64::from(h.size[0]) * u64::from(h.size[1]) * 16 / 1024;
+        drop(h);
+        tracing::info!(v44_water_released_kib = kib, "Cuba Libre 4.4 water history released after list completion");
+    }
+}
+
+#[test]
+fn v44_water_history_waits_for_recording_and_all_queue_fences() {
+    use super::super::recorder::Open;
+    struct Gate(AtomicBool, AtomicBool);
+    impl Lists for Gate {
+        fn open(&self, _: bool) -> Result<Open, String> { unreachable!() }
+        fn send(&self, _: Open, _: usize) { unreachable!() }
+        fn waste(&self, _: Open) { unreachable!() }
+        fn still(&self, _: &mut dyn FnMut()) -> Result<(), [usize; 2]> { panic!("no wait") }
+        fn through(&self, _: Instant) -> bool {
+            self.0.load(Ordering::Acquire) && self.1.load(Ordering::Acquire)
+        }
+    }
+    let gpu = crate::render::testgpu::Gpu::get().expect("water requires a D3D12 device");
+    let gate = Arc::new(Gate(AtomicBool::new(false), AtomicBool::new(false)));
+    let owner: Arc<dyn Lists> = gate.clone();
+    let pending = AtomicBool::new(false);
+    let size = [64, 48];
+    let make = || History {
+        owner: Some(Arc::downgrade(&owner)), size, turn: 0, last: None,
+        pictures: [(); 2].map(|_| texture(&gpu.device, size, FORMAT).unwrap()),
+    };
+    let slot = Mutex::new(Kept { pass: None, history: Some(make()), left: Vec::new() });
+    let recording = slot.lock().unwrap();
+    collect_from(&slot, &pending, true);
+    assert!(recording.history.is_some());
+    drop(recording);
+    collect_from(&slot, &pending, true);
+    assert!(pending.load(Ordering::Acquire));
+    assert!(slot.lock().unwrap().history.is_none());
+    gate.0.store(true, Ordering::Release);
+    collect_from(&slot, &pending, false);
+    assert_eq!(slot.lock().unwrap().left.len(), 1);
+    gate.1.store(true, Ordering::Release);
+    collect_from(&slot, &pending, false);
+    assert!(!pending.load(Ordering::Acquire));
+    assert!(slot.lock().unwrap().left.is_empty());
+    // Missing owner cannot prove completion, even when both gates had been open.
+    slot.lock().unwrap().history = Some(make());
+    drop(owner);
+    drop(gate);
+    collect_from(&slot, &pending, true);
+    assert_eq!(slot.lock().unwrap().left.len(), 1);
+}
 
 // Prepare the fixed program without reserving any resolution-dependent textures.
 // pc-ahead may lose a race to record() if the user skips the warmup. Never hold
@@ -302,25 +395,39 @@ fn r21_water_warms_only_the_program_without_blocking_or_replacing_a_live_pass() 
     assert!(kept.pass.is_some() && kept.history.is_none() && kept.left.is_empty());
 }
 
-/// Records it; all textures are at home, before and after.
+#[cfg(test)]
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w: &Water) -> Result<(), String> {
+    record_on(device, list, w, None)
+}
+
+/// Records it; all textures are at home, before and after.
+fn record_on(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w: &Water, owner: Option<&Arc<dyn Lists>>) -> Result<(), String> {
     w.fits()?;
     let of = size(w.lit);
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    if owner.is_some() && super::paused() { return Err("water recovery pending".into()); }
+    if let Some(h) = &kept.history
+        && let (Some(prior), Some(current)) = (&h.owner, owner)
+        && !Weak::ptr_eq(prior, &Arc::downgrade(current))
+    {
+        return Err("different list owner for water history".into());
+    }
     if kept.history.as_ref().is_some_and(|h| h.size != of) {
         if !kept.left.is_empty() { return Err("another water resize is pending".into()); }
-        kept.left.extend(kept.history.take().map(|h| (Instant::now(), h)));
+        retire(kept, &PENDING, "resize");
     }
     let first_history = kept.history.is_none();
     if first_history {
+        if owner.is_some() && !kept.left.is_empty() && super::water_mode() == super::WaterMode::Adaptive {
+            return Err("previous water history still in flight".into());
+        }
         let cost = u64::from(of[0]) * u64::from(of[1]) * 16;
         if cost > (64 << 20) || super::super::card::memory_used().is_some_and(|[used, budget]| {
             budget != 0 && budget.saturating_sub(used) < (256 << 20) + cost
         }) { return Err("insufficient headroom for water history".into()); }
         let [a, b] = [(); 2].map(|()| texture(device, of, FORMAT));
-        kept.history = Some(History { size: of, pictures: [a?, b?], turn: 0, last: None });
+        kept.history = Some(History { owner: owner.map(Arc::downgrade), size: of, pictures: [a?, b?], turn: 0, last: None });
     }
     if kept.pass.is_none() {
         kept.pass = Some(if fidelity_enabled() {
@@ -498,7 +605,7 @@ impl Recorder {
             let mut done = Err("there is no list".to_owned());
             self.aside(&all, |list| {
                 rays::barrier(list);
-                done = record(&r.device, list, &w);
+                done = record_on(&r.device, list, &w, Some(&r.lists));
             });
             done
         }

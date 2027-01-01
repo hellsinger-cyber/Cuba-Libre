@@ -1,9 +1,11 @@
 //! How large the title draws its world under its own temporal upscaler (`LARP_PC_SCALE`).
 //!
-//! The title draws at two thirds of the output's width and height and leaves the rest to an upscaler of its own: a number in the code that
+//! By default the title draws at two thirds of the output's width and height and leaves the rest to an upscaler of its own: a number in the code that
 //! sets that upscaler up. A console that shows 3840x2160 draws 2560x1440 that way; a PC that shows 2560x1440 gets 1706x960. With
 //! `LARP_PC_SCALE=1` it draws every pixel of the output, and its upscaler is left with what it does besides, the smoothing of edges. The
 //! title makes its targets for the number it finds, so it is changed before the title runs.
+//! Explicit Upscaler Off can instead use native temporal AA via render/true_native.rs.
+//! A user-supplied LARP_PC_SCALE always takes precedence over that default.
 //!
 //! As in Tequila's larp-hle settings, `scaling_mode` goes to the title's ratio field alone. It must not also change this upscaler or ask for a second reset.
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
@@ -35,6 +37,11 @@ fn asked(value: Option<&str>) -> Result<Option<f32>, String> {
 /// The default for the output size and an optional explicit override, both known at start.
 static OTHERWISE: AtomicU32 = AtomicU32::new(TWO_THIRDS.to_bits());
 static FIXED: AtomicU32 = AtomicU32::new(0);
+
+/// Distinguish an intentional override (including 2/3) from the default, even if the bits match.
+pub(crate) fn overridden() -> bool {
+    FIXED.load(Relaxed) != 0
+}
 
 /// How large the title is to draw under its own upscaler, as the bits of a number.
 pub(crate) fn wished() -> u32 {

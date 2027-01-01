@@ -667,6 +667,34 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let _ = LOADED.set(loaded);
 }
 
+/// Fast-Stream deliberately bypasses all active mods, including plugin hosts
+/// that can install texture callbacks after launch. A failed discovery is unsafe.
+pub(crate) fn fast_stream_clean() -> bool {
+    let Some(program) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned)) else { return false };
+    let named = std::env::var_os("LARP_MODS_DIR").filter(|p| !p.is_empty()).map(PathBuf::from);
+    if LOADED.get().is_some_and(|mods| !mods.is_empty()) { return false; }
+    for dir in [Some(program.as_path()), tequilas(&program)].into_iter().flatten() {
+        if ROOT_PROXIES.iter().chain(ASI_HOSTS).any(|p| dir.join(p).try_exists().unwrap_or(true)) {
+            return false;
+        }
+    }
+    for dir in dirs_of(named, Some(&program)) {
+        match std::fs::read_dir(dir) {
+            Ok(items) => for item in items {
+                let Ok(entry) = item else { return false };
+                let p = entry.path();
+                if p.is_dir() || !p.extension().is_some_and(|ext|
+                    ["txt", "json", "ini", "md", "log", "disabled"].iter().any(|e| ext.eq_ignore_ascii_case(e))) {
+                    return false;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// To an error while the game starts: that a mod may be behind it, if there is one.
 pub fn blamed(why: String) -> String {
     with_mods(why, LOADED.get().map_or(&[], Vec::as_slice))

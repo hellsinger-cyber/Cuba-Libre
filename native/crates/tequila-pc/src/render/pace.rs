@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Threading::{
 
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
+const FLIP: u32 = 2;
 /// The engine begins its frame although the wait's time was up.
 const BEGINS_ANYWAY: u32 = 2;
 /// The shortest frame the engine asks for.
@@ -215,6 +216,115 @@ impl Clock {
     }
 }
 
+// Adapted from the pre-input pacing in Ememas07/tequila 27310bc (GPL-3.0-or-later).
+// The existing flip clock remains authoritative. Trade only observed spare
+// time for later input, never a second full wait or a second frame limiter.
+const SAMPLES: usize = 6;
+const MAX_SHIFT: Duration = Duration::from_millis(6);
+static INPUT: Mutex<Option<InputBeat>> = Mutex::new(None);
+static INPUT_WAITS: AtomicU64 = AtomicU64::new(0);
+static INPUT_US: AtomicU64 = AtomicU64::new(0);
+
+fn preinput() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt2() && !smooth() && on("LARP_PC_PREINPUT_PACE"))
+}
+
+fn capped_period(cap: Option<u32>, asked: Duration, loading: Duration) -> Option<Duration> {
+    let fps = cap.filter(|n| (10..=1000).contains(n))?;
+    // Keep engine-driven film, idle and loading rates on their own clocks.
+    (asked <= SIXTIETH && loading.is_zero()).then(|| Duration::from_secs(1) / fps)
+}
+
+#[derive(Default)]
+struct InputBeat {
+    every: Duration,
+    last_flip: Option<Instant>,
+    fresh: bool,
+    beat: Option<Instant>,
+    waits: [Duration; SAMPLES],
+    next: usize,
+}
+
+impl InputBeat {
+    fn flip(&mut self, every: Duration, left: Duration, now: Instant) {
+        if self.every != every || left.is_zero()
+            || self.last_flip.is_some_and(|last| now.saturating_duration_since(last) >= every * 2)
+        {
+            *self = Self { every, ..Self::default() };
+        }
+        self.last_flip = Some(now);
+        self.fresh = true;
+        self.waits[self.next] = left;
+        self.next = (self.next + 1) % SAMPLES;
+    }
+
+    fn deadline(&mut self, now: Instant) -> Option<Instant> {
+        if !std::mem::take(&mut self.fresh) { return None }
+        let last = self.last_flip?;
+        if now.saturating_duration_since(last) >= self.every * 2 {
+            *self = Self::default();
+            return None;
+        }
+        let previous = self.beat.replace(now)?;
+        let reserve = (self.every / 8).clamp(Duration::from_millis(2), Duration::from_millis(4));
+        let slack = self.waits.iter().copied().min()?.saturating_sub(reserve);
+        if slack <= Duration::from_micros(250) { return None }
+        // Move the beat by at most half the measured surplus once a round.
+        // Retain a common deadline between corrections. A slow tick does
+        // not create a debt. Require a fresh flip for every wait.
+        let shift = if self.next == 0 { slack / 2 } else { Duration::ZERO };
+        let target = (previous + self.every + shift).min(now + slack.min(MAX_SHIFT));
+        if target <= now { return None }
+        self.beat = Some(target);
+        Some(target)
+    }
+}
+
+fn input_state() -> std::sync::MutexGuard<'static, Option<InputBeat>> {
+    INPUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn playing() -> bool {
+    super::frames::world_drawn() && !super::idle::resting() && !crate::panels::open()
+        && !tequila_input::paused() && !tequila_input::on_loading_screen() && !crate::trainer::cutscene_plays()
+}
+
+// Do not mistake LARP_UNFOCUSED_FPS for a foreground gameplay cap.
+fn foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0;
+    // SAFETY: a window query, with storage for its process identifier.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+fn eligible(period: Option<Duration>, every: Duration, reflex: bool, generated: u32, refresh: bool) -> bool {
+    period == Some(every) && !reflex && generated == 0 && !refresh
+}
+
+/// Called once from the existing game tick, before its first input read.
+pub(super) fn before_input(reflex: bool) {
+    if !preinput() { return }
+    let Some(every) = input_state().as_ref().map(|state| state.every) else { return };
+    // Recheck the live limit and all competing holders after an in-game change.
+    if reflex || !eligible(capped_period(super::frames::most(), SIXTIETH, Duration::ZERO), every,
+        reflex, super::generate::asked().0, super::refresh::interval() != 0 || super::refresh::holds()) || !playing() || !foreground()
+    {
+        *input_state() = None;
+        return;
+    }
+    let now = Instant::now();
+    let until = input_state().as_mut().filter(|s| s.every == every).and_then(|s| s.deadline(now));
+    if let Some(until) = until {
+        hold_to(until);
+        let us = now.elapsed().as_micros() as u64;
+        INPUT_WAITS.fetch_add(1, Relaxed);
+        INPUT_US.fetch_add(us, Relaxed);
+        SLEPT.fetch_add(us, Relaxed);
+    }
+}
+
 /// See the module.
 pub(super) struct Pace {
     clock: Mutex<Clock>,
@@ -271,15 +381,26 @@ impl Pace {
         let loading = loading_cap();
         static AFRESH: OnceLock<bool> = OnceLock::new();
         let rules = Rules { opt2: opt2(), smooth: smooth(), afresh: *AFRESH.get_or_init(|| on("LARP_FLIP_REBASE")) };
-        let (turn, now, every) = {
+        let (turn, now, every, period) = {
             let mut c = self.clock();
             let now = Instant::now();
             // (The player may have changed it.)
-            let every = scheduled(length(c.asked, (self.cap)()), loading, super::vblanks::paced);
-            (c.begin(place, limit, every, now, rules), now, every)
+            let cap = (self.cap)();
+            let every = scheduled(length(c.asked, cap), loading, super::vblanks::paced);
+            let period = capped_period(cap, c.asked, loading);
+            (c.begin(place, limit, every, now, rules), now, every, period)
         };
         let left = turn.left;
         let came = left <= limit;
+        if event == FLIP && preinput() {
+            if came && limit >= every && period.is_some() && eligible(period, every, super::reflex::now() != 0,
+                super::generate::asked().0, super::refresh::interval() != 0 || super::refresh::holds()) && playing()
+            {
+                input_state().get_or_insert_with(InputBeat::default).flip(every, left, now);
+            } else {
+                *input_state() = None;
+            }
+        }
         let slept = left.min(limit);
         // Only time actual positive picture waits. Frame polls, tickhold
         // and refresh waits are different paths and must not be added here.
@@ -314,7 +435,7 @@ impl Pace {
             (c.asked, c.every)
         };
         let [with, at_once, without, time] = self.counts.each_ref().map(|c| c.load(Relaxed));
-        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all", time / 1000)
+        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all; v421_preinput_ticks={} v421_preinput_us={}", time / 1000, INPUT_WAITS.load(Relaxed), INPUT_US.load(Relaxed))
     }
 }
 
@@ -416,6 +537,56 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn v421_only_explicit_cap_without_another_pacer() {
+        let period = |cap| capped_period(cap, SIXTIETH, Duration::ZERO);
+        assert_eq!(period(None), None);
+        assert_eq!(period(Some(0)), None);
+        assert_eq!(period(Some(5)), None);
+        assert_eq!(period(Some(50)), Some(20 * MS));
+        assert_eq!(capped_period(Some(50), 33 * MS, Duration::ZERO), None);
+        assert_eq!(capped_period(Some(50), SIXTIETH, SIXTIETH), None);
+        let ok = |fps, reflex, extra, refresh| eligible(period(fps), 20 * MS, reflex, extra, refresh);
+        assert!(ok(Some(50), false, 0, false));
+        assert!(!ok(None, false, 0, false));
+        assert!(!ok(Some(60), false, 0, false));
+        assert!(!ok(Some(50), true, 0, false));
+        for extra in 1..=3 { assert!(!ok(Some(50), false, extra, false)); }
+        assert!(!ok(Some(50), false, 0, true));
+    }
+
+    #[test]
+    fn v421_slack_requires_six_good_flips_and_is_spent_only_once() {
+        let start = Instant::now();
+        let mut state = InputBeat::default();
+        for i in 0..6 {
+            let now = start + MS * (20 * i);
+            state.flip(20 * MS, 10 * MS, now);
+            let shift = state.deadline(now).map(|d| d - now);
+            assert_eq!(shift, (i == 5).then_some(Duration::from_micros(3750)));
+            assert_eq!(state.deadline(now), None);
+        }
+        let late = start + MS * 125;
+        state.flip(20 * MS, 10 * MS, late);
+        assert_eq!(state.deadline(late), None);
+    }
+
+    #[test]
+    fn v421_no_wait_after_a_miss_change_or_stale_sample() {
+        let start = Instant::now();
+        for (next, left, lag) in [(50, 0, 0), (40, 35, 0), (50, 35, 100), (50, 4, 0)] {
+            let mut state = InputBeat::default();
+            for i in 0..6 {
+                let now = start + MS * (50 * i);
+                state.flip(50 * MS, 35 * MS, now);
+                if let Some(at) = state.deadline(now) { assert_eq!(at - now, MAX_SHIFT); }
+            }
+            let now = start + MS * 300;
+            state.flip(MS * next, MS * left, now);
+            assert_eq!(state.deadline(now + MS * lag), None);
+        }
+    }
 
     #[test]
     fn loading_screen_fps_defaults_to_sixty_and_accepts_zero_or_valid_overrides() {

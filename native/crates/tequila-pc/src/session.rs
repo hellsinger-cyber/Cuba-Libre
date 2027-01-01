@@ -45,7 +45,7 @@ fn program() -> Option<String> {
 }
 
 /// SHA-256, which Windows has.
-fn sum(bytes: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn sum(bytes: &[u8]) -> Option<[u8; 32]> {
     let mut sum = [0; 32];
     // SAFETY: a plain calculation over bytes of ours, into a place of ours.
     let answer = unsafe {

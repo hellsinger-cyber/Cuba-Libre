@@ -103,6 +103,19 @@ const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
 const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 // Drill-specific controls identified by @Strykus in PR #1084.
 const DEFAULT_DRILL_SIGNATURE: [u32; 3] = [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F];
+// Scripted camera and trigger input adapted from Tequila Native RC2, d0396d1 (GPL-3.0-or-later).
+/// The right stick as scripts read it.
+const SCRIPT_RIGHT_STICK: [u32; 2] = [joaat("INPUT_SCRIPT_RIGHT_AXIS_X"), joaat("INPUT_SCRIPT_RIGHT_AXIS_Y")];
+/// Controls on the triggers and the left stick that only scripted scenes and minigames read.
+const SCRIPTED_SCENE_HASHES: [u32; 7] = [
+    HASH_SCRIPT_LT,
+    HASH_SCRIPT_RT,
+    joaat("INPUT_MINIGAME_ACTION"),
+    joaat("INPUT_MINIGAME_LEFT_ACTION"),
+    joaat("INPUT_MINIGAME_MOVE_LR"),
+    joaat("INPUT_MINIGAME_MOVE_UD"),
+    joaat("INPUT_MINIGAME_RIGHT_ACTION"),
+];
 
 /// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
@@ -496,6 +509,8 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static TRIGGER_CONTEXT: AtomicU8 = AtomicU8::new(TriggerContext::Idle as u8);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
+/// The control through which a scripted scene reads the right stick now (0: none).
+static SCENE_STICK: AtomicU32 = AtomicU32::new(0);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
 static SLOT_USES_BUTTON: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(false) }; SLOT_COUNT];
@@ -520,6 +535,10 @@ struct EngineState {
     controls_ptr: u64,
     layout_seat: Option<Seat>,
     logged_layouts: [Option<PadLayout>; 3],
+    /// What the game last said of its layout, on foot, in a car and in a boat.
+    known_layouts: [Option<PadLayout>; 3],
+    /// Scans in a row without any active button of the seat's table.
+    silent_scans: u64,
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
@@ -538,6 +557,30 @@ struct EngineState {
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
     sources_registered: bool,
+}
+
+// Adapted from Tequila Native #155 by kole07139 (GPL-3.0-or-later).
+impl EngineState {
+    /// The layout after a scan. Its buttons go off and come back with the weapon wheel, a car's door or a scene, and by then a key
+    /// may be down already: until the game says something else, what it said last holds. After [`SCAN_CADENCE`] scans that say
+    /// nothing at all the keys are literal, for whatever took the buttons away.
+    fn settle_layout(&mut self, masks: &LayoutMasks, slot: usize) -> PadLayout {
+        let now = masks.resolve(self.layout_seat);
+        let known = &mut self.known_layouts[slot];
+        if masks.silent() {
+            self.silent_scans += 1;
+            return known.filter(|_| self.silent_scans <= SCAN_CADENCE).unwrap_or(now);
+        }
+        self.silent_scans = 0;
+        if let Some(last) = *known && masks.allow(last) {
+            return last;
+        }
+        // (Buttons that cannot be told apart leave the keys literal, which says nothing about the game.)
+        if masks.allow(now) {
+            *known = Some(now);
+        }
+        now
+    }
 }
 
 fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
@@ -574,6 +617,12 @@ impl StickContext {
 
 pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
+}
+
+/// A scripted scene reads the right stick now, whether or not the gameplay camera's look is still on beside it.
+/// That alone does not say whose the mouse is: the look is meant for as long as the gameplay camera is the one shown.
+pub(crate) fn scene_reads_right_stick() -> bool {
+    SCENE_STICK.load(Ordering::Acquire) != 0
 }
 
 /// Publish literal routing and pressure together so a poll cannot mix two frames.
@@ -616,6 +665,20 @@ impl PadLayout {
 
     pub(crate) fn source(self, from: u8) -> u8 {
         from ^ ((self.0 >> (4 * from)) & 15) as u8
+    }
+
+    /// The same layout with LT (9) and RT (12) on themselves. What shares a cycle with one of them stays literal too,
+    /// so no two sources meet on one button that did not before.
+    pub(crate) fn with_literal_triggers(self) -> Self {
+        let mut result = Self::default();
+        for from in 0..14 {
+            let to = self.source(from);
+            let moves_a_trigger = std::iter::successors(Some(from), |&at| Some(self.source(at))).take(16).any(|at| matches!(at, 9 | 12));
+            if !moves_a_trigger {
+                result.set(from, to);
+            }
+        }
+        result
     }
 
     fn set(&mut self, from: u8, to: u8) {
@@ -747,6 +810,12 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                 TRIGGER_CONTEXT.store(triggers as u8, Ordering::Release);
                 tracing::info!(?triggers, "native actions: trigger minigame context switched");
             }
+            if SCENE_STICK.swap(scan.scene_stick, Ordering::Release) != scan.scene_stick {
+                tracing::info!(
+                    control_hash = format_args!("{:#010x}", scan.scene_stick),
+                    "native actions: right stick of a scripted scene changed"
+                );
+            }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
@@ -765,20 +834,24 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             }
             let patch_native = cfg.enabled && subscribed;
             if changed {
-                LAYOUT.store(0, Ordering::Release);
+                st.silent_scans = 0;
+                let known = layout_seat.and_then(|seat| Some(PadLayout::tag(seat) | st.known_layouts[layout_slot(seat)]?.0));
+                LAYOUT.store(known.unwrap_or(0), Ordering::Release);
             }
-            if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
+            let rescan = due_scan || changed;
+            // The weapon wheel takes the buttons away, and no key goes by the layout while it is open.
+            let read_pad = (rescan || st.silent_scans > 0) && !crate::mouselook::radial_wheel_active();
+            let pad_seat = layout_seat.filter(|_| read_pad);
+            let patch_native_now = rescan && patch_native;
+            if pad_seat.is_some() || patch_native_now {
                 if let Some((count, cptr)) = controls_header(base as u64) {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
-                    if let Some(seat) = layout_seat {
-                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
+                    if let Some(seat) = pad_seat {
+                        let slot = layout_slot(seat);
+                        let masks = read_layout(base as u64, count, cptr, &st, &candidates);
+                        let layout = st.settle_layout(&masks, slot);
                         let packed = PadLayout::tag(seat) | layout.0;
                         LAYOUT.store(packed, Ordering::Release);
-                        let slot = match seat {
-                            Seat::Driver => 1,
-                            Seat::BoatDriver => 2,
-                            _ => 0,
-                        };
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
                             tracing::info!(
@@ -788,7 +861,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                             );
                         }
                     }
-                    if patch_native {
+                    if patch_native_now {
                         bind_actions(base, &mut st, count, cptr, &candidates);
                     }
                 } else {
@@ -967,6 +1040,15 @@ fn choose_pad_source(sources: u16, preferred: u8) -> Option<u8> {
     }
 }
 
+/// Where [`EngineState`] keeps the layout of a seat.
+fn layout_slot(seat: Seat) -> usize {
+    match seat {
+        Seat::Driver => 1,
+        Seat::BoatDriver => 2,
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 struct LayoutMasks {
     common: [u16; 14],
@@ -979,6 +1061,21 @@ impl LayoutMasks {
         masks[usize::from(target.source)] |= mask;
     }
 
+    /// The buttons a source has now, a seat's own controls first.
+    fn of(&self, from: usize) -> u16 {
+        if self.specific[from] != 0 { self.specific[from] } else { self.common[from] }
+    }
+
+    /// No control of the table has a button now.
+    fn silent(&self) -> bool {
+        (0..self.common.len()).all(|from| self.of(from) == 0)
+    }
+
+    /// Every button there is lies where `layout` has it.
+    fn allow(&self, layout: PadLayout) -> bool {
+        (0..self.common.len()).all(|from| self.of(from) == 0 || self.of(from) & (1 << layout.source(from as u8)) != 0)
+    }
+
     fn resolve(&self, seat: Option<Seat>) -> PadLayout {
         let foot = seat == Some(Seat::None);
         // Standard moves sprint A -> LS, crouch LS -> B and jump X -> A.
@@ -988,8 +1085,8 @@ impl LayoutMasks {
         let standard = foot && self.common[6] == 1 << 10
             && self.common[10] == 1 << 5 && self.common[7] == 1 << 6;
         let mut layout = PadLayout::default();
-        for (from, (&common, &specific)) in self.common.iter().zip(&self.specific).enumerate() {
-            let mask = if specific != 0 { specific } else { common };
+        for from in 0..self.common.len() {
+            let mask = self.of(from);
             if standard && from == 5 && (mask == 0 || mask & (1 << 7) != 0) {
                 layout.set(5, 7);
             } else if let Some(to) = choose_pad_source(mask, from as u8) {
@@ -1011,7 +1108,7 @@ impl LayoutMasks {
 }
 
 /// Read only. The game's save and physical controller mappings stay intact.
-unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> PadLayout {
+unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> LayoutMasks {
     let mut masks = LayoutMasks::default();
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
@@ -1021,17 +1118,19 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
             masks.include(target, mask);
         }
     }
-    masks.resolve(st.layout_seat)
+    masks
 }
 
 struct MinigameScan {
     stick: (StickContext, Option<u16>),
     trigger_pair: bool,
     drill_marker: bool,
+    /// The hash of the control through which a scripted scene reads the right stick (0: none).
+    scene_stick: u32,
 }
 
 impl MinigameScan {
-    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false };
+    const IDLE: Self = Self { stick: (StickContext::Idle, None), trigger_pair: false, drill_marker: false, scene_stick: 0 };
 
     fn triggers(&self, on_foot: bool, overlay_paused: bool, previous: TriggerContext) -> TriggerContext {
         // The drill marker can disappear during a squeeze. Keep confirmation alive
@@ -1102,6 +1201,9 @@ unsafe fn scan_minigame_active_in_map(
     let mut script_lt = false;
     let mut script_rt = false;
     let mut drill_marker = false;
+    let mut scripted_scene = false;
+    let mut script_stick = None;
+    let mut other_stick = None;
     let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
@@ -1146,8 +1248,17 @@ unsafe fn scan_minigame_active_in_map(
                             script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
                             script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
                             drill_marker |= DEFAULT_DRILL_SIGNATURE.contains(&hash);
+                            scripted_scene |= SCRIPTED_SCENE_HASHES.contains(&hash);
                         }
                         continue;
+                    }
+                    if controls_ptr != 0 && usize::from(ctl) < controls_count && !camera_look_ctls.contains(&ctl) {
+                        let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
+                        if SCRIPT_RIGHT_STICK.contains(&hash) {
+                            script_stick.get_or_insert(hash);
+                        } else if hash != RADIO_STICK_HASH {
+                            other_stick.get_or_insert(hash);
+                        }
                     }
                     if minigame_ctls.contains(&ctl) {
                         // Finish the same scan in case trigger records follow.
@@ -1179,7 +1290,9 @@ unsafe fn scan_minigame_active_in_map(
     } else {
         (StickContext::Idle, None)
     };
-    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker }
+    // Another control of the stick counts only beside one that says a scene is on: some are active in normal play, too.
+    let scene_stick = script_stick.or(other_stick.filter(|_| scripted_scene)).unwrap_or(0);
+    MinigameScan { stick, trigger_pair: script_lt && script_rt, drill_marker, scene_stick }
 }
 
 /// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
@@ -1906,7 +2019,7 @@ mod tests {
         }
         let scan = |controls: &[[u8; CONTROL_SIZE]; 4], mappings: &[[u64; 9]; 4]| {
             let candidates = mappings.each_ref().map(|mapping| mapping.as_ptr() as u64);
-            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }
+            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }.resolve(foot)
         };
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         assert_eq!(scan(&controls, &mappings), standard, "active chord");
@@ -1953,6 +2066,47 @@ mod tests {
             masks.common[missing] = 0;
             assert_eq!(masks.resolve(foot), classic);
         }
+    }
+
+    #[test]
+    fn a_layout_outlasts_the_weapon_wheel_and_a_car_and_gives_way_to_another() {
+        let of = |routes: &[(u8, u8)]| {
+            let mut masks = LayoutMasks::default();
+            for &(from, to) in routes {
+                masks.include(LayoutTarget { source: from, specific: false }, 1 << to);
+            }
+            masks
+        };
+        let classic = PadLayout::default();
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
+        let played = || of(&[(6, 10), (10, 5), (7, 6), (5, 7), (11, 11)]);
+        let silent = LayoutMasks::default();
+        let mut st = EngineState { layout_seat: Some(Seat::None), ..Default::default() };
+        assert_eq!(st.settle_layout(&silent, 0), classic, "nothing is known yet");
+        assert_eq!(st.settle_layout(&played(), 0), standard);
+        // The buttons are off for a moment: the keys stay where they are.
+        for _ in 0..SCAN_CADENCE {
+            assert_eq!(st.settle_layout(&silent, 0), standard);
+        }
+        assert_eq!(st.settle_layout(&silent, 0), classic, "a longer scene has literal keys");
+        assert!(st.silent_scans > 0, "which is looked at every frame from then on");
+        assert_eq!(st.settle_layout(&played(), 0), standard);
+        assert_eq!(st.silent_scans, 0);
+        // Some of them are off: the others say that the layout is still the same one.
+        for some in [&[(6, 10)][..], &[(10, 5), (7, 6)], &[(6, 10), (10, 5)], &[(11, 11)]] {
+            assert_eq!(st.settle_layout(&of(some), 0), standard, "{some:?}");
+        }
+        // One is somewhere else: this is what counts, but it is not a whole layout to come back to.
+        assert_eq!(st.settle_layout(&of(&[(6, 7)]), 0), classic);
+        assert_eq!(st.known_layouts[0], Some(standard));
+        // Each seat has its own.
+        st.layout_seat = Some(Seat::Driver);
+        assert_eq!(st.settle_layout(&of(&[(6, 11), (11, 6)]), 1), PadLayout::with_routes(&[(6, 11), (11, 6)]));
+        assert_eq!(st.known_layouts[0], Some(standard));
+        // The player chose another layout in the game's settings.
+        st.layout_seat = Some(Seat::None);
+        assert_eq!(st.settle_layout(&of(&[(6, 6), (10, 10), (7, 7), (5, 5)]), 0), classic);
+        assert_eq!(st.settle_layout(&silent, 0), classic);
     }
 
     #[test]
@@ -2239,7 +2393,7 @@ mod tests {
     }
 
     // Each entry is (source, control hash, enabled, mapping active).
-    fn scan_trigger_sources<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16]) -> MinigameScan {
+    fn scan_trigger_sources<const N: usize>(sources: [(u32, u32, bool, bool); N], sticks: &[u16], looks: &[u16]) -> MinigameScan {
         #[repr(align(8))]
         struct Aligned<T>(T);
         assert!(N <= 16);
@@ -2263,7 +2417,7 @@ mod tests {
             group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
         }
         // SAFETY: the group, lists, mappings and controls above stay live during the scan.
-        unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, &[]) }
+        unsafe { scan_minigame_active_in_map(1, group.0.as_ptr() as u64, N, controls.0.as_ptr() as u64, sticks, looks) }
     }
 
 
@@ -2276,7 +2430,7 @@ mod tests {
                 (RIGHT_X, 0, true, true),
                 (LEFT_TRIGGER, HASH_SCRIPT_LT, lt_enabled, true),
                 (RIGHT_TRIGGER, rt_hash, true, rt_active),
-            ], &[0])
+            ], &[0], &[])
         };
         let both = scan(true, true, HASH_SCRIPT_RT);
         assert_eq!(both.stick, (StickContext::Minigame, Some(0)));
@@ -2288,22 +2442,52 @@ mod tests {
 
 
     #[test]
+    fn a_scripted_scene_reads_the_right_stick_beside_the_camera_look() {
+        assert_eq!(SCRIPT_RIGHT_STICK, [0xa6b7_69e9, 0x27a5_ebc0]);
+        assert!(DEFAULT_DRILL_SIGNATURE.iter().all(|hash| SCRIPTED_SCENE_HASHES.contains(hash)));
+        let look = joaat("INPUT_LOOK_LR");
+        // The look is the control 0 throughout, and stays on.
+        let scan = |stick, enabled, active, trigger| {
+            let scan = scan_trigger_sources([
+                (RIGHT_X, look, true, true),
+                (RIGHT_Y, stick, enabled, active),
+                (RIGHT_TRIGGER, trigger, true, true),
+            ], &[], &[0]);
+            assert_eq!(scan.stick, (StickContext::Idle, None), "the camera look hides it from the other way");
+            scan.scene_stick
+        };
+        let (attack, other) = (joaat("INPUT_ATTACK"), 0xd234_fbfa);
+        for stick in SCRIPT_RIGHT_STICK {
+            assert_eq!(scan(stick, true, true, attack), stick);
+            assert_eq!(scan(stick, false, true, HASH_SCRIPT_RT), 0);
+            assert_eq!(scan(stick, true, false, HASH_SCRIPT_RT), 0);
+        }
+        assert_eq!(scan(other, true, true, attack), 0, "normal play");
+        assert_eq!(scan(RADIO_STICK_HASH, true, true, HASH_SCRIPT_RT), 0);
+        for marker in SCRIPTED_SCENE_HASHES {
+            assert_eq!(scan(other, true, true, marker), other);
+        }
+        let look_only = [(RIGHT_X, look, true, true), (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true)];
+        assert_eq!(scan_trigger_sources(look_only, &[], &[0]).scene_stick, 0);
+    }
+
+    #[test]
     fn workouts_stay_digital_until_an_enabled_active_drill_marker_follows_the_pair() {
         use TriggerContext::*;
         let lt = (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true);
         let rt = (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true);
-        let gym = scan_trigger_sources([lt, rt], &[]);
+        let gym = scan_trigger_sources([lt, rt], &[], &[]);
         assert_eq!(gym.triggers(true, false, Idle), Digital);
         for hash in [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F] {
             for source in [LEFT_TRIGGER, RIGHT_TRIGGER, LEFT_X, LEFT_Y] {
-                let scan = |enabled, active| scan_trigger_sources([lt, rt, (source, hash, enabled, active)], &[]);
+                let scan = |enabled, active| scan_trigger_sources([lt, rt, (source, hash, enabled, active)], &[], &[]);
                 assert_eq!(scan(false, true).triggers(true, false, Digital), Digital);
                 assert_eq!(scan(true, false).triggers(true, false, Digital), Digital);
                 let drill = scan(true, true);
                 assert_eq!(drill.triggers(true, false, Digital), Drill);
                 assert_eq!(drill.stick, (StickContext::Idle, None));
             }
-            let unrelated = scan_trigger_sources([lt, rt, (RIGHT_X, hash, true, true)], &[2]);
+            let unrelated = scan_trigger_sources([lt, rt, (RIGHT_X, hash, true, true)], &[2], &[]);
             assert_eq!(unrelated.triggers(true, false, Idle), Digital);
             assert_eq!(unrelated.stick, (StickContext::Minigame, Some(2)));
         }
@@ -2316,25 +2500,25 @@ mod tests {
         let lt = (LEFT_TRIGGER, HASH_SCRIPT_LT, true, true);
         let rt = (RIGHT_TRIGGER, HASH_SCRIPT_RT, true, true);
         let marker = (LEFT_Y, DEFAULT_DRILL_SIGNATURE[0], true, true);
-        let paired = scan_trigger_sources([lt, rt], &[]);
-        let drill = scan_trigger_sources([marker, lt, rt], &[]);
+        let paired = scan_trigger_sources([lt, rt], &[], &[]);
+        let drill = scan_trigger_sources([marker, lt, rt], &[], &[]);
         let confirmed = drill.triggers(true, false, Idle);
         assert_eq!(confirmed, Drill);
         assert_eq!(paired.triggers(true, false, confirmed), Drill);
 
         // A panel of ours or a pause preserves drill confirmation even when
         // the drill marker is absent while paused and on resume.
-        let paused_empty = scan_trigger_sources([], &[]).triggers(true, true, confirmed);
+        let paused_empty = scan_trigger_sources([], &[], &[]).triggers(true, true, confirmed);
         assert_eq!(paused_empty, Drill);
         assert_eq!(paired.triggers(true, false, paused_empty), Drill);
         // Leaving the world (or entering a seat) while paused still clears it,
         // as does resuming after the trigger pair has ended.
         assert_eq!(paired.triggers(false, true, confirmed), Idle);
-        assert_eq!(scan_trigger_sources([marker, lt], &[]).triggers(true, false, paused_empty), Idle);
+        assert_eq!(scan_trigger_sources([marker, lt], &[], &[]).triggers(true, false, paused_empty), Idle);
 
         for reset in [
-            scan_trigger_sources([marker, lt], &[]).triggers(true, false, confirmed),
-            scan_trigger_sources([marker, rt], &[]).triggers(true, false, confirmed),
+            scan_trigger_sources([marker, lt], &[], &[]).triggers(true, false, confirmed),
+            scan_trigger_sources([marker, rt], &[], &[]).triggers(true, false, confirmed),
             drill.triggers(false, false, confirmed),
         ] {
             assert_eq!(reset, Idle);

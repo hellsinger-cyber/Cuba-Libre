@@ -1,45 +1,50 @@
-# Cuba Libre v4.1.0 · Stability
+# Cuba Libre v4.6.0 Stability HF3 · Major update
 
-> [!IMPORTANT]
-> **Optimized specifically for my desktop**
->
-> I tune Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM, Windows 11 and a 2560×1440 G-SYNC monitor**. My reference profile uses Series S, 1440p DLSS Quality, hardware ray tracing and XeSS frame generation 2×.
->
-> I cannot guarantee the same performance, stability or image quality on another system. Drivers, laptop power limits and available memory all matter.
+**Windows x64 · Native D3D12 · Prerelease**
 
-### Saves come first
+HF2 sometimes paused for over a second during a drive. Even with the data on disk, the driver still needed time to create a usable graphics pipeline. HF3 moves ten matching variants earlier in startup and keeps the preparation queue moving between batches. The trade-off is potentially longer preparation. HF3 keeps the HF2 shader recipe, RT and graphics settings.
 
-Close the game and launchers. Keep the old installation, copy both profiles somewhere safe and extract v4.1.0 separately. Check the old shortcut and `Profile\data\7952987A\saves` if a new profile looks empty. [Find other locations and backups before playing](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.1.0/INSTALL.md#find-a-missing-save-first).
+**Players** should download `Cuba-Libre-v4.6.0-hf3-Windows-x64.zip`. Developers can use `Cuba-Libre-v4.6.0-hf3-source.zip`. Compare the SHA-256 hash of your download with `SHA256SUMS.txt`.
 
-Open **PC Setup → Native Save Manager**. Verify the destination, source path, slot count, size and date. Cancel if you expect progress and see zero story slots. **Import replaces the whole destination story set** after backing up existing saves. For this profile's dated copies use **Backups → Restore**. Normal **Play** keeps up to ten local snapshots of changed, nonempty saves before launch. Keep an independent backup. Recovery requires an existing copy.
+> **Keep your previous installation.** Back up both profiles with the game and launchers closed. Extract into a fresh writable folder and run **Cuba Libre.exe**. The launcher should say **Stability HF3**. You need your own compatible game installation. Check the [installation guide](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.6.0-hf3/INSTALL.md) before your first run.
 
-### What changed since v3.7.0
+## Pipeline preparation and loading
 
-| Area | What to look for |
-| --- | --- |
-| Save Manager | Preview the source, date and story slots. Import or restore with confirmation. Changed saves get a local backup before a normal launch. |
-| DLSS | Automatic Super Resolution exposure now uses a lower scale to help preserve fine detail in motion, especially at night. Native DLAA, engine exposure and Ray Reconstruction retain their original scale. |
-| Ray tracing | The renderer can skip backing an unused console workspace after checking its owner, layout and memory range. Active DXR buffers keep their existing lifetime. |
-| Texture memory | With moderate VRAM headroom the renderer can skip optional texture moves that would require another heap. New uploads and required migrations retain priority. |
-| Frame pacing | XeSS can reuse eligible clean frames. Repeated streaming reads can use the existing RAM cache. Session logs separate presentation waits, memory pressure and texture moves. |
-| Controls | The launcher shows when a saved setting is on standby and warns when DLSS frame generation may be unavailable. The overlay separates real frames from estimated output. |
+- HF3 recognizes only exact matches in a compatible cache. Protected entries keep their priority. The queue can draw from the existing optional reserve of up to 768 candidates even if one batch finishes before the next arrives. **Play Now**, time limits and memory safeguards remain active.
+- HF2 keeps DirectStorage file references alive until GPU completion. It delays texture cache work until the world is active and uses normal reads after a detected batch failure. If loading fails, close the game and retry with **Quick Settings → Fast-Stream Cache → Off**.
+- Keep your previous cache. A new path, GPU driver or upgrade from v4.1.0 can still require preparation. A clean installation does not automatically inherit earlier profiles or caches.
 
-**Validation** · The release targets steadier frame times while retaining the existing shader programs, pipeline format and RT settings. Gameplay performance, VRAM savings and image quality in v4.1.0 still need a matched playtest.
+## What’s new since the v4.1.0 prerelease
 
-### Why this fork
+- **Fast-Stream Cache** starts **Off** in a clean profile. Choose 8, 16, 32 GiB or Full if you want to test it. A new 8 GiB store requires 48 GiB free on the cache drive, including a 40 GiB reserve. Full is uncapped and estimated at roughly 190 GiB. Enabled modes fill during gameplay after the loading guard clears. There is no separate offline prebuilder. Unsupported configurations, detected mods and memory pressure can keep textures on the ordinary read path.
+- **Adaptive Water** uses the Fidelity filter when memory allows. It can release water history buffers after sustained pressure and resume after recovery. Original and Fidelity remain selectable.
+- **Texture memory and pipelines** use smaller allocations for eligible urgent uploads, look for reusable gaps under sustained pressure on supported 8 GB NVIDIA cards and prioritize selected slow cached states. Shader or driver changes can still require preparation.
+- **Native resolution and timing** separate Upscaler Off with 1:1 TAA on supported outputs from Native / DLAA. The revised frame-limit wait only applies when other pacing systems, including frame generation and Reflex, are inactive.
+- **Async compute and CPU work** include grouped descriptor copies, less contention on view lookups and reuse of upload layouts. On the reference CPU, Auto can use six recording workers with five shared compute contexts. It can fall back to the existing pool.
+- **Shaders and lighting** include eight default NVIDIA SSA optimization passes and EngineHook fog tuning. **VIPT 0.4.2** adds optional path tracing with Light, Normal, High, Max and split view. Leave it Off for the reference run. It depends on compatible NVIDIA hardware, DLSS or DLAA, active Ray Reconstruction and adequate VRAM. It can be expensive.
+- **Input and cameras** preserve the keyboard layout after the weapon wheel, adjust mouse and paired trigger input in scripted scenes and minigames, and delay benchmark camera cleanup.
 
-I use a portable profile, Series S DLAA, individual weather and lighting controls, and a real FPS readout to tune an 8 GB desktop. Two isolated texture allocation tests went from 24 to 20 MiB and from 192 to 160 MiB. There is no head-to-head gameplay result against other forks.
+## Keep your saves
 
-Tequila supplies the Native foundation. VODKA and larp-more-better contributed earlier runtime and save handling. Darner and PengVIn informed water reflections, LarpSandwich the memory signals and XeSS, and Ememas07/tequila the guarded RT workspace change. Suspect informed the local light correction and Beer-XOF contributed indirect lighting via Tequila. [See the source paths, authors and local changes](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.1.0/ATTRIBUTION.md#feature-origins).
+Each installation has its own profile. In the new launcher, open **PC Setup → Native Save Manager**. Select the old Cuba Libre, Tequila or VODKA source or use **Choose folder**. Check the folder, story slots and last save date. **Confirm import replaces the destination story saves as a group.** The source is left in place. If the preview is empty or wrong, cancel. [Missing saves and backups](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.6.0-hf3/INSTALL.md#find-a-missing-save-first)
 
-### Downloads
+## Test setup and limits
 
-- **Cuba-Libre-v4.1.0-Windows-x64.zip** — Extract the full archive and open **Cuba Libre.exe**. The Native runtime, both D3D12 folders, SDL3 and XeSS are included. Install optional DLSS components in **Runtimes**.
-- **Cuba-Libre-v4.1.0-source.zip** — Matching source, notices and build instructions.
-- **SHA256SUMS.txt** — SHA-256 checksums for both archives.
+My reference system is an **RTX 3050 desktop 8 GB, Intel Core i5-10400F, 32 GB RAM, Windows 11 and 1440p G-SYNC**. I use Series S, DLSS Quality at 2560×1440 output (1712×960 internal), hardware RT, XeSS 2×, Smooth lighting and Adaptive water. Other systems may perform differently.
 
-Bring your own compatible game installation. The archives exclude the game, user profiles, saves and compiled driver caches. Keep your old cache intact. A separate install may need local preparation.
+The RTX 3050 accepted all 187 sampled pipeline variants in isolated checks, including the ten targeted here. Three simulated histories placed those ten at positions 178–187. A repeat run with the newest history may already have them. **There is no controlled HF3 gameplay result for real FPS or 1% lows yet.** No personal profiles, shader caches, game files, keys or optional NVIDIA downloads are bundled.
 
-[Installation and save recovery](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.1.0/INSTALL.md) · [Earlier gameplay from the v3.7.0 release](https://github.com/hellsinger-cyber/Cuba-Libre/releases/tag/v3.7.0) · [Credits](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.1.0/ATTRIBUTION.md)
+## How to help test
 
-Thanks to the Tequila, VODKA and Darner contributors, including the authors of [Tequila #615](https://github.com/recompdev/tequila/pull/615) and [Ememas07 #153](https://github.com/Ememas07/tequila/pull/153).
+For a useful report, repeat a matching scene after preparation. Keep Fast-Stream, VIPT, RT and frame generation unchanged. Include the build, GPU, driver, real FPS, 1% lows, frame times, VRAM and any missing effects. List generated FPS separately. Remove private paths before sharing logs.
+
+Cuba Libre is an independent Tequila fork. Credit to the Tequila and RC2 contributors, EngineHook, noasden for VIPT, Darner, VODKA, PengVIn and the other contributors listed in the [credits](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.6.0-hf3/ATTRIBUTION.md). This release integrates selected upstream changes. The broader experimental script and physics set is excluded.
+
+[Changelog](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.6.0-hf3/CHANGELOG.md) · [Test details](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.6.0-hf3/docs/cuba-libre/hf3-validation.md) · [Build guide](https://github.com/hellsinger-cyber/Cuba-Libre/blob/v4.6.0-hf3/BUILD.md)
+
+## Verify HF3
+
+1. **Baseline.** Choose Fast-Stream Off and VIPT Off. Keep DLSS Quality, hardware RT and XeSS 2× unchanged. Verify the selected worker mode in the Native log. Let preparation finish. Note time to play, waits above 100 ms and whether the same stall recurs on a second drive.
+2. **Texture reuse.** Enable 8 GiB Fast-Stream with adequate free space. Repeat the same drive to populate and reuse the store. Record cache hits, misses, failures and frame times separately for each run. Check for late textures, repeated stalls or new pop-in.
+3. **Lighting.** Test VIPT separately on an eligible system. Start with Light and enable split view. A request or `VIPT: ready` only shows setup progress. Look for `VIPT: the light is ours` and check for subsequent fallback lines. Compare reflections, local shadows and moving characters on both sides. If Ray Reconstruction or memory requirements keep VIPT inactive, record that outcome.
+4. **Input and stability.** Try a non-default controller layout. Check Shift, Ctrl, Space and R immediately after closing the weapon wheel. Check mouse aim and trigger actions in a scripted scene, normal movement afterwards and the return from a benchmark camera.

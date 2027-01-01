@@ -4,6 +4,50 @@ use std::sync::{Mutex, MutexGuard, OnceLock, atomic::{AtomicU8, AtomicU64, Order
 use super::{card, engine::Pipe, raw_shadows, recorder::Recorder, textures::Tex};
 
 mod water;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaterMode { Original, Adaptive, Fidelity, Legacy }
+
+fn choose_water(setting: Option<&str>, enabled: bool, fidelity: bool) -> WaterMode {
+    match setting {
+        Some("original") => WaterMode::Original,
+        Some("adaptive") => WaterMode::Adaptive,
+        Some("fidelity") => WaterMode::Fidelity,
+        _ if !enabled => WaterMode::Original,
+        _ if !fidelity => WaterMode::Legacy,
+        _ => WaterMode::Fidelity,
+    }
+}
+
+fn water_mode() -> WaterMode {
+    static MODE: OnceLock<WaterMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = choose_water(
+            std::env::var("CUBA_V44_WATER").ok().as_deref(),
+            std::env::var("TEQUILA_R4_WATER").as_deref() != Ok("0"),
+            std::env::var("TEQUILA_R6_WATER").as_deref() != Ok("0"),
+        );
+        tracing::info!(?mode, "Cuba Libre 4.4 water mode");
+        mode
+    })
+}
+
+// Keep immediate pressure protection. Detach after eight consecutive tight
+// frames. Once detached, avoid reallocation on short rebounds.
+const TIGHT_FRAMES: u8 = 8;
+const CLEAR_FRAMES: u8 = 6;
+static ADAPTIVE: AtomicU8 = AtomicU8::new(0);
+
+fn next_adaptive(old: u8, tight: bool, free: Option<u64>) -> u8 {
+    if tight { return old.saturating_add(1).min(TIGHT_FRAMES); }
+    if old < TIGHT_FRAMES { return 0; }
+    if !free.is_some_and(|n| n >= (384 << 20)) { return TIGHT_FRAMES; }
+    if old >= TIGHT_FRAMES + CLEAR_FRAMES - 1 { 0 } else { old + 1 }
+}
+
+fn paused() -> bool {
+    ADAPTIVE.load(Relaxed) >= TIGHT_FRAMES
+}
 fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -48,6 +92,16 @@ fn next_recovery(old: u8, tight: bool, free: Option<u64>) -> u8 {
 }
 
 pub(super) fn water_frame(tight: bool, free: Option<u64>) {
+    if water_mode() == WaterMode::Adaptive {
+        let old = ADAPTIVE.load(Relaxed);
+        let new = next_adaptive(old, tight, free);
+        ADAPTIVE.store(new, Relaxed);
+        if old >= TIGHT_FRAMES && new == 0 {
+            tracing::info!("Cuba Libre 4.4 Adaptive water: budget recovered");
+        }
+    }
+    // Even if no water is currently visible, pending lists can finish.
+    water::collect(paused());
     static ENABLE: OnceLock<bool> = OnceLock::new();
     if !*ENABLE.get_or_init(|| super::dlss_inputs::says("CUBA_V391_WATER")) { return; }
     RECOVERY.store(next_recovery(RECOVERY.load(Relaxed), tight, free), Relaxed);
@@ -64,7 +118,7 @@ pub(super) fn warm_water(device: &windows::Win32::Graphics::Direct3D12::ID3D12De
         tracing::info!("Private R21: water program stays on demand (TEQUILA_R21_WATER=0)");
         return;
     }
-    if std::env::var("TEQUILA_R4_WATER").as_deref() != Ok("0") && !card::tight() {
+    if water_mode() != WaterMode::Original && !card::tight() {
         water::warm_fidelity(device);
     }
 }
@@ -74,14 +128,13 @@ impl Recorder {
     /// Called only from dispatch after the last group of the engine's resolve.
     pub(super) unsafe fn private_water(&mut self, pipe: Pipe) {
         if !self.hashes()[0].is_some_and(water::after) { return; }
-        static ENABLED: OnceLock<bool> = OnceLock::new();
         static LAST: AtomicU8 = AtomicU8::new(0);
         static LAST_TIGHT: AtomicU64 = AtomicU64::new(u64::MAX);
         static WARNED: AtomicU8 = AtomicU8::new(0);
-        let enabled = *ENABLED.get_or_init(|| std::env::var("TEQUILA_R4_WATER").as_deref() != Ok("0"));
+        let enabled = water_mode() != WaterMode::Original;
         let now = self.shared().space.frames();
         let pressure = water_pressure(&LAST_TIGHT, now, card::tight());
-        let recovering = RECOVERY.load(Relaxed) >= 10;
+        let recovering = RECOVERY.load(Relaxed) >= 10 || paused();
         let state = route(enabled, raw_shadows::rr_active(now), pressure || recovering);
         if state == 3 && !pressure && recovering {
             HELD_PASSES.fetch_add(1, Relaxed);

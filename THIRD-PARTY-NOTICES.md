@@ -7,6 +7,7 @@ Cuba Libre is a community fork of Tequila Private R21, based on the work credite
 | Component | Files and terms |
 | --- | --- |
 | [Microsoft Direct3D 12 Agility SDK 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) | Microsoft supplies the app-local D3D12Core.dll under the terms reproduced in `Play/D3D12/LICENSE.txt`. Review these before use or redistribution. See also `LICENSE-CODE.txt` and `distributable files.txt` next to it. The Native copy is identical. |
+| [Microsoft DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) | The x64 runtime DLLs are supplied under Microsoft’s terms. See `Play/native/DirectStorage/LICENSE.txt`, `LICENSE-CODE.txt`, `NOTICES.txt` and `distributable_files.txt`. |
 | [Intel XeSS SDK 3.0.2](https://github.com/intel/xess) | Unmodified Intel libraries and their terms in `Play/xess/LICENSE.txt`. |
 | [SDL3 3.4.20](https://github.com/libsdl-org/SDL) | SDL3.dll and the zlib license in `Play/LICENSE.txt`. |
 | AMD D3D12 Memory Allocator, NVIDIA Image Scaling, libdeflate, Opus and VI-Ultrawide | Original notices and credits in `Play/licenses`. |

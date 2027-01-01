@@ -78,7 +78,23 @@ mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
 mod fsrfg;
-pub(crate) mod handles;
+mod gdeflate_bridge;
+mod gdeflate_store;
+mod gdeflate_loader;
+mod gdeflate_encode;
+mod gdeflate_mod_guard;
+
+pub(crate) fn guard_fast_stream(game: &std::path::Path) { gdeflate_mod_guard::start(game); }
+pub(crate) fn start_gdeflate_cache(dir: &std::path::Path) { gdeflate_bridge::start(dir); }
+pub(crate) fn flush_gdeflate_cache() { gdeflate_bridge::flush(); }
+pub(crate) fn fast_stream_requested() -> bool { gdeflate_loader::on() }
+
+#[path = "handles.rs"]
+mod handle_api;
+pub(crate) mod handles {
+    pub(crate) use super::handle_api::*;
+    pub(crate) use super::gdeflate_loader::{hand_out, release, set_levels, wants_reads};
+}
 pub(crate) mod hdr;
 mod hooks;
 pub(crate) mod kept;
@@ -114,6 +130,7 @@ mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
 pub(crate) mod raw;
+pub(crate) mod vipt;
 mod raw_shadows;
 mod raw_title;
 pub(crate) mod rays;
@@ -141,6 +158,7 @@ pub(crate) mod targets;
 pub(crate) mod textures;
 mod theirs;
 mod mip_bias;
+mod true_native;
 pub mod upscaler;
 mod tickhold;
 mod xefg;

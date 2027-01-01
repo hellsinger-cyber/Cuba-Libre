@@ -95,7 +95,7 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 }
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
-const SHORT: u64 = 768 << 20;
+pub(super) const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 /// With less than this it is nearly used up: soon Windows puts some of it away, and what a frame needs comes back over the bus.
 const TIGHT: u64 = 256 << 20;
