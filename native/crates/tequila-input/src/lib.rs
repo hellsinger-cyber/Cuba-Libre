@@ -263,6 +263,13 @@ pub fn on_loading_screen() -> bool {
     HOST.get().is_some_and(|host| unsafe { mouselook::loading(host.image.base()) })
 }
 
+/// Renderer hint. None during loading, a system pause or before installation.
+/// Only fixed image flags are sampled, never the menu's mutable HUD table.
+pub fn render_paused() -> Option<bool> {
+    // SAFETY: the host owns the verified image until the program exits.
+    HOST.get().and_then(|host| unsafe { mouselook::render_paused(host.image.base()) })
+}
+
 /// The game stands still: its pause menu or its map is open.
 pub fn paused() -> bool {
     // SAFETY: the program this library was installed in.

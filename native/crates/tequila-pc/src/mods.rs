@@ -667,6 +667,46 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let _ = LOADED.set(loaded);
 }
 
+// VISE can run without an XInput proxy and without appearing in LOADED.
+// Check both roots, even when ordinary mod discovery has been disabled.
+// A preloaded module can also come from a different directory.
+fn vise_blocks_stream(loaded: bool, roots: &[&Path], exists: impl Fn(&Path) -> std::io::Result<bool>) -> bool {
+    loaded || roots.iter().any(|root| exists(&root.join("vise_core.dll")).unwrap_or(true))
+}
+
+pub(crate) fn vise_stream_guard() -> bool {
+    let Some(program) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned)) else { return true };
+    #[cfg(windows)]
+    let loaded = {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        }
+        let name: Vec<_> = "vise_core.dll".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: NUL-terminated module name. Only test for presence.
+        unsafe { !GetModuleHandleW(name.as_ptr()).is_null() }
+    };
+    #[cfg(not(windows))]
+    let loaded = false;
+    let root = tequilas(&program).unwrap_or(&program);
+    vise_blocks_stream(loaded, &[&program, root], Path::try_exists)
+}
+
+#[test]
+fn hf5_vise_guard_covers_direct_preloaded_and_unreadable_hosts() {
+    let top = Path::new("Play");
+    let native = top.join("native");
+    let roots = [top, native.as_path()];
+    assert!(!vise_blocks_stream(false, &roots, |_| Ok(false)));
+    assert!(vise_blocks_stream(true, &roots, |_| panic!("already loaded")));
+    for root in roots {
+        assert!(vise_blocks_stream(false, &roots, |file| Ok(file == root.join("vise_core.dll"))));
+        assert!(vise_blocks_stream(false, &roots, |file| {
+            if file.parent() == Some(root) { Err(std::io::ErrorKind::PermissionDenied.into()) } else { Ok(false) }
+        }));
+    }
+}
+
 /// Fast-Stream deliberately bypasses all active mods, including plugin hosts
 /// that can install texture callbacks after launch. A failed discovery is unsafe.
 pub(crate) fn fast_stream_clean() -> bool {

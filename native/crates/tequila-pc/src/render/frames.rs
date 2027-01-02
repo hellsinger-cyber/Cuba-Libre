@@ -149,6 +149,7 @@ pub(super) fn ends(draws: u64) {
             now
         });
     }
+    super::rest::frame(of_it);
     super::gdeflate_loader::world_frame(of_it);
     super::cardawake::frame(of_it);
 }

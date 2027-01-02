@@ -91,6 +91,11 @@ fn v23_growth_enabled() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("CUBA_V23_GROWTH"))
 }
 
+fn hf6_refit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("CUBA_HF6_REFIT"))
+}
+
 // v4.1: only voluntary packing is allowed to give up on a fragmented
 // destination. This uses the worker's existing DXGI estimate and a fresh
 // WDDM sample. An upload or a budget-driven migration always takes priority.
@@ -782,6 +787,16 @@ struct Place {
     bytes: u64,
 }
 
+impl Place {
+    // Only the two immediately adjoining free stretches of this heap.
+    fn with_holes(self, stretches: &Stretches) -> (u64, u64) {
+        let holes = &stretches.free;
+        let before = holes.range(..self.at).next_back().filter(|(at, n)| **at + **n == self.at).map_or(0, |(_, n)| *n);
+        let after = holes.get(&(self.at + self.bytes)).copied().unwrap_or(0);
+        (self.at - before, self.at + self.bytes + after)
+    }
+}
+
 // A candidate spans one dropped placement plus only its already-free
 // neighbours. The endpoints overlap when two placements share a free hole.
 // No resource pointers or ownership escape the two existing locks.
@@ -820,6 +835,15 @@ impl Drop for Made {
         // (Letting go of many takes a while: the worker does, the resource first.)
         lock(&self.card.graves).push((self.resource.clone(), self.place));
     }
+}
+
+// An idle mip just detached by Store::trim can still have outstanding
+// views or lists. Keep only a weak observation for the next trim pass.
+// The placement stays charged and follows the original retirement path.
+pub(super) struct PendingMip {
+    held: Weak<Made>,
+    place: Place,
+    since: Instant,
 }
 
 enum Stand {
@@ -917,6 +941,15 @@ impl Tex {
     /// Bytes of its memory (0 while it has none).
     pub(super) fn bytes(&self) -> u64 {
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
+    }
+
+    pub(super) fn retiring(self: &Arc<Self>, since: Instant) -> Option<PendingMip> {
+        // The retiring vector is the sole remaining Tex owner. Shared
+        // names, pending uploads and unplaced tails get no credit.
+        if Arc::strong_count(self) != 1 || self.stream_pending.load(Relaxed) || self.upload_failed() { return None; }
+        let made = self.made.try_lock().ok()?;
+        let Stand::There(m) = &*made else { return None };
+        (Arc::strong_count(m) > 1).then(|| PendingMip { held: Arc::downgrade(m), place: m.place, since })
     }
 
     /// A published 2D resource can also back its exact one-level-shorter SRV.
@@ -1240,6 +1273,8 @@ pub(super) struct Counts {
     v391_extra_scans: AtomicU64,
     v391_extra_returns: AtomicU64,
     v391_extra_fits: AtomicU64,
+    hf6_refits: AtomicU64,
+    hf6_refit_bytes: AtomicU64,
     v40_gap_probes: AtomicU64,
     v40_gap_hits: AtomicU64,
     v40_gap_bytes: AtomicU64,
@@ -1346,6 +1381,7 @@ pub(super) fn trace(line: &mut String) {
     // including any retry. The upload worker can overlap the render thread.
     let _ = write!(line, " sum_v391_extra_scans={} sum_v391_extra_returns={} sum_v391_extra_fits={}",
         n(&c.v391_extra_scans), n(&c.v391_extra_returns), n(&c.v391_extra_fits));
+    let _ = write!(line, " sum_hf6_refits={} sum_hf6_refit_bytes={}", n(&c.hf6_refits), n(&c.hf6_refit_bytes));
     let _ = write!(line, " v39_heaps={} sum_v39_heap_defers={} sum_v39_heap_sync_calls={} sum_v39_heap_sync_us={} v39_heap_sync_max_us={}",
         u8::from(card.repeat_guard), n(&c.v39_heap_defers), n(&c.v39_heap_sync_calls), n(&c.v39_heap_sync_us), n(&c.v39_heap_sync_max_us));
     // The bytes are placed uploads, not inferred VRAM savings.
@@ -1533,15 +1569,11 @@ impl Card {
             let Some(Some(h)) = heaps[kind].get(p.heap) else { continue };
             if h.beside || h.spare || h.pending || h.closing.is_some() || h.ready > completed
                 || h.ready == u64::MAX || h.bytes != HEAP[kind] || !h.of.contains_key(&p.at) { continue; }
-            // The small path only needs a single slot. Check its residency
-            // token as well as the heap's completed fence before taking it.
-            if kind == 0 && p.ready != h.ready { continue; }
-            let holes = &h.stretches.free;
-            let before = holes.range(..p.at).next_back().filter(|(at, n)| **at + **n == p.at).map_or(0, |(_, n)| *n);
-            let after = holes.get(&(p.at + p.bytes)).copied().unwrap_or(0);
-            let span = before + p.bytes + after;
-            if cluster && pick.is_none() && p.ready == h.ready && span < bytes {
-                spans[count] = RetiredSpan { heap: p.heap, begin: p.at - before, end: p.at + p.bytes + after, index: i };
+            if p.ready != h.ready { continue; }
+            let (begin, end) = p.with_holes(&h.stretches);
+            let span = end - begin;
+            if cluster && pick.is_none() && span < bytes {
+                spans[count] = RetiredSpan { heap: p.heap, begin, end, index: i };
                 count += 1;
             }
             if span >= bytes && span < best {
@@ -1565,9 +1597,9 @@ impl Card {
 
     // Only on a confirmed local allocation miss after the normal refit and
     // cluster search. Look a little further for ONE already detached slot.
-    // No coalescing, waiting, extra allocation attempts or change to the
-    // worker's retirement quota. Stop before taking any lock in a driver.
-    fn older_fit(&self, heaps: &Heaps, bytes: u64) -> Option<Vec<(ID3D12Resource, Place)>> {
+    // HF6 may also use that slot's free neighbors under sustained demotion.
+    // No extra releases, waits, allocation attempts or driver calls.
+    fn older_fit(&self, heaps: &Heaps, bytes: u64, adjacent: bool) -> Option<Vec<(ID3D12Resource, Place)>> {
         let mut graves = self.graves.try_lock().ok()?;
         let n = graves.len().checked_sub(128)?;
         if n == 0 { return None; }
@@ -1577,12 +1609,18 @@ impl Card {
         let mut best = u64::MAX;
         for i in (n.saturating_sub(128)..n).rev() {
             let p = graves[i].1;
-            if p.kind != 1 || p.bytes < bytes || p.bytes >= best || p.ready == u64::MAX || p.ready > done { continue; }
+            if p.kind != 1 || (!adjacent && p.bytes < bytes) || p.bytes >= best || p.ready == u64::MAX || p.ready > done { continue; }
             let Some(Some(h)) = heaps[1].get(p.heap) else { continue; };
             if h.ready != p.ready || h.beside || h.spare || h.pending || h.closing.is_some()
                 || h.bytes != HEAP[1] || !h.of.contains_key(&p.at) { continue; }
+            let span = if p.bytes < bytes {
+                if p.bytes + 2 * h.stretches.longest < bytes { continue; }
+                let (begin, end) = p.with_holes(&h.stretches);
+                end - begin
+            } else { p.bytes };
+            if span < bytes || span >= best { continue; }
             pick = Some(i);
-            best = p.bytes;
+            best = span;
             if best == bytes { break; }
         }
         let i = pick?;
@@ -1663,6 +1701,7 @@ impl Card {
         let mut returned = 0usize;
         let mut checked_retired = false;
         let mut deeper = false;
+        let mut hf6_retry = false;
         let (heaps, full) = loop {
             let mut heaps = lock(&self.heaps);
             // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
@@ -1724,6 +1763,10 @@ impl Card {
                     }
                     if deeper && !beside {
                         self.counts.v391_extra_fits.fetch_add(1, Relaxed);
+                    }
+                    if hf6_retry && !beside {
+                        self.counts.hf6_refits.fetch_add(1, Relaxed);
+                        self.counts.hf6_refit_bytes.fetch_add(bytes, Relaxed);
                     }
                     if kind == 0 && returned == 1 {
                         self.counts.v36_refits.fetch_add(1, Relaxed);
@@ -1842,7 +1885,11 @@ impl Card {
                     checked_retired = true;
                     late_hint().mid_trim
                 };
-            if small_retry || (local && bytes <= HEAP[1] && !checked_retired && self.recycling() && v31_refit()) {
+            // A sub-256 KiB local upload previously skipped the refit path
+            // even after running out of holes in every heap. Try one already
+            // detached slot only under confirmed pressure, on a real miss.
+            let tiny_retry = tiny && !full && tiny_hint.demoted_pressure && !tiny_hint.recovering && hf6_refit();
+            if small_retry || ((local || tiny_retry) && bytes <= HEAP[1] && !checked_retired && self.recycling() && v31_refit()) {
                 checked_retired = true;
                 let scouts = if small_retry { &self.counts.v36_scouts } else { &self.counts.v31_scouts };
                 scouts.fetch_add(1, Relaxed);
@@ -1850,13 +1897,16 @@ impl Card {
                     static MORE: OnceLock<bool> = OnceLock::new();
                     if !local || small_retry || !hint.mid_trim || !hint.retire_early
                         || !*MORE.get_or_init(|| super::dlss_inputs::says("CUBA_V391_REFIT")) { return None; }
-                    let one = self.older_fit(&heaps, bytes)?;
+                    let adjacent = hint.demoted_pressure && !hint.recovering && hf6_refit();
+                    let one = self.older_fit(&heaps, bytes, adjacent)?;
+                    hf6_retry = one[0].1.bytes < bytes;
                     deeper = true;
                     Some(one)
                 });
                 if let Some(dead) = dead {
                     drop(heaps);
                     drop(gate.take());
+                    hf6_retry |= tiny_retry;
                     returned = dead.len();
                     Worker::retire(self, dead);
                     if small_retry {
@@ -2276,6 +2326,34 @@ impl Card {
     /// The same of those beside it.
     pub(super) fn memory_beside(&self) -> (u64, u64) {
         self.memory_of(true)
+    }
+
+    // Sample spare, nonlocal and retiring bytes under the same lock. Never
+    // count a hole twice, and never turn a pending byte into a free span.
+    pub(super) fn idle_snapshot(&self, pending: &[PendingMip]) -> (u64, u64, u64) {
+        let heaps = lock(&self.heaps);
+        let mut spare = 0;
+        let mut beside = 0;
+        for h in heaps.iter().flatten().flatten() {
+            if h.beside { beside += h.bytes; } else { spare += h.bytes - h.used; }
+        }
+        let mut retiring = 0;
+        if !pending.is_empty() && beside == 0 && self.counts.failed.load(Relaxed) == 0 {
+            let completed = self.completed.load(Relaxed);
+            let now = Instant::now();
+            for entry in pending {
+                let p = entry.place;
+                if now.saturating_duration_since(entry.since) > TIDY * 2 || entry.held.strong_count() == 0
+                    || p.ready == u64::MAX || p.ready > completed { continue; }
+                let Some(Some(h)) = heaps[p.kind].get(p.heap) else { continue };
+                if h.ready == p.ready && !h.beside && !h.spare && !h.pending && h.closing.is_none()
+                    && h.of.get(&p.at).is_some_and(|tex| tex.strong_count() == 0)
+                {
+                    retiring += p.bytes;
+                }
+            }
+        }
+        (spare, beside, retiring)
     }
 
     fn memory_of(&self, beside: bool) -> (u64, u64) {
@@ -3558,6 +3636,83 @@ mod tests {
     }
 
     #[test]
+    fn hf6_mip_observation_never_frees_a_live_placement_or_pins_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = v16_card(&gpu.device, true);
+        let key = described(3, 1024, 1024, 1, 1, 28);
+        let tex = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0);
+        assert!(tex.retiring(Instant::now()).is_none());
+        let held = tex.there().unwrap();
+        let shared = tex.clone();
+        assert!(tex.retiring(Instant::now()).is_none());
+        drop(shared);
+        let mut pending = [tex.retiring(Instant::now()).unwrap()];
+        assert_eq!(card.idle_snapshot(&pending).2, 0);
+        let bytes = tex.bytes();
+        drop(tex);
+        let (spare, beside, credit) = card.idle_snapshot(&pending);
+        assert_eq!((beside, credit), (0, bytes));
+        assert_eq!(card.memory().1, spare);
+        assert!(lock(&card.graves).is_empty());
+        pending[0].since = Instant::now() - TIDY * 3;
+        assert_eq!(card.idle_snapshot(&pending).2, 0);
+        pending[0].since = Instant::now();
+        drop(held);
+        assert_eq!(card.idle_snapshot(&pending).2, 0);
+        assert_eq!(card.memory().1, spare);
+        Worker::recycle(&card);
+        assert_eq!(card.idle_snapshot(&pending), (spare + bytes, 0, 0));
+        card.empties();
+    }
+
+    #[test]
+    fn hf6_refit_only_includes_free_direct_neighbors() {
+        let mut stretches = Stretches::of(32);
+        assert_eq!(stretches.take(32), Some(0));
+        let p = Place { kind: 1, heap: 0, ready: 0, at: 8, bytes: 4 };
+        stretches.give(0, 3);
+        stretches.give(5, 3);
+        stretches.give(13, 10);
+        assert_eq!(p.with_holes(&stretches), (5, 12));
+        stretches.give(12, 1);
+        assert_eq!(p.with_holes(&stretches), (5, 23));
+    }
+
+    #[test]
+    fn hf6_tiny_upload_returns_one_dead_slot_before_growing_a_heap() {
+        let Some(gpu) = Gpu::get() else { return };
+        for demoted in [false, true] {
+            let mut inner = Arc::into_inner(v16_card(&gpu.device, true)).unwrap();
+            inner.residency = None;
+            inner.v43_reuse = true;
+            let card = Arc::new(inner);
+            card.recycle_heaps.set(true).unwrap();
+            let key = described(3, 1024, 1024, 1, 1, 28);
+            let held = Tex::new(&card, &key, &tiles::layout(&key).unwrap(), 0).there().unwrap();
+            let p = held.place;
+            assert_eq!(p.kind, 1);
+            let live = card.take_guarded(1, HEAP[1] - p.bytes, &Weak::new(), Allocation::Upload,
+                true, 2, false, false).unwrap().unwrap().1;
+            assert!(card.reclaimable(&lock(&card.heaps), 1, STEP[1], false).is_none());
+            drop(held);
+            let hint = super::super::governor::Hint { guard_growth: true, pack_local: true, mid_trim: true,
+                retire_early: true, demoted_pressure: demoted, ..Default::default() };
+            let tiny = card.take_with_late_hint(1, STEP[1], &Weak::new(), Allocation::Upload, true,
+                2, Default::default(), || hint).unwrap().unwrap().1;
+            let reused = demoted && hf6_refit() && v23_growth_enabled() && v31_refit();
+            assert_eq!(tiny.heap == p.heap, reused);
+            assert_ne!((tiny.heap, tiny.at), (live.heap, live.at));
+            assert_eq!(card.counts.heap_calls.load(Relaxed), if reused { 1 } else { 2 });
+            assert_eq!(card.counts.hf6_refits.load(Relaxed), u64::from(reused));
+            card.give(tiny);
+            card.give(live);
+            Worker::recycle(&card);
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+        }
+    }
+
+    #[test]
     fn v391_reuses_an_older_dead_slot_only_under_confirmed_pressure() {
         let gpu = Gpu::get().expect("D3D12 test device");
         for pressure in [false, true] {
@@ -3579,13 +3734,13 @@ mod tests {
             {
                 let mut heaps = lock(&card.heaps);
                 let held = lock(&card.graves);
-                assert!(card.older_fit(&heaps, p.bytes).is_none());
+                assert!(card.older_fit(&heaps, p.bytes, false).is_none());
                 drop(held);
                 assert!(card.reclaimable(&heaps, 1, p.bytes, false).is_none());
                 heaps[1][p.heap].as_mut().unwrap().pending = true;
-                assert!(card.older_fit(&heaps, p.bytes).is_none());
+                assert!(card.older_fit(&heaps, p.bytes, false).is_none());
                 heaps[1][p.heap].as_mut().unwrap().pending = false;
-                assert!(card.older_fit(&heaps, p.bytes+1).is_none());
+                assert!(card.older_fit(&heaps, p.bytes+1, false).is_none());
             }
             let hint = super::super::governor::Hint { guard_growth: true, pack_local: true,
                 retire_early: pressure, mid_trim: true, ..Default::default() };

@@ -1132,6 +1132,18 @@ pub(crate) unsafe fn loading(base: usize) -> bool {
     }
 }
 
+/// # Safety
+/// The same verified, mapped image as for `loading`.
+pub(crate) unsafe fn render_paused(base: usize) -> Option<bool> {
+    // SAFETY: use only the fixed slots also sampled by loading().
+    unsafe {
+        let flag = |rva| ((base + rva) as *const u8).read_volatile() != 0;
+        if ((base + LOCAL_PLAYER) as *const u64).read_volatile() == 0 { return None; }
+        if flag(USER_PAUSE) || flag(MENU_PAUSE) { return Some(true); }
+        (!flag(UI_FRONTEND_ACTIVE) && !flag(SYS_PAUSE)).then_some(false)
+    }
+}
+
 /// Why the mouse is not the look's now, of the title's screens: frontend,
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).

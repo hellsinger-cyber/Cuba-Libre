@@ -437,6 +437,15 @@ fn both_motors_turn_as_the_engine_says_and_stop() {
     assert_eq!(speeds(), (0xFFFF, 0xFFFF));
     program.call::<_, ()>(0x53_98D0, program.at(PAD));
     assert_eq!(speeds(), (0, 0));
+    want(1.0, 1.0, 1);
+    program.put(BOOK + 0x2A8 + 0x24, &0u32.to_le_bytes());
+    program.call::<_, ()>(0x53_98D0, program.at(PAD));
+    assert_eq!(speeds(), (0, 0), "the engine can detach before telling its pad to stop");
+    program.give_pad();
+    want(1.0, 1.0, 1);
+    program.put(BOOK + 0x2A8 + 0x24, &0u32.to_le_bytes());
+    want(0.0, 0.0, 1);
+    assert_eq!(speeds(), (0, 0), "a lost pad cannot swallow the stop edge");
 }
 
 #[test]

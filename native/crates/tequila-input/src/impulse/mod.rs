@@ -22,7 +22,7 @@ use windows::Gaming::Input::{Gamepad, GamepadVibration};
 
 use crate::feedback::{Feedback, Motors};
 use crate::vibration::{self, Source};
-use crate::{frame, pads};
+use crate::{frame, pads, rumble};
 
 mod wheels;
 
@@ -45,6 +45,7 @@ static VEHICLE_RT: AtomicU32 = AtomicU32::new(0);
 static VEHICLE_AT: AtomicU64 = AtomicU64::new(0);
 /// The grips' motors as the pads are told of them.
 static GRIP: Mutex<Motors> = Mutex::new(Motors::NONE);
+static GRIP_EVENTS: AtomicU32 = AtomicU32::new(96);
 /// The model's state and the wheels'.
 static MODEL: Mutex<(Engine, wheels::Detector)> = Mutex::new((Engine::NEW, wheels::Detector::NEW));
 static READ_AT: AtomicU64 = AtomicU64::new(0);
@@ -202,11 +203,13 @@ fn output() {
                     tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)");
                 }
                 (Some(old), Some(new)) if old != new => {
+                    rumble::xbox_lost("replaced");
                     let _ = old.SetVibration(GamepadVibration::default());
                     pads::clear_host_rumble(0);
                     last_sent = None;
                 }
                 (Some(old), None) => {
+                    rumble::xbox_lost("detached");
                     let _ = old.SetVibration(GamepadVibration::default());
                     last_sent = None;
                     tracing::info!("impulse triggers: no single Xbox pad any more");
@@ -221,8 +224,16 @@ fn output() {
             let now = Instant::now();
             if should_send(last_sent, next, now) {
                 match current.SetVibration(next) {
-                    Ok(()) => last_sent = Some((next, now)),
+                    Ok(()) => {
+                        if let Some((grip, triggers)) = changed_channels(last_sent.map(|(v, _)| v), next)
+                            && rumble::take_log(&GRIP_EVENTS)
+                        {
+                            tracing::info!(grip, triggers, focused = frame::focused(), "HF5 WGI: motor state changed");
+                        }
+                        last_sent = Some((next, now));
+                    }
                     Err(why) => {
+                        rumble::xbox_lost("write-failed");
                         tracing::warn!(%why, "impulse triggers: vibration failed, returning control to the host");
                         last_sent = None;
                         DRIVING.store(false, Ordering::Release);
@@ -241,13 +252,23 @@ fn output() {
     DRIVING.store(false, Ordering::Release);
 }
 
+fn changed_channels(last: Option<GamepadVibration>, next: GamepadVibration) -> Option<(bool, bool)> {
+    let active = |v: GamepadVibration| (v.LeftMotor > 0.0 || v.RightMotor > 0.0, v.LeftTrigger > 0.0 || v.RightTrigger > 0.0);
+    let state = active(next);
+    (active(last.unwrap_or_default()) != state).then_some(state)
+}
+
 /// The motors now. The triggers rest while another window is in front, and scale with the game's
 /// Vibration & Haptics Strength slider (0..=10) just as the game's own rumble does.
 fn levels(now: u64) -> GamepadVibration {
     let (low, high, lt, rt) = if test_mode() {
         test_levels(now)
     } else {
-        let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
+        let (low, high) = if frame::focused() {
+            GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds()
+        } else {
+            (0, 0)
+        };
         let heard = frame::is_the_games() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
         let scale = crate::feedback::scale();
         let (lt, rt) = if heard { (load(&VEHICLE_LT) * scale, load(&VEHICLE_RT) * scale) } else { (0.0, 0.0) };
@@ -796,6 +817,19 @@ mod tests {
         assert_eq!(test_levels(2_500), (0.0, 0.0, 0.0, 1.0));
         assert_eq!(test_levels(9_000), (1.0, 1.0, 1.0, 1.0));
         assert_eq!(test_levels(11_000), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn hf5_wgi_edges_exclude_keepalive_and_strength_variations() {
+        let idle = GamepadVibration::default();
+        let grip = GamepadVibration { LeftMotor: 0.5, ..idle };
+        let both = GamepadVibration { RightTrigger: 0.3, ..grip };
+        assert_eq!(changed_channels(None, idle), None);
+        assert_eq!(changed_channels(None, grip), Some((true, false)));
+        assert_eq!(changed_channels(Some(grip), grip), None);
+        assert_eq!(changed_channels(Some(grip), GamepadVibration { LeftMotor: 0.1, ..grip }), None);
+        assert_eq!(changed_channels(Some(grip), both), Some((true, true)));
+        assert_eq!(changed_channels(Some(both), idle), Some((false, false)));
     }
 
     #[test]

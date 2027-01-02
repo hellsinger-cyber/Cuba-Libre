@@ -304,7 +304,14 @@ pub(crate) fn next() -> Keys {
     reader.pads = pads::read(&mut reader.xbox, &mut reader.connections);
     let now = reader.began.elapsed().as_micros() as u64;
     let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
-    rumble::route(&reader.motors);
+    // Non-auto modes nominate every slot. Only route to real connections,
+    // and distinguish a new pad in a reused SDL slot.
+    let connected = reader.pads.map(|p| p.is_some());
+    reader.motors.retain(|target| match *target {
+        MotorTarget::Host(slot) => connected[slot],
+        MotorTarget::Hid(_) => true,
+    });
+    rumble::route_connected(&reader.motors, &reader.connections, focused);
     let games = focused && !out;
     let used = used.or(reader.used.take().filter(|_| games));
     let all = reader.taps.poll(all, games, now);

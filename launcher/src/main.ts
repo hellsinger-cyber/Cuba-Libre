@@ -1806,7 +1806,7 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         'Fast-Stream Cache',
-        'Experimental SSD texture cache. Reads start after 32 world frames. Off keeps cached files. Applies at launch.',
+        'Streams cached textures from disk. With VISE or unsupported mods, the game uses normal texture reads to protect your changes.',
         `<div class="select-wrap">
           <select id="quick-gdeflateCacheMode" class="select-native" aria-label="Fast-Stream Cache" data-option="gdeflateCacheMode">
             ${Object.entries(fastStreamSizes).map(([value, label]) =>
@@ -6236,7 +6236,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · Stability HF4</span>
+                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · HF6 · Stability</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>

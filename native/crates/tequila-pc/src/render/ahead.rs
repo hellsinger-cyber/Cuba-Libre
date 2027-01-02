@@ -601,6 +601,20 @@ pub(super) const HF3_WAITS: [(u64, Option<u64>, Name); 10] = [
     (0x825e3b3e54c8d3b4, Some(0x21f3f82f40c85bad), 0x80b1c07d28b1312026e86233c3c23059), // 31 ms
 ];
 
+// HF4, 1440p Quality, 2027-01-02. Eight first-use stalls over 200 ms
+// with cached blobs, longest first. These identify draws only. The
+// cache key is still resolved on this adapter, as for HF3.
+pub(super) const HF5_WAITS: [(u64, Option<u64>, Name); 8] = [
+    (0xf0d58446bc817a9a, Some(0x9d009d98243d9bd5), 0xf804b710079a10c2b14599b18949da57), // 1094 ms
+    (0xe9aad61f6b2fcb27, Some(0x7a15bc6e825866bc), 0xeda35dc6150c431f74bc2cb4b331ffcd), // 949 ms
+    (0x3241cc23ca44d462, Some(0x67cff17c59702338), 0x6f1a5a7374264b3e9f79a7994f195a17), // 933 ms
+    (0x7cf4f214dbf89597, Some(0x6531f7f99607e38a), 0xeb9a57efd9772300db3834569e46ff71), // 439 ms
+    (0x8e9ce9ec0fe97547, Some(0x52ca4fcd136d4cee), 0xdd6e34ab76ab950fb60495b65a7d5e80), // 332 ms
+    (0xab4dd8b3107b8df6, Some(0x257fb752e6b64ce4), 0x918b58f7155a4fdb2ca4ca835b0e412d), // 299 ms
+    (0xb4ad47dcee25a660, Some(0xfdaca2f53c7de45e), 0x30c19cdcf46c471461df9ff7a816f5ed), // 284 ms
+    (0xf79395422a4e3048, Some(0x26f14710cde24831), 0x6a5d674bd848db48f5f70111605f3449), // 221 ms
+];
+
 // Reuse the existing catalog only for exact, non-quad states missing
 // from local history. Resolve the real cache key on this adapter. No
 // new preparation list, touches to Drawn, or additional worker budget.
@@ -1086,6 +1100,25 @@ mod tests {
         let never = std::iter::from_fn(|| -> Option<&Pipeline> { panic!("catalog in spite of local hit") });
         assert_eq!(hf3_restore(&mut history, 4, 6, never, &targets, |_, _| panic!()), ([0;4], 0, 0));
         assert!(HF3_WAITS.iter().enumerate().all(|(i, t)| HF3_WAITS[..i].iter().all(|prev| prev.2 != t.2)));
+    }
+
+    #[test]
+    fn hf5_preserves_hf3_and_checks_cache_within_the_existing_quota() {
+        for (i, &(_, pixel, draw)) in HF5_WAITS.iter().enumerate() {
+            assert!(pixel.is_some());
+            assert!(!HF5_WAITS[..i].iter().chain(HF3_WAITS.iter()).any(|t| t.2 == draw));
+        }
+        let mut history: Vec<_> = (0..5).map(|i| (Pipeline::compute(i, 0), false)).collect();
+        let wanted = |n| (n, None, name_of(&Pipeline::compute(n, 0), false));
+        let (_, prior, _) = hf3_restore(&mut history, 1, 4, [], &[wanted(4)], |_, _| Some(1));
+        let prefix = 1 + prior;
+        let targets = [wanted(4), wanted(3), wanted(2), wanted(6), wanted(1)];
+        let missing = Pipeline::compute(6, 0);
+        let result = hf3_restore(&mut history, prefix, 4, [&missing, &missing], &targets,
+            |p, _| (p.compute != Some(2)).then_some(1));
+        assert_eq!(result, ([0, 5, 0, 0, 0], 2, 1));
+        assert_eq!(history.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>(), [0, 4, 3, 6, 1, 2]);
+        assert_eq!(hf3_restore(&mut history, 4, 4, [], &targets, |_, _| unreachable!()), ([0; 5], 0, 0));
     }
 
     #[test]

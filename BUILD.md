@@ -1,4 +1,4 @@
-# Build Cuba Libre v4.6.0 Stability HF4 on Windows
+# Build Cuba Libre v4.6.0 HF6 on Windows
 
 For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v4.6.0 source.
 
@@ -31,7 +31,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
-## HF4 packaging
+## HF6 packaging
 
 The Windows release includes the x64 DirectStorage 1.4 runtime. The default source build downloads only Agility, XeSS and SDL3. To include Fast-Stream when building from source, supply a clean runtime folder with `-RuntimeSource`. The unmodified `Play` directory from this release is suitable. The packaging script checks the additional files against `packaging/directstorage.json` and includes them in `FILES.sha256`. If the DirectStorage folder is missing, the renderer can use ordinary reads.
 
@@ -45,6 +45,23 @@ To assemble the runtime input yourself, start with the files listed in `packagin
 The renderer checks both libraries in `render/gdeflate_mod_guard.rs`. An incomplete or different runtime leaves normal texture reads available. The [space requirements](INSTALL.md#fast-stream-cache) apply at launch.
 
 `native/crates/tequila-pc/build_vipt.rs` builds the [VIPT shader sources](native/crates/tequila-pc/shaders/vipt/README.md) at compile time. Supply a working x64 DXC and its matching DXIL library. Check build warnings because a successful Native compilation can still lack VIPT programs. The v4.6.0 shader preparation settings for SSA and fog remain in place.
+
+## HF6 rendering checks
+
+`native/crates/tequila-pc/build_hf6.rs` compiles the original and alternate reflection programs with the Windows SDK shader compiler. The renderer compares the six original bytecodes against the local pack before it can enable the compact side buffer. An incompatible pack keeps the original layout. Changing compiler versions can affect this match.
+
+Use the [HF6 validation notes](docs/cuba-libre/hf6-validation.md) as a starting point. For an isolated comparison, set only one environment variable for a single launch and remove it before the next baseline. These switches do not alter the user's saved settings.
+
+| Variable | Effect when set to zero |
+|---|---|
+| `CUBA_HF6_RT` | Keep the 36-byte reflection side data. Hardware ray tracing remains available. Check `hf6_triangle_bytes` and `hf6_readers_ok`. |
+| `LARP_PC_DYNAMIC_HAIR` | Use the original allocation for hair strand backing. |
+| `CUBA_HF6_UI` | Skip the additional pause-menu surface retirement checks. |
+| `CUBA_HF6_MIPS` | Disable the short allowance for retiring mip levels. |
+| `CUBA_HF6_REFIT` | Disable the additional search next to retired texture slots. |
+| `CUBA_HF6_XESS` | Use the previous XeSS timing behavior after interruptions. |
+
+The `hf6_list_*` measurements cover graphics command lists and can include unrelated work. Do not sum overlapping durations as independent shader costs. Compare real frame times separately from interpolated output.
 
 ## v4.6.0 diagnostics
 

@@ -349,6 +349,7 @@ pub(crate) struct Counts {
 
 /// See the module.
 pub(crate) struct Rays {
+    pub(super) triangle_bytes: u64,
     device: ID3D12Device5,
     structures: Field,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
@@ -502,6 +503,7 @@ impl Rays {
         pool.take(ALIGN)?;
         let observe_blas = builds && super::dlss_inputs::says("CUBA_V26_BLAS");
         Ok(Rays {
+            triangle_bytes: 36,
             device: own,
             nothing,
             least,
@@ -524,6 +526,31 @@ impl Rays {
             past: Mutex::default(),
             counts: Counts::default(),
         })
+    }
+
+    // Both readers understand full corners. Only opt into smaller allocations
+    // after the writer and all six new PSOs are available on this device.
+    pub(super) fn hf6_format(mut self, device: &ID3D12Device, requested: bool) -> Self {
+        if requested && self.on {
+            let code = super::renewed::normals::WRITES;
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(self.signature.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            // SAFETY: root signature and bytecode live across the call and the clone is released once.
+            let made = unsafe {
+                let result = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                result
+            };
+            match made {
+                Ok(p) => { self.programs[Program::Positions as usize] = p; self.triangle_bytes = 8; }
+                Err(e) => tracing::warn!("HF6 keeping 36-byte positions: {e}"),
+            }
+        }
+        tracing::info!(hf6_triangle_bytes=self.triangle_bytes, "HF6 RT side data");
+        self
     }
 
     /// Structures are built.

@@ -64,6 +64,15 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
+    fn pause_color_size(&self) -> Option<(u32, u32)> {
+        if self.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 || self.depth != 1
+            || self.mips != 1 || self.samples != 1 || self.flags & (TARGET | DEPTH) != TARGET
+        {
+            return None;
+        }
+        Some((u32::try_from(self.width).ok()?, self.height))
+    }
+
     pub(crate) fn of(words: &[u32; 14]) -> Shape {
         Shape {
             dimension: words[0],
@@ -888,6 +897,7 @@ impl Textures {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 t.turns = Turns::of(self.rest.pages(object, words));
+                t.turns.color_size = t.title.pause_color_size();
                 t.turns.written(self.rest.now());
                 self.rest.made(object, t.held_bytes());
                 let t = Arc::new(t);
@@ -1207,6 +1217,7 @@ impl Textures {
         }
         let mut went = Vec::new();
         let mut pressure_bytes = 0u64;
+        let mut paused_bytes = 0u64;
         let mut early_bytes = 0u64;
         let mut handoff_bytes = 0u64;
         {
@@ -1215,7 +1226,9 @@ impl Textures {
                 let (object, t) = &all[pick.index];
                 // (Somebody may have come for it meanwhile.)
                 if books.get(object).is_some_and(|b| b.id == t.id) && pick.valid(&self.rest, &t.turns, left, small) {
-                    if pick.pressure {
+                    if pick.paused_ui {
+                        paused_bytes += t.held_bytes();
+                    } else if pick.pressure {
                         pressure_bytes += t.held_bytes();
                     } else if pick.early() {
                         early_bytes += t.held_bytes();
@@ -1234,6 +1247,9 @@ impl Textures {
             tell(&went.iter().map(|(t, _)| t.id).collect());
         }
         went.into_iter().for_each(|(t, handoff)| self.retire_tagged(t, handoff));
+        if paused_bytes != 0 {
+            tracing::info!("Cuba Libre HF6: idle pause target queued for normal retirement hf6_ui_queued_bytes={paused_bytes}");
+        }
         if pressure_bytes != 0 {
             tracing::info!("Cuba Libre HF2: superseded pool target queued for normal retirement hf2_rest_queued_bytes={pressure_bytes}");
         }
@@ -1350,6 +1366,18 @@ pub(crate) fn as_desc<T, const N: usize>(words: &[u32; N]) -> T {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn hf6_pause_color_excludes_depth_arrays_msaa_and_mip_chains() {
+        let color = Shape::of(&words(3, 2560, 1440, 1, 1, 28, 1, TARGET));
+        assert_eq!(color.pause_color_size(), Some((2560, 1440)));
+        for other in [Shape { flags: DEPTH, ..color }, Shape { flags: UNORDERED, ..color },
+            Shape { depth: 2, ..color }, Shape { samples: 2, ..color }, Shape { mips: 2, ..color },
+            Shape { dimension: 4, ..color }]
+        {
+            assert_eq!(other.pause_color_size(), None);
+        }
+    }
 
     thread_local! {
         /// What another thread does while a texture is made and not known yet ([`Textures::of`]).

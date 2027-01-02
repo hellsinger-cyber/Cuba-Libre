@@ -27,7 +27,7 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::fast::Map;
-use super::files_card::{Card, Done, Job, Made, Tex, Upload, Worker};
+use super::files_card::{Card, Done, Job, Made, PendingMip, Tex, Upload, Worker};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 
@@ -135,6 +135,27 @@ fn adaptive_idle_limit(base: u64, budget: Option<(u64, u64)>, kept: u64, beside:
 // Whole entries may cross the target. A stricter DXGI or emergency limit wins.
 fn scene_idle_limit(most: u64, kept: u64, cap: Option<u64>) -> u64 {
     cap.map_or(most, |c| most.min(c.max(kept.saturating_sub(32 << 20))))
+}
+
+// HF6, inspired by LarpCity #1978. Reduce only the next idle LRU
+// shortfall. No credit to uploads, the engine or the residency budget.
+// Recalculate from the raw DXGI numbers so a shortfall beyond the entire
+// cache still dominates. Scene and emergency caps always take precedence.
+fn idle_with_retirements(base: u64, budget: Option<(u64, u64)>, spare: u64, kept: u64,
+    pending: u64, allowed: bool) -> u64 {
+    if !allowed || pending == 0 || kept <= base { return base; }
+    let Some((limit, used)) = budget else { return base };
+    if limit == 0 || used >= limit.saturating_sub(256 << 20) { return base; }
+    let credit = pending.min(32 << 20);
+    let adjusted = kept_most(Some((limit, used.saturating_sub(credit))), spare, kept, 0, None);
+    base.max(adjusted.min(kept))
+}
+
+fn track_retirements(retired: &[Arc<Tex>], pending: &mut Vec<PendingMip>) {
+    const LIMIT: usize = 128;
+    let since = Instant::now();
+    let room = LIMIT.saturating_sub(pending.len());
+    pending.extend(retired.iter().take(room).filter_map(|tex| tex.retiring(since)));
 }
 
 fn kept_asked() -> Option<&'static str> {
@@ -749,6 +770,8 @@ struct Counts {
     view_mips: [AtomicU64; 4],
     detail: MipDetail,
     retired_outside: AtomicU64,
+    hf6_credit_passes: AtomicU64,
+    hf6_credit_bytes: AtomicU64,
     scene_limits: AtomicU64,
     scene_early_entries: AtomicU64,
     scene_early_bytes: AtomicU64,
@@ -1596,13 +1619,14 @@ impl Files {
         crate::engine::placement::waited_for();
         let mut worker = Worker::default();
         let mut retired = Vec::new();
+        let mut pending = Vec::new();
         let mut middle: Option<Instant> = None;
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
-                middle = self.trim(&mut retired).then(Instant::now);
+                middle = self.trim(&mut retired, &mut pending).then(Instant::now);
             } else if middle.is_some_and(|t| t.elapsed() >= Duration::from_millis(125)) {
                 middle = None;
-                self.trim_early(&mut retired);
+                self.trim_early(&mut retired, &mut pending);
             }
             worker.wait(&self.card);
         }
@@ -1688,7 +1712,7 @@ impl Files {
     // During sustained demotion the regular pass already retains zero.
     // Spread an idle backlog across worker turns without a new wakeup,
     // a driver poll, or waiting on the handle lock. Keep the newest tail.
-    fn trim_early(&self, retired: &mut Vec<Arc<Tex>>) {
+    fn trim_early(&self, retired: &mut Vec<Arc<Tex>>, pending: &mut Vec<PendingMip>) {
         debug_assert!(retired.is_empty());
         if !super::governor::hint().mid_trim { return; }
         let Ok(mut books) = self.books.try_lock() else { return };
@@ -1698,6 +1722,7 @@ impl Files {
         let gone = books.store.trim_bounded(target, Some(&mut *retired), 64);
         let bytes = kept - books.store.kept_bytes;
         drop(books);
+        if Self::track_mips() { track_retirements(retired, pending); }
         retired.clear();
         self.counts.trimmed.fetch_add(gone, Relaxed);
         self.counts.retired_outside.fetch_add(gone, Relaxed);
@@ -1705,14 +1730,18 @@ impl Files {
         self.counts.scene_early_bytes.fetch_add(bytes, Relaxed);
     }
 
+    fn track_mips() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| super::dlss_inputs::says("CUBA_HF6_MIPS")) && super::card::small_vram()
+    }
+
     /// Textures nobody shows go when the card has no room for them.
     /// Whether a bounded mid-turn cleanup is eligible.
-    fn trim(&self, retired: &mut Vec<Arc<Tex>>) -> bool {
+    fn trim(&self, retired: &mut Vec<Arc<Tex>>, pending: &mut Vec<PendingMip>) -> bool {
         debug_assert!(retired.is_empty());
         let budget = self.card.budget();
-        let (_, spare) = self.card.memory();
-        // (While some lie beside the card, those nobody shows go first.)
-        let (beside, _) = self.card.memory_beside();
+        let (spare, beside, retiring) = self.card.idle_snapshot(pending);
+        pending.clear();
         let mut books = self.books();
         let kept = books.store.kept_bytes;
         // (What nobody shows is no reason to stream less.)
@@ -1731,7 +1760,16 @@ impl Files {
             && !super::card::short() && !super::card::tight() && super::frames::world_drawn();
         let prior = adaptive_idle_limit(base, budget, kept, beside, allow);
         let automatic = asked.is_none() && budget.is_some() && self.mip_mode != MipMode::Original;
-        let most = scene_idle_limit(prior, kept, if automatic { hint.scene_cap } else { None });
+        let track = automatic && Self::track_mips();
+        let scene = if automatic { hint.scene_cap } else { None };
+        let normal = scene_idle_limit(prior, kept, scene);
+        let adjusted = idle_with_retirements(prior, budget, spare, kept, retiring,
+            track && beside == 0 && !hint.urgent && !hint.mid_trim && !super::card::tight());
+        let most = scene_idle_limit(adjusted, kept, scene);
+        if most > normal {
+            self.counts.hf6_credit_passes.fetch_add(1, Relaxed);
+            self.counts.hf6_credit_bytes.fetch_add(most - normal, Relaxed);
+        }
         if most < prior && kept > most {
             self.counts.scene_limits.fetch_add(1, Relaxed);
         }
@@ -1744,6 +1782,7 @@ impl Files {
         drop(books);
         if !retired.is_empty() {
             self.counts.retired_outside.fetch_add(retired.len() as u64, Relaxed);
+            if track { track_retirements(retired, pending); }
             retired.clear();
         }
         self.counts.trimmed.fetch_add(gone, Relaxed);
@@ -1898,7 +1937,7 @@ impl Files {
              forgotten; {}{}; R15 idle_extra_peak_mib={peak} idle_hits_while_extended={hits}; \
              R19 mip_req_same={} mip_first_top={} mip_first_lower={} mip_coarser={} mip_same={} mip_finer={} mip_back_to_top={} mip_reused={} mip_reused_lower={} \
              mip_view_top={} mip_view_lower={} mip_view_short1={} mip_view_short2plus={}; R20 idle_retired_outside={} mip_demand_frames={}; \
-             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={} \
+             R21 uploads_enabled={} uploads_shared={late} uploads_unplaced={unplaced}; v24_idle_zero_tail={zero_tail} v26_scene_limits={} v26_scene_early_entries={} v26_scene_early_bytes={} hf6_mip_credit_passes={} hf6_mip_credit_bytes={} \
              v30_tail_enabled={} v30_tail_checks={} v30_tail_ready={} v30_tail_shared={} v30_tail_parent_bytes={} v30_tail_published={} v31_tail_failed={} v31_tail_layout={} v31_tail_busy={} v31_tail_unplaced={} v31_tail_unknown={} v31_tail_larger={}; {}",
             n(&c.whole),
             n(&c.in_place),
@@ -1935,6 +1974,7 @@ impl Files {
             n(&c.view_mips[0]), n(&c.view_mips[1]), n(&c.view_mips[2]), n(&c.view_mips[3]),
             n(&c.retired_outside), n(&c.demand_frames), u8::from(self.share_uploads),
             n(&c.scene_limits), n(&c.scene_early_entries), n(&c.scene_early_bytes),
+            n(&c.hf6_credit_passes), n(&c.hf6_credit_bytes),
             u8::from(self.share_tails), n(&c.tail_checks), n(&c.tail_ready), n(&c.tail_shared), n(&c.tail_bytes), n(&c.tail_published),
             n(&c.tail_miss[0]), n(&c.tail_miss[1]), n(&c.tail_miss[2]), n(&c.tail_miss[3]), n(&c.tail_miss[4]), n(&c.tail_miss[5]),
             c.detail,
@@ -2186,6 +2226,27 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[test]
+fn hf6_idle_credit_reduces_the_shortfall_once_within_existing_caps() {
+    let mib = 1u64 << 20;
+    let kept = 96 * mib;
+    let budget = 7 << 30;
+    let apply = |shortfall: u64, pending: u64, allowed| {
+        let sample = Some((budget, budget - kept_reserve(budget) + shortfall));
+        let base = kept_most(sample, 0, kept, 0, None);
+        idle_with_retirements(base, sample, 0, kept, pending, allowed)
+    };
+    assert_eq!(apply(40*mib, 16*mib, false), 56*mib);
+    assert_eq!(apply(40*mib, 0, true), 56*mib);
+    assert_eq!(apply(40*mib, 16*mib, true), 72*mib);
+    assert_eq!(apply(40*mib, 64*mib, true), 88*mib);
+    assert_eq!(apply(8*mib, 16*mib, true), kept);
+    assert_eq!(apply(128*mib, 32*mib, true), 0);
+    assert_eq!(scene_idle_limit(apply(40*mib, 16*mib, true), kept, Some(64*mib)), 64*mib);
+    assert_eq!(idle_with_retirements(0, None, 0, kept, 32*mib, true), 0);
+    assert_eq!(idle_with_retirements(0, Some((budget, budget)), budget, kept, 32*mib, true), 0);
+}
 
 #[test]
 fn v26_idle_step_never_relaxes_dxgi_or_emergency_limits() {

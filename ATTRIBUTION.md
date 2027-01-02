@@ -1,9 +1,16 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v4.6.0 Stability HF4 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v4.6.0 HF6 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
+
+## HF6 and HF5 technical references
+
+- **Compact reflection data.** The Native implementation adapts [aa-stdioh’s Tequila #154](https://github.com/Ememas07/tequila/pull/154) and follows the conservative VIPT policy in [#160](https://github.com/Ememas07/tequila/pull/160). The build step, the normals writer and the shared reader include retain the upstream attribution. See `native/crates/tequila-pc/build_hf6.rs`, `shaders/rays_normals.hlsl`, `shaders/programs/kept_normals.hlsli` and `src/render/renewed/normals.rs`.
+- **Hair strand backing.** The implementation in `src/render/hair_pieces.rs` adapts [aa-stdioh’s Tequila #157](https://github.com/Ememas07/tequila/pull/157) (`122fa469`, GPL-3.0-or-later). The layout follows [recompdev/tequila #634](https://github.com/recompdev/tequila/pull/634).
+- **Memory lifetime.** Darner #1482 informed the handling of stale pause-menu surfaces. LarpCity #1978 informed the bounded accounting for retiring texture mip levels. Cuba Libre uses its own renderer’s lifetime checks and memory budget.
+- **Local work.** HF5 narrows redundant recording and binding operations, prioritizes eight measured pipeline states and adds controller diagnostic checks. HF6 also updates texture placement, XeSS 2× recovery and graphics command-list timing. The standard build retains a Fast-Stream guard for VISE hosts and ships without VISE.
 
 ## v4.6.0 Stability HF4 technical references
 
@@ -25,7 +32,7 @@ The Cuba Libre HF2 and HF3 changes cover the Fast-Stream loading guard and file 
 
 HF4 adds a Cuba Libre memory growth signal, a bounded search for smaller texture gaps and D3D12 output binding reuse in the Native renderer. It extends the existing Windows memory sampler and resource tracking. HF3’s startup priorities remain in place.
 
-The Windows HF4 package uses [Microsoft.Direct3D.DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) for Windows x64. Keep the following files together under `Play/native/DirectStorage/`.
+The Windows HF6 package uses [Microsoft.Direct3D.DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) for Windows x64. Keep the following files together under `Play/native/DirectStorage/`.
 
 | Files | Source and terms |
 | --- | --- |

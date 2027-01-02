@@ -1919,6 +1919,99 @@ fn v46_hf4_om_keeps_clear_and_six_target_transitions_on_the_device() {
 }
 
 #[test]
+fn hf5_direct_bits_match_reference_across_draw_dispatch_and_callback() {
+    let Some(mut d) = Desk::new("hf5-direct-bits", &[], &[]) else { return };
+    extern "system" fn refresh(ctx: usize, _: u64, _: usize) {
+        put(ctx + at::PENDING, engine::SHARED | 0x8000_0000u64);
+    }
+    // Both paths start with identical synthetic, exclusively owned contexts.
+    unsafe {
+        assert!(d.rec.begin());
+        let mut outcomes = Vec::new();
+        for enabled in [false, true] {
+            d.rec.hf5_record = enabled;
+            let mut rows = Vec::new();
+            for callback in [0usize, refresh as *const () as usize] {
+                put(d.ctx + at::CALLBACK, callback);
+                for pipe in [Pipe::Graphics, Pipe::Compute, Pipe::Async] {
+                    for pending in [0u64, 1, engine::SHARED, engine::DRAW_MASK, engine::DISPATCH_MASK, u64::MAX] {
+                        for held in [0u64, 3, engine::CALL_BACK] {
+                            put(d.ctx + at::PENDING, pending);
+                            put(d.ctx + at::DRAW_BITS, held);
+                            put(d.ctx + at::DISPATCH_BITS, held | 8);
+                            let result = d.rec.raised(pipe);
+                            rows.push((result, get::<u64>(d.ctx + at::PENDING),
+                                get::<u64>(d.ctx + at::DRAW_BITS), get::<u64>(d.ctx + at::DISPATCH_BITS)));
+                        }
+                    }
+                }
+            }
+            outcomes.push(rows);
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        assert!(d.rec.tally.hf5_bits_fast > 0);
+        println!("HF5 direct contexts verified={} fast={}", outcomes[0].len(), d.rec.tally.hf5_bits_fast);
+        put(d.ctx + at::CALLBACK, 0usize);
+        d.rec.end();
+    }
+    d.quiet();
+}
+
+#[test]
+fn hf5_exact_alias_requires_valid_bound_immutable_srv_and_same_generation() {
+    use super::super::plan::TableView;
+    let Some(mut d) = Desk::new("hf5-exact", &[], &[]) else { return };
+    persistent(&d);
+    let mut roots = Roots::default();
+    roots.tables[0] = (d.layout(3, &[], &[], &[]), TABLE_A);
+    let make = |entries: &[u32]| Run {
+        param: 0,
+        count: entries.len() as u32,
+        views: entries.iter().enumerate().map(|(i, &entry)| (i as u32, TableView {
+            shift_index: i as u8, slot: TABLE_A, entry, shape: 11,
+        })).collect(),
+    };
+    let pair = make(&[0, 1]);
+    let triple = make(&[0, 1, 2]);
+    // SAFETY: persistent table of the test device. Target keys are compared only.
+    unsafe {
+        assert!(d.rec.begin());
+        d.rec.targets_of = Some(([1; 9], 6));
+        let t = &mut d.rec.tables[0][0];
+        t.run = NONE;
+        t.stamp = 1;
+        t.cells = [7, 21, 8].map(|slot| Cell { slot, ..EMPTY }).to_vec();
+        let original = d.rec.run(0, &roots, &pair, &[], false);
+        let larger = d.rec.run(0, &roots, &triple, &[], false).0;
+        assert_ne!(original.0, larger);
+        let enabled = d.rec.hf5_record && d.rec.slice_reuse && d.rec.refine_slices && d.rec.open.as_ref().unwrap().touch.is_none();
+        let current = d.r.views.card(larger).ptr;
+        d.rec.sets[0].update(0, current);
+        d.rec.tables[0][0].stamp += 1;
+        let selected = d.rec.run(0, &roots, &pair, &[], false);
+        assert_eq!(selected, (if enabled { larger } else { original.0 }, original.1));
+        assert_eq!(d.rec.sets[0].update(0, d.r.views.card(selected.0).ptr), !enabled);
+        for check in 0..5 {
+            d.rec.tables[0][0].stamp += 1;
+            d.rec.sets[0].update(0, current);
+            let old = d.rec.went;
+            if check == 0 { d.rec.sets[0].anew(0); }
+            if check == 1 { d.rec.went = old.wrapping_add(1); }
+            if check == 2 { d.rec.targets_of = None; }
+            if check == 4 { d.rec.draw_slices.clear(); }
+            assert_eq!(d.rec.run(0, &roots, &pair, &[], check == 3), original);
+            d.rec.went = old;
+            d.rec.targets_of = Some(([1; 9], 6));
+        }
+        assert_eq!(d.rec.tally.hf5_exact_saved, u64::from(enabled));
+        println!("HF5 alias enabled={enabled} saved={}", d.rec.tally.hf5_exact_saved);
+        d.rec.targets_of = None;
+        d.rec.end();
+    }
+    d.quiet();
+}
+
+#[test]
 fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
     use super::super::plan::TableView;
     let Some(mut d) = Desk::new("v29-srv-slices", &[], &[]) else { return };

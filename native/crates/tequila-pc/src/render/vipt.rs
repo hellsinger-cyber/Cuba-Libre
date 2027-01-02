@@ -182,6 +182,10 @@ fn selected(value: Option<&str>) -> Option<&'static str> {
     PROFILES.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.name)
 }
 
+pub(super) fn hf6_requested() -> bool {
+    on() || selected(std::env::var("CUBA_VIPT").ok().as_deref()).is_some()
+}
+
 fn configure() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
@@ -318,6 +322,9 @@ impl Here {
 
     /// Which of [`world::SIZES`] the light can be ours with, or what stands against it.
     fn wanted(&self, r: &Renderer) -> Result<usize, String> {
+        if r.rays.triangle_bytes != 36 {
+            return Err("select VIPT in the launcher and restart to keep full triangle positions".into());
+        }
         if !programs::there() {
             return Err("this build has no programs for it (it was made without dxc)".into());
         }

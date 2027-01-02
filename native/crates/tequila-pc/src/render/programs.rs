@@ -44,6 +44,7 @@ fn keep_long_waits(names: &mut Vec<Name>, waits: &Map<Name, u64>) -> Vec<(Name, 
 
 /// What the engine's object stands for.
 pub(crate) struct Program {
+    pub(super) hf6_tags: u64,
     of: Pipeline,
     /// The engine's words for it.
     words: Arc<[u8]>,
@@ -321,7 +322,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), hair: OnceLock::new(), samples, sample_mask }))
+                Some(Arc::new(Program { hf6_tags: super::clock::hf6_tags(&of), light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), hair: OnceLock::new(), samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
