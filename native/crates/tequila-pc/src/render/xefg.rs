@@ -352,13 +352,25 @@ struct Took {
 }
 
 impl Took {
+    const STOP: Duration = Duration::from_millis(250);
+
+    /// HF6: the proxy still presents during menus and after a failed tag. Start
+    /// 2x timing from its first valid present, never from that intervening cadence.
+    /// Detect a long gap before handing the SDK its constants for the first frame back.
+    fn restart_2x(&mut self, now: Instant, continuing: bool) -> bool {
+        if continuing && self.last.is_some_and(|last| now.saturating_duration_since(last) < Self::STOP) {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+
     /// A frame is presented. (After a stop it begins anew; 0: not known.)
     fn one(&mut self, now: Instant) -> f32 {
-        const STOP: Duration = Duration::from_millis(250);
         /// One long frame counts as so much longer than usual at the most: the steps of the next ones are not to go by it.
         const SPREAD: f32 = 1.25;
         self.ms = match self.last.replace(now).map(|last| now.saturating_duration_since(last)) {
-            Some(took) if took < STOP => {
+            Some(took) if took < Self::STOP => {
                 let took = (took.as_secs_f32() * 1000.0).max(1.0);
                 if self.ms == 0.0 { took } else { self.ms + (took.clamp(self.ms / SPREAD, self.ms * SPREAD) - self.ms) / 8.0 }
             }
@@ -385,6 +397,7 @@ pub(super) struct Proxy {
     retain_uq: bool,
     pending: bool,
     retained_frames: u64,
+    restart_2x: bool,
     took: Took,
     previous: Option<EyePlane>,
     /// So many were generated.
@@ -442,8 +455,9 @@ impl Proxy {
             let retain_uq = !std::env::var("TEQUILA_R17_XESS").is_ok_and(|s| s.trim() == "0");
             let retain = !RETAIN_FAILED.load(Relaxed)
                 && !std::env::var("TEQUILA_R10_XESS").is_ok_and(|s| s.trim() == "0");
+            let restart_2x = super::dlss_inputs::says("CUBA_HF6_XESS");
             Ok((chain, Proxy { contexts, many, frame: 0, slept: None, on: false, said: false, failures: 0,
-                retain, retain_uq, pending: false, retained_frames: 0, took: Took::default(), previous: None, made: 0 }))
+                retain, retain_uq, pending: false, retained_frames: 0, restart_2x, took: Took::default(), previous: None, made: 0 }))
         }
     }
 
@@ -501,11 +515,16 @@ impl Proxy {
     pub(super) unsafe fn frame(&mut self, list: &ID3D12GraphicsCommandList7, shown: &ID3D12Resource, size: [u32; 2], many: u32, of: Option<Frame>, paired: bool, sample: Option<&mut super::work::XessSample>) {
         self.sleep();
         [TICK_ENDS, LISTS_BEGIN].into_iter().for_each(|what| self.mark(what));
-        let Some(of) = of else { return self.enable(false) };
+        let Some(mut of) = of else { return self.enable(false) };
         let many = many.clamp(1, MOST.load(Relaxed));
         // SAFETY: a live context.
-        if many != self.many && unsafe { (self.contexts.api.many)(self.contexts.fg, many) } >= 0 {
+        let changed = many != self.many && unsafe { (self.contexts.api.many)(self.contexts.fg, many) } >= 0;
+        if changed {
             self.many = many;
+        }
+        if self.restart_2x && self.many == 1 {
+            // Even an engine reset must run the timing check.
+            of.reset |= self.took.restart_2x(Instant::now(), self.on && !changed);
         }
         let retain = retain_picture(self.retain && self.many == many, paired, many, size, of.render, self.retain_uq);
         let started = sample.as_ref().map(|_| Instant::now());
@@ -799,6 +818,37 @@ mod tests {
     #[test]
     fn a_warning_is_no_failure() {
         assert!(went(2, "").is_ok() && went(0, "").is_ok() && went(-19, "x") == Err("x (-19)".into()));
+    }
+
+    #[test]
+    fn hf6_xess_2x_discards_menu_timing_on_resume() {
+        let (mut took, start) = (Took::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        // The proxy continues to present, even while FG has no inputs.
+        took.one(start);
+        took.one(at(5));
+        assert!((took.ms - 5.0).abs() < 0.01);
+        assert!(took.restart_2x(at(9), false));
+        assert_eq!(took.ms, 0.0);
+        assert_eq!(took.one(at(10)), 0.0);
+        assert!(!took.restart_2x(at(25), true));
+        assert!((took.one(at(26)) - 16.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn hf6_xess_2x_cuts_a_stop_before_tagging_and_keeps_short_hitches_smoothed() {
+        let (mut took, start) = (Took::default(), Instant::now());
+        let at = |ms| start + Duration::from_millis(ms);
+        took.one(start);
+        took.one(at(16));
+        assert!(!took.restart_2x(at(63), true));
+        assert!((took.one(at(64)) - 16.5).abs() < 0.01);
+        assert!(!took.restart_2x(at(313), true));
+        assert!(took.restart_2x(at(314), true));
+        assert_eq!(took.ms, 0.0);
+        assert_eq!(took.one(at(315)), 0.0);
+        assert!(!took.restart_2x(at(326), true));
+        assert!((took.one(at(327)) - 12.0).abs() < 0.01);
     }
 
     #[test]

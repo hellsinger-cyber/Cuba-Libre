@@ -15,6 +15,8 @@
 //! It is made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug shaders/programs/<hash>.compute.hlsl`.
 use super::desc::Stage;
 
+pub(super) mod normals;
+
 /// Compute programs by hash, each in the forms a pack may have it in.
 static RENEWED: [(u64, &[&[u8]]); 1] = [(0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")])];
 

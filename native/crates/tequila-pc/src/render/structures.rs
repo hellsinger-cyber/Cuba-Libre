@@ -804,7 +804,7 @@ impl Recorder {
         unsafe { self.make_room(batch, needs, job.to) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + all.triangle_bytes * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         let event = if !all.observe_blas || top || again {
             rays::blas::Event::Skip

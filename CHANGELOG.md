@@ -1,5 +1,20 @@
 # Cuba Libre changes
 
+## v4.6.0 HF6
+
+**2 January 2027 · Windows x64 Native prerelease** · [Test notes](docs/cuba-libre/hf6-validation.md) · [Credits](ATTRIBUTION.md)
+
+- Reduce the extra per-triangle data that compatible reflection programs need from 36 to 8 bytes. Keep full ray tracing geometry. Require a matching set of six readers and a compatible ray tracing path.
+- Back the active sections of the hair strand buffer on demand and retain the original allocation when the layout is unknown.
+- Retire eligible stale pause-menu surfaces during memory pressure. Account for recently retired mip levels for a short time and check adjacent free space before growing texture heaps.
+- Reset XeSS 2× timing after interruptions and add GPU command-list diagnostics.
+- Retain the mod guard for Fast-Stream. VISE and third-party mods are not bundled. The Microsoft runtime acceptance step and the HF2 Fast-Stream loading fix remain in place.
+
+## v4.6.0 HF5
+
+- Reduce redundant recording and descriptor work when resource identity is known. Prioritize eight measured pipeline states within the existing warmup budget.
+- Add controller feedback checks and bounded input diagnostics. The standard HF6 package includes the Fast-Stream mod guard from the separate HF5 Mods Edition.
+
 ## v4.6.0 Stability HF4
 
 **2 January 2027 · Windows x64 Native prerelease** · [Test notes](docs/cuba-libre/hf4-validation.md) · [Credits](ATTRIBUTION.md)
@@ -29,7 +44,7 @@
 
 **Modified by the Cuba Libre project on 1 January 2027.** This was an intermediate development build. HF2 changed the default Fast-Stream setting to Off.
 
-This Native hotfix keeps the v4.6.0 SSA optimizations, fog tuning and reference profile. See [what to test](RELEASE-NOTES.md#verify-hf4) and [source credits](ATTRIBUTION.md).
+This Native hotfix keeps the v4.6.0 SSA optimizations, fog tuning and reference profile. See [what to test](docs/cuba-libre/hf4-validation.md) and [source credits](ATTRIBUTION.md).
 
 - Added the DirectStorage 1.4 Fast-Stream texture cache with an initial 8 GiB request, disk and mod checks, and fallback to ordinary reads. Full mode fills during gameplay.
 - Added optional VIPT 0.4.2 path tracing with a split comparison and DXGI budget checks. The default is Off.

@@ -51,6 +51,32 @@ pub(super) const DISPATCH: u64 = 1 << 5;
 const TRANSFER: u64 = 1 << 6;
 const STRUCTURE_WORK: u64 = 1 << 7;
 const TRACES: u64 = 1 << 8;
+// HF6. These bits label whole lists. Reuse existing endpoint times.
+// Several passes may share a list, so report mixed work separately.
+const HF6_HAIR: u64 = 1 << 9;
+const HF6_LIGHT: u64 = 1 << 10;
+const HF6_BLEND: u64 = 1 << 11;
+const HF6_RAYS: u64 = 1 << 12;
+const HF6_LABELS: [&str; 5] = ["hair","light","blend","reflections","mixed"];
+
+pub(super) fn hf6_tags(p: &super::desc::Pipeline) -> u64 {
+    let mut bits = match p.compute {
+        Some(0x0a5e_cfee_6b79_e13b) => HF6_HAIR,
+        Some(0x6bb4_93a3_9685_ddcc | 0x34fb_51b8_a031_2e82 | 0xa1b2_0bc4_7e3c_9597 |
+             0xe8c9_6235_8d86_2e3f | 0x1782_9ac7_1aab_4e8d | 0xafee_a48b_bb99_13ad) => HF6_LIGHT,
+        Some(h) if super::renewed::normals::reader(h).is_some() => HF6_RAYS,
+        _ => 0,
+    };
+    if p.vertex == Some(super::pack::STRANDS) || p.pixel == Some(super::pack::HAIR_BLUR) { bits |= HF6_HAIR; }
+    if p.graphics.as_ref().is_some_and(|g| g.blend.RenderTarget[0].BlendEnable.as_bool()) { bits |= HF6_BLEND; }
+    bits
+}
+
+fn hf6_bucket(mark: u64) -> Option<usize> {
+    match mark & (HF6_HAIR | HF6_LIGHT | HF6_BLEND | HF6_RAYS) {
+        0 => None, HF6_HAIR => Some(0), HF6_LIGHT => Some(1), HF6_BLEND => Some(2), HF6_RAYS => Some(3), _ => Some(4),
+    }
+}
 const DISPATCH_TAGGED: u64 = 1 << 15;
 
 #[inline]
@@ -334,13 +360,15 @@ impl ColourCosts {
 // Compare runs with/without this pair anywhere; suffixes are diagnostic
 // labels only, and the time of a mixed run is never assigned to one draw.
 const SIX_SHAPE: u64 = (1712 << 48) | (960 << 32) | (28 << 16) | (6 << 8) | 1;
+// HF5: bin by actual render targets, not the output resolution or FG mode.
+const SIX_Q1080: u64 = (1280 << 48) | (720 << 32) | (28 << 16) | (6 << 8) | 1;
 // v3.7: the same six-colour layout at 1080p Quality+. Keep this
 // resolution separate even if settings change during a reporting window.
 const SIX_PLUS: u64 = (1360 << 48) | (768 << 32) | (28 << 16) | (6 << 8) | 1;
 
 #[inline]
 fn track_six(key: u64, plus: bool) -> bool {
-    key == SIX_SHAPE || (plus && key == SIX_PLUS)
+    matches!(key, SIX_SHAPE | SIX_Q1080) || (plus && key == SIX_PLUS)
 }
 
 const SIX_MESH: u64 = 0x1f5b_96f4_ca93;
@@ -640,10 +668,11 @@ struct FocusTotals {
     // (runs, commands, ticks), subsets of colour, never additive to it.
     // Compare their deltas with residency between adjacent trace samples.
     q1440_mesh: [(u64, u64, u64); 2],
+    q1080_mesh: [(u64, u64, u64); 2],
 }
 
 impl FocusTotals {
-    fn note_q1440(&mut self, slot: &SixSlot, n: u64, ticks: u64) {
+    fn note_mesh(rows: &mut [(u64, u64, u64); 2], slot: &SixSlot, n: u64, ticks: u64) {
         if n == 0 || n >= 0xffff { return }
         let counts = slot.issued.counts.load(Relaxed);
         let (dm, im) = ((counts >> 16) & 0xffff, counts & 0xffff);
@@ -658,7 +687,7 @@ impl FocusTotals {
             5 => 1,
             _ => return,
         };
-        let row = &mut self.q1440_mesh[i];
+        let row = &mut rows[i];
         row.0 += 1;
         row.1 += n;
         row.2 += ticks;
@@ -670,6 +699,9 @@ impl FocusTotals {
             self.lists, us(self.ticks), self.samples, self.draws, us(self.draw_ticks), self.colours, us(self.colour_ticks), self.colour_marks);
         for (name, (runs, commands, ticks)) in ["i64", "mix256"].into_iter().zip(self.q1440_mesh) {
             let _ = write!(line, " v45_q1440_{name}_n={runs} v45_q1440_{name}_cmd={commands} v45_q1440_{name}_us={}", us(ticks));
+        }
+        for (name, (runs, commands, ticks)) in ["i64", "mix256"].into_iter().zip(self.q1080_mesh) {
+            let _ = write!(line, " hf5_q1080_{name}_n={runs} hf5_q1080_{name}_cmd={commands} hf5_q1080_{name}_us={}", us(ticks));
         }
     }
 }
@@ -684,6 +716,7 @@ struct FocusTimes {
     draws: DrawRuns,
     colours: ColourCosts,
     six: SixRuns,
+    q1080: SixRuns,
     plus: SixRuns,
 }
 
@@ -722,10 +755,15 @@ impl FocusTimes {
                 self.colours.record(shape, marks[1] & 0xffff, at[3] - at[2]);
                 if let Some(slot) = six {
                     match shape {
-                        SIX_SHAPE => {
+                        SIX_SHAPE | SIX_Q1080 => {
                             let (n, ticks) = (marks[1] & 0xffff, at[3] - at[2]);
-                            self.six.record(slot, n, ticks);
-                            self.totals.note_q1440(slot, n, ticks);
+                            let (runs, rows) = if shape == SIX_SHAPE {
+                                (&mut self.six, &mut self.totals.q1440_mesh)
+                            } else {
+                                (&mut self.q1080, &mut self.totals.q1080_mesh)
+                            };
+                            runs.record(slot, n, ticks);
+                            FocusTotals::note_mesh(rows, slot, n, ticks);
                         }
                         SIX_PLUS => self.plus.record(slot, marks[1] & 0xffff, at[3] - at[2]),
                         _ => {}
@@ -749,6 +787,13 @@ impl FocusTimes {
         self.six.report(line, rate);
         self.six.issued.report_share(line, rate, "v39_q1440");
         self.six.issued.report_exclusions(line, rate, "q1440");
+        let mut detail = String::new();
+        self.q1080.report(&mut detail, rate);
+        if !detail.is_empty() {
+            line.push_str(&detail.replace(" v", " hf5_q1080_v"));
+            self.q1080.issued.report_share(line, rate, "hf5_q1080");
+            self.q1080.issued.report_exclusions(line, rate, "q1080");
+        }
         // Reuse the existing 1/32 sample and its timestamps. Namespace even
         // the nested mesh / indirect split to keep legacy counters unambiguous.
         let mut plus = String::new();
@@ -847,6 +892,7 @@ struct Sums {
     frames: u64,
     /// Raw (ticks, list count) per graphics group, not the queue's union.
     gfx_lists: [(u64, u64); GFX_GROUPS.len()],
+    hf6_lists: [(u64, u64); HF6_LABELS.len()],
     // Longest mixed graphics list in this report, using existing endpoints.
     mixed_peak: Option<(u64, u64)>,
     mixed: MixedLists,
@@ -1172,6 +1218,11 @@ impl Clock {
         if which == 0 && !self.detailed() {
             let i = gfx_group(marks[0]);
             let elapsed = to.saturating_sub(from);
+            if let Some(bucket) = hf6_bucket(marks[0]) {
+                let entry = &mut s.hf6_lists[bucket];
+                entry.0 += elapsed;
+                entry.1 += 1;
+            }
             if i == 4 {
                 s.mixed.record(marks[0], elapsed);
                 if self.stride == FOCUS_STRIDE {
@@ -1337,6 +1388,9 @@ impl Clock {
             for (name, (ticks, n)) in GFX_GROUPS.into_iter().zip(s.gfx_lists) {
                 let _ = write!(text, " gfx_list_{name}_ms={:.3} gfx_list_{name}_n={n}", ms(ticks));
             }
+            for (name, (ticks, n)) in HF6_LABELS.into_iter().zip(s.hf6_lists) {
+                let _ = write!(text, " hf6_list_{name}_ms={:.3} hf6_list_{name}_n={n}", ms(ticks));
+            }
             if s.mixed_peak.is_some() {
                 s.mixed.report(&mut text, self.rate, frames);
             }
@@ -1398,6 +1452,18 @@ pub(crate) fn running() -> Option<&'static Clock> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hf6_list_labels_preserve_group_serial_and_dispatch_hash() {
+        use super::*;
+        let mask = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        assert_eq!(hf6_bucket(mask),None);
+        for (i,key) in [HF6_HAIR,HF6_LIGHT,HF6_BLEND,HF6_RAYS,HF6_HAIR|HF6_LIGHT].into_iter().enumerate() {
+            assert_eq!(hf6_bucket(mask | key),Some(i));
+            assert_eq!(gfx_group(mask | key),gfx_group(mask));
+            assert_eq!((mask | key)>>16,FOCUS_CS);
+        }
+        assert_eq!(hf6_tags(&super::super::desc::Pipeline::compute(0x6d7f_e774_5ab9_c6d8,0)),HF6_RAYS);
+    }
     use super::super::testgpu::Gpu;
     use super::*;
     use windows::core::Interface;
@@ -1662,6 +1728,34 @@ mod tests {
         assert!(line.contains("v32_colour_n=1 v32_colour_us=8000 v32_colour_marks=4"));
         assert_eq!(s.take_report().focus.samples, 2);
         assert_eq!(s.focus.totals.lists, 4);
+    }
+
+    #[test]
+    fn hf5_quality_uses_separate_completed_runs_and_same_timestamps() {
+        assert_eq!(SIX_Q1080, colour_shape(1280, 720, 0, 28, 6, true));
+        assert!(track_six(SIX_Q1080, false));
+        assert!(!track_six(colour_shape(1280, 720, 0, 28, 6, false), true));
+        let mut sums = Sums::default();
+        for (key, issued) in [(SIX_Q1080, 64), (SIX_Q1080, 63), (SIX_SHAPE, 64), (SIX_PLUS, 64)] {
+            let slot = SixSlot::default();
+            for i in 1..=64 {
+                let cmd = Work::Indirect { kind: 3, address: i * 12 };
+                slot.note(i, &cmd, None, None);
+                if i <= issued { slot.issued.note(cmd); }
+            }
+            sums.focus.record_sample(&[DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16), 64, DRAW | IDENTIFIED | COLOUR_RUN],
+                &[0, 1, 2, 22], key, Some(&slot));
+        }
+        let mut report = sums.take_report();
+        let mut line = String::new();
+        report.focus.report(&mut line, 2.0);
+        assert!(line.contains("v43_q1080_incomplete_n=1"));
+        assert_eq!(report.focus.q1080.issued.bins[2].ticks, 20);
+        let totals = sums.focus.totals;
+        assert_eq!(totals.q1440_mesh[0], (1, 64, 20));
+        assert_eq!(totals.q1080_mesh[0], (1, 64, 20));
+        totals.trace(&mut line, 2.0);
+        assert!(line.contains("hf5_q1080_i64_n=1 hf5_q1080_i64_cmd=64 hf5_q1080_i64_us=10000"));
     }
 
     #[test]

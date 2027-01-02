@@ -300,6 +300,8 @@ counts! {
     hf4_depth_saved,
     hf4_rebind_saved,
     hf4_six_saved,
+    hf5_exact_saved,
+    hf5_bits_fast,
     draw_table_retained,
     draw_slice_checks,
     draw_slice_hits,
@@ -429,7 +431,7 @@ impl Renderer {
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
             kept: Kept::new(space.clone()),
-            rays: Rays::new(device, space.mapper())?,
+            rays: Rays::new(device, space.mapper())?.hf6_format(device, programs.pipelines.hf6_normals()),
             estimate: Estimate::default(),
             parts: Parts::new(device)?,
             shelf: Default::default(),
@@ -646,6 +648,8 @@ impl Renderer {
             + &format!(" ; hf4_om={} hf4_depth_checks={} hf4_depth_saved={} hf4_colour_rebind_saved={} hf4_six_saved={}",
                 u8::from(super::dlss_inputs::says("CUBA_V27_COLOUR") && super::dlss_inputs::says("CUBA_HF4_OM")),
                 n(&c.hf4_depth_checks), n(&c.hf4_depth_saved), n(&c.hf4_rebind_saved), n(&c.hf4_six_saved))
+            + &format!(" ; hf5_record={} hf5_exact_saved={} hf5_bits_fast={}",
+                u8::from(super::dlss_inputs::says("CUBA_HF5_RECORD")), n(&c.hf5_exact_saved), n(&c.hf5_bits_fast))
             + &self.shelf.line() + &vipt::line()
     }
 }
@@ -1291,6 +1295,7 @@ pub(crate) struct Recorder {
     trim_stencil: bool,
     colour_reuse: bool,
     hf4_om: bool,
+    hf5_record: bool,
     draw_reuse: bool,
     draw_masks: bool,
     slice_reuse: bool,
@@ -1411,6 +1416,7 @@ impl Recorder {
             trim_stencil: !compute_queue && super::dlss_inputs::says("CUBA_V37_STENCIL"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
             hf4_om: !compute_queue && super::dlss_inputs::says("CUBA_HF4_OM"),
+            hf5_record: !compute_queue && super::dlss_inputs::says("CUBA_HF5_RECORD"),
             draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
             draw_masks: !compute_queue && super::dlss_inputs::says("CUBA_V38_DRAW"),
             slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
@@ -1879,6 +1885,23 @@ impl Recorder {
         const SETS: [(usize, u64); 2] = [(at::DRAW_BITS, engine::DRAW_MASK), (at::DISPATCH_BITS, engine::DISPATCH_MASK)];
         let pending: u64 = ctx!(self, at::PENDING);
         let own = usize::from(pipe == Pipe::Compute);
+        // The direct context is owned by this recorder. Unless a callback
+        // can contribute additional bits, consume the current set exactly
+        // once and carry only the opposite mask forward. SHARED is still
+        // propagated by draw/dispatch. Leave async and callbacks untouched.
+        if self.hf5_record && pipe != Pipe::Async {
+            let ((mine, my_mask), (other, other_mask)) = (SETS[own], SETS[1 - own]);
+            let bits = ctx!(self, mine, u64) | (pending & my_mask);
+            if bits & engine::CALL_BACK == 0 || ctx!(self, at::CALLBACK, usize) == 0 {
+                if pending & other_mask != 0 {
+                    self.put(other, ctx!(self, other, u64) | (pending & other_mask));
+                }
+                if pending != 0 { self.put(at::PENDING, 0u64); }
+                if bits != 0 { self.put(mine, 0u64); }
+                self.tally.hf5_bits_fast += 1;
+                return (bits, bits);
+            }
+        }
         let before = if pipe == Pipe::Async {
             pending
         } else {
@@ -2180,6 +2203,7 @@ impl Recorder {
                 && let Some(open) = &mut self.open
             {
                 clock.compact_dispatch(open, compute_hash);
+                if let (Some(mark), Some((_, p))) = (open.marks.first_mut(), &self.program) { *mark |= p.hf6_tags; }
             }
             let ours = if vipt::open() { self.vipt_before(pipe) } else { paths::Behind::Nothing };
             if ours == paths::Behind::LeftOut {
@@ -2321,6 +2345,7 @@ impl Recorder {
         {
             if !clock.detailed() {
                 clock.mark(open, clock::DRAW, String::new);
+                if let (Some(mark), Some((_, p))) = (open.marks.first_mut(), &self.program) { *mark |= p.hf6_tags; }
                 if open.marks.len() == 3 {
                     let program = self.program.as_ref().map(|(_, p)| p);
                     let [_, vertex, pixel] = program.map_or([None; 3], |p| p.hashes());
@@ -3669,8 +3694,25 @@ impl Recorder {
             }
             if let Some(&first) = self.copies.get(&*from) {
                 self.tally.runs_again += 1;
-                self.runs.insert(key, (first, shifts));
-                return (first, shifts);
+                // Exact map hits can also alias a larger list-local SRV
+                // copy. Keep the current binding only if its handle and
+                // every source slot match. All waits and shifts ran above.
+                let mut selected = first;
+                if self.hf5_record && self.slice_reuse && self.refine_slices && n == 0 && !unordered
+                    && self.draw_slices.next != 0 && self.sets[0].valid & (1u64 << run.param) != 0
+                {
+                    let bound = self.sets[0].values[run.param as usize];
+                    if bound != r.views.card(first).ptr && DrawSlices::eligible(from, &self.targets_of)
+                        && self.open.as_ref().is_some_and(|o| o.touch.is_none()) && r.views.went() == self.went
+                        && let Some(alias) = self.draw_slices.refine(from, Some(first), Some(bound), |slot| r.views.card(slot).ptr)
+                        && alias != first
+                    {
+                        selected = alias;
+                        self.tally.hf5_exact_saved += 1;
+                    }
+                }
+                self.runs.insert(key, (selected, shifts));
+                return (selected, shifts);
             }
             // No UAVs, mutable tracking copies or temporary descriptor sources.
             // Every wait and raw shift above is still performed. A miss or a

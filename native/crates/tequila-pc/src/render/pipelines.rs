@@ -603,6 +603,7 @@ impl Pipelines {
     }
 
     pub(super) fn has_hair_pair(&self) -> bool { self.shared.pack.hair_pair() }
+    pub(super) fn hf6_normals(&self) -> bool { self.shared.pack.hf6_normals }
 
     pub(crate) fn most(&self) -> usize {
         self.most
@@ -3263,21 +3264,34 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires an HF2 archive, NVIDIA D3D12 and a pre-ride history"]
     fn hf3_real_restore() {
+        let prior = std::path::PathBuf::from(std::env::var_os("CUBA_HF3_PRIOR").unwrap());
+        verify_cached_restores("HF3", &crate::render::ahead::HF3_WAITS, Some(prior));
+    }
+
+    #[test]
+    #[ignore = "requires an HF4 archive and local NVIDIA D3D12"]
+    fn hf5_real_restore() {
+        verify_cached_restores("HF5", &crate::render::ahead::HF5_WAITS, None);
+    }
+
+    fn verify_cached_restores<const N: usize>(
+        label: &str, targets: &[(u64, Option<u64>, u128); N], prior: Option<std::path::PathBuf>,
+    ) {
         use crate::render::ahead::{self, HF3_WAITS, Wanted, name_of};
         let (root, pipelines, matching) = read_only_test_pipelines();
         assert!(matching);
         let folder = root.join("Profile/cache/pipelines/pc");
-        let prior = std::path::PathBuf::from(std::env::var_os("CUBA_HF3_PRIOR").unwrap());
         let disk = |p: &Pipeline, q| pipelines.cached_id_for_start(p, q);
         let cached = |p: &Pipeline, q| disk(p, q).is_some();
         let ids = |h: &[Wanted]| h.iter().map(|(p, q)| name_of(p, *q)).collect::<Vec<_>>();
         let mut checked = std::collections::HashSet::new();
-        for (case, dir) in [("before", &prior), ("recent", &folder), ("aged", &folder)] {
+        let before = prior.as_ref().map(|dir| ("before", dir));
+        for (case, dir) in before.into_iter().chain([("recent", &folder), ("aged", &folder)]) {
             let mut catalog = created::pipelines(&real().with_extension("pipelines")).unwrap();
             catalog.extend(created::pipelines(&dir.join("created.bin")).unwrap());
             let mut h = ahead::read_history(dir);
             if case == "aged" {
-                h.retain(|(p,q)| !HF3_WAITS.iter().any(|t| t.2 == name_of(p,*q)));
+                h.retain(|(p,q)| !targets.iter().any(|t| t.2 == name_of(p,*q)));
             }
             let room = 6144;
             let quota = room - 32;
@@ -3289,17 +3303,22 @@ pub(crate) mod tests {
             let prefix = prefix + ahead::v42_promote(&mut h, prefix, room, ahead::V42_DRAW, disk).1;
             let prefix = prefix + ahead::v43_promote(&mut h, prefix, quota, &ahead::V43_WAITS, disk).1;
             let prefix = prefix + ahead::v44_promote(&mut h, prefix, quota, &ahead::V44_WAITS, disk).1;
+            let prefix = if label == "HF5" {
+                prefix + ahead::hf3_restore(&mut h, prefix, quota, &catalog, &HF3_WAITS, disk).1
+            } else {
+                assert_eq!(prefix, 177);
+                prefix
+            };
             let old = ids(&h);
-            let (ranks, selected, recovered) = ahead::hf3_restore(&mut h, prefix, quota, &catalog, &HF3_WAITS, disk);
+            let (ranks, selected, recovered) = ahead::hf3_restore(&mut h, prefix, quota, &catalog, targets, disk);
             let new = ids(&h);
-            println!("HF3 case={case} prefix={prefix} ranks={ranks:?} selected={selected} recovered={recovered}");
-            assert_eq!(prefix, 177);
+            println!("{label} case={case} prefix={prefix} ranks={ranks:?} selected={selected} recovered={recovered}");
             assert_eq!(old[..prefix], new[..prefix]);
             assert_eq!(new.len(), old.len() + recovered);
-            let rest = |v: Vec<u128>| v.into_iter().filter(|id| !HF3_WAITS.iter().any(|t| t.2 == *id)).collect::<Vec<_>>();
+            let rest = |v: Vec<u128>| v.into_iter().filter(|id| !targets.iter().any(|t| t.2 == *id)).collect::<Vec<_>>();
             assert_eq!(rest(old), rest(new.clone()));
-            for (slot, &(_,_,draw)) in HF3_WAITS.iter().enumerate() {
-                let at = new.iter().position(|&id| id == draw).unwrap();
+            for (slot, &(_,_,draw)) in targets.iter().enumerate() {
+                let at = new.iter().position(|&id| id == draw).unwrap_or_else(|| panic!("missing draw {draw:032x}"));
                 assert_eq!(at, prefix + slot, "exact priority for {draw:032x}");
                 assert!(at < quota && !new[at + 1..].contains(&draw));
                 let (p, q) = &h[at];
@@ -3310,13 +3329,13 @@ pub(crate) mod tests {
                     assert!(!blob.is_empty());
                     let result = pipelines.trial(p, *q, None, None).unwrap();
                     assert!(result.state.is_some() && result.given.is_some() && result.name == key);
-                    println!("HF3 driver accepted {key:032x} draw={draw:032x} rank={} took={:?}", at + 1, result.took);
+                    println!("{label} driver accepted {key:032x} draw={draw:032x} rank={} took={:?}", at + 1, result.took);
                 }
             }
-            assert_eq!(selected, HF3_WAITS.len());
+            assert_eq!(selected, N);
             if case == "before" { assert!(recovered >= 4); }
-            if case == "recent" { assert_eq!(recovered, 0); }
-            if case == "aged" { assert_eq!(recovered, HF3_WAITS.len()); }
+            if case == "recent" && label == "HF3" { assert_eq!(recovered, 0); }
+            if case == "aged" { assert_eq!(recovered, N); }
             let frequent = ahead::often(ahead::OFTEN, &catalog, &h);
             let (batch, common) = ahead::frequent_tail(&h[quota..room], &frequent, WarmSet::Cuba34, |p| cached(p, false));
             assert_eq!(batch.len(), room - quota);
@@ -3325,9 +3344,9 @@ pub(crate) mod tests {
             assert!(more.len() <= 768);
             let mut distinct: std::collections::HashSet<_> = new[..quota].iter().copied().collect();
             for (p,q) in batch.iter().chain(&more) { assert!(distinct.insert(name_of(p,*q))); }
-            println!("HF3 case={case} quota={room} common={common} optional={} distinct={}", more.len(), distinct.len());
+            println!("{label} case={case} quota={room} common={common} optional={} distinct={}", more.len(), distinct.len());
         }
-        assert_eq!(checked.len(), HF3_WAITS.len());
+        assert_eq!(checked.len(), N);
     }
 
     fn read_only_test_pipelines() -> (std::path::PathBuf, Pipelines, bool) {

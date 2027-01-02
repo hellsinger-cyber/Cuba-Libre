@@ -164,6 +164,8 @@ pub struct Pack {
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
     hair: Option<[Program; 2]>,
+    // Chosen once, after matching every reader and before any RT structure exists.
+    pub(super) hf6_normals: bool,
 }
 
 impl Pack {
@@ -184,7 +186,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut pack = Self { map: Arc::new(map), programs, others: None, hair: None };
+        let mut pack = Self { map: Arc::new(map), programs, others: None, hair: None, hf6_normals: false };
         if std::env::var("LARP_FINER_HAIR").as_deref() == Ok("1")
             && super::card::get().is_some_and(|c| c.vendor == 0x10de)
             && std::env::var_os("LARP_PC_RENDER_SWAP").is_none()
@@ -200,7 +202,7 @@ impl Pack {
     /// stands in for.
     pub(crate) fn with_others(self, folder: Option<PathBuf>) -> Self {
         let hair = if folder.is_none() { self.hair } else { None };
-        Self { others: folder, hair, ..self }
+        Self { others: folder, hair, hf6_normals: false, ..self }
     }
 
     fn other(&self, hash: u64, stage: Stage, form: &str) -> Option<Code> {
@@ -274,6 +276,11 @@ impl Pack {
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = self.bindings(entry)?;
+        if self.hf6_normals && stage == Stage::Compute
+            && let Some(new) = super::renewed::normals::reader(hash)
+        {
+            return Ok(Program { code: Code(Source::Renewed(new)), bindings });
+        }
         let code = self.other(hash, stage, "").or_else(|| self.native(hash, stage, NATIVE)).unwrap_or_else(|| {
             // Darner cd1ef4b and 637c992 (GPL-3.0-or-later). Keep swap files, form 83 and explicit exclusions ahead of these.
             let usual = self.code(entry);
@@ -329,6 +336,10 @@ impl Pack {
     /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). On refusal use the original behind a renewed program, or a plain
     /// alternate of the usual translation. Form 3 is also used for packed mesh/pixel pairs, never interchangeable here.
     pub(super) fn alternate(&self, hash: u64, stage: Stage, first: &Code) -> Option<Code> {
+        // A 36-byte-only fallback cannot read the compact pool. Fall back as a set at startup.
+        if self.hf6_normals && stage == Stage::Compute && super::renewed::normals::reader(hash).is_some() {
+            return None;
+        }
         match &first.0 {
             Source::Renewed(_) => {
                 let usual = self.code(self.entry((hash, stage, USUAL))?);

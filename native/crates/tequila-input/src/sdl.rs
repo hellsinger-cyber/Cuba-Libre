@@ -421,8 +421,8 @@ struct Pad {
     led: Option<SetLed>,
     sent_led: Option<(Rgb, Instant)>,
     focus_resync: xbox_led::FocusResync,
-    /// The speeds being held, and when they were last sent.
-    rumble: Option<((u16, u16), Instant)>,
+    /// Keep the route token so a resend cannot revive a retired grip.
+    rumble: Option<(Motors, Instant)>,
 }
 
 fn led_due(last: Option<(Rgb, Instant)>, rgb: Rgb, now: Instant) -> bool {
@@ -706,12 +706,13 @@ impl Thread {
             };
             let held = pad
                 .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
-                .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].map(Motors::speeds).or(held) else {
+                .filter(|(request, sent)| request.speeds() == (0, 0) || sent.elapsed() >= RUMBLE_RESEND)
+                .map(|(request, _)| request);
+            let Some(request) = asked[slot].or(held) else {
                 continue;
             };
-            let stop = speeds == (0, 0);
+            let (low, high) = request.speeds();
+            let stop = (low, high) == (0, 0);
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -729,7 +730,7 @@ impl Thread {
                     self.api.error()
                 );
             }
-            pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+            pad.rumble = (!stop).then(|| (request, Instant::now()));
         }
         for (left, told) in lock(&self.shared.rumble).iter_mut().zip(asked) {
             // (What was asked for meanwhile stays for the next time.)

@@ -35,6 +35,9 @@ use super::turns::{Card, Turns};
 use super::views::TITLE;
 use crate::title::get;
 
+#[path = "hair_pieces.rs"]
+mod hair_pieces;
+
 /// What we keep for a context of the engine's, for good.
 struct Context {
     ctx: usize,
@@ -897,7 +900,7 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     if result & 0xff != 0 {
         // SAFETY: the buffer the engine has just made.
         listening("a buffer's creation", |s| unsafe {
-            if !ray_scratch::omit_console_copy(s, object) {
+            if !hair_pieces::taken(s, object) && !ray_scratch::omit_console_copy(s, object) {
                 s.buffers.created(object);
             }
         });
@@ -912,7 +915,10 @@ extern "system" fn unlocked(lock: usize) -> u64 {
 }
 
 extern "system" fn released(object: usize) -> u64 {
-    listening("a buffer's end", |s| s.buffers.released(object));
+    listening("a buffer's end", |s| {
+        hair_pieces::released(&s.r.space, object);
+        s.buffers.released(object);
+    });
     original!(O_RELEASE, fn(usize) -> u64, object)
 }
 
@@ -1299,6 +1305,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         super::rings::install(base)?;
+        hair_pieces::install(base);
         on256::install(base)?;
         super::asked::install(base);
     }

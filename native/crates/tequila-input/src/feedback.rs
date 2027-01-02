@@ -11,6 +11,9 @@ use crate::{haptics, playstation, rumble};
 // Even generations are audible. Invalidate requests on each edge so even
 // a mute/unmute between worker ticks cannot replay a held effect.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+// A motor command can be in flight on SDL, HID or WGI when the player
+// disconnects. Invalidate those copies without touching the haptic slider.
+static MOTOR_ROUTE: AtomicU32 = AtomicU32::new(0);
 /// The in-game "Vibration & Haptics Strength" slider (0..=10, default 10).
 /// Used only to scale synthetic feedback (`impulse` triggers); the game
 /// already scales its own grip rumble requests.
@@ -48,7 +51,10 @@ impl Feedback {
             return Motors::default();
         }
         // An audible generation is even, so with bit 32 set no request is [`Motors::NONE`].
-        Motors((u64::from(self.0 | 1) << 32) | (u64::from(low) << 16) | u64::from(high))
+        Motors(
+            (u64::from(self.0 | 1) << 32) | (u64::from(low) << 16) | u64::from(high),
+            MOTOR_ROUTE.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -85,18 +91,22 @@ pub(crate) fn scale() -> f32 {
 /// The motors' levels as the game asked for them. A request from before the strength
 /// went to zero resolves to a stop at the output device.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct Motors(u64);
+pub(super) struct Motors(u64, u32);
 
 impl Motors {
     /// At rest.
-    pub(super) const NONE: Self = Self(0);
+    pub(super) const NONE: Self = Self(0, 0);
+
+    pub(super) fn invalidate_route() {
+        MOTOR_ROUTE.fetch_add(1, Ordering::AcqRel);
+    }
 
     pub(super) fn speeds(self) -> (u16, u16) {
         self.at(Feedback::current())
     }
 
     fn at(self, now: Feedback) -> (u16, u16) {
-        if now.enabled() && (self.0 >> 32) as u32 == (now.0 | 1) {
+        if now.enabled() && (self.0 >> 32) as u32 == (now.0 | 1) && self.1 == MOTOR_ROUTE.load(Ordering::Acquire) {
             ((self.0 >> 16) as u16, self.0 as u16)
         } else {
             (0, 0)

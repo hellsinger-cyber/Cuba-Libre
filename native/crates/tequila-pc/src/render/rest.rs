@@ -12,7 +12,7 @@
 //!
 //! After Tequila's `crates/larp-gpu/src/coldtargets.rs` (GPL-3.0-or-later), which puts them away instead.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,51 @@ fn hf2_pressure(hint: super::governor::Hint) -> bool {
     hint.demoted_pressure && hint.mid_trim && hint.urgent && !hint.recovering
 }
 
+// HF6, inspired by Darner #1482. Count ended engine frames, never presents
+// or generated frames. Negative streaks are the pause menu, positive streaks
+// are world frames. Ambiguous frames reset the clock in either direction.
+const WORLD_GRACE: i32 = 120;
+static STREAK: AtomicI32 = AtomicI32::new(0);
+
+fn ui_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("CUBA_HF6_UI"))
+}
+
+fn advance(streak: i32, paused: Option<bool>, map: bool, draws: u64) -> i32 {
+    match paused {
+        Some(true) if !map => streak.min(0).saturating_sub(1),
+        Some(false) if !map && draws >= super::frames::WORLD => streak.max(0).saturating_add(1),
+        _ => 0,
+    }
+}
+
+pub(super) fn frame(draws: u64) {
+    if ui_enabled() && on() && map_policy() && card::small_vram() && super::frames::world_drawn() {
+        let next = advance(STREAK.load(Relaxed), tequila_input::render_paused(), tequila_input::map_updating(), draws);
+        STREAK.store(next, Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Ui {
+    #[default]
+    None,
+    Menu((u32, u32)),
+    Returned { after: u32 },
+}
+
+fn ui_phase(streak: i32, elapsed: u32, after: u32, output: impl FnOnce() -> Option<(u32, u32)>) -> Ui {
+    if streak >= WORLD_GRACE { return Ui::Returned { after }; }
+    // Exclude the opening interval, which can include gameplay writes.
+    if streak < 0 && streak.unsigned_abs() > elapsed
+        && let Some(size) = output().filter(|&(w, h)| w != 0 && h != 0)
+    {
+        return Ui::Menu(size);
+    }
+    Ui::None
+}
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_PC_RENDER_TEXTURES_REST").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
@@ -52,6 +97,8 @@ pub(super) struct Turns {
     written: AtomicU32,
     // Recorded only by the pool scan. No work on the per-draw lookup path.
     menu_write: AtomicU32,
+    pub(super) color_size: Option<(u32, u32)>,
+    pause_write: AtomicU32,
 }
 
 impl Turns {
@@ -200,6 +247,7 @@ pub(super) struct Pick {
     early_use: Option<(u32, u32)>,
     pub(super) handoff: bool,
     pub(super) pressure: bool,
+    pub(super) paused_ui: bool,
 }
 
 impl Pick {
@@ -228,6 +276,8 @@ struct Found {
 struct Looked {
     at: Instant,
     frames: u32,
+    last_scan_frame: u64,
+    last_mixed: u32,
     found: Found,
     visit: Visit,
 }
@@ -247,7 +297,7 @@ impl Default for Books {
     fn default() -> Books {
         Books {
             now: AtomicU32::new(1),
-            looked: Mutex::new(Looked { at: Instant::now(), frames: 0, found: Found::default(), visit: Visit::default() }),
+            looked: Mutex::new(Looked { at: Instant::now(), frames: 0, last_scan_frame: 0, last_mixed: 0, found: Found::default(), visit: Visit::default() }),
             came: Mutex::default(),
             lies: Mutex::default(),
             went: Default::default(),
@@ -303,17 +353,35 @@ impl Books {
         let now = self.now();
         let at = Instant::now();
         let active = tequila_input::map_updating();
-        let visit = {
+        // The current frame's pool scan precedes frames::ends. Confirm the
+        // phase again so the first frame across a boundary never qualifies.
+        let streak = if !active && ui_enabled() {
+            let prior = STREAK.load(Relaxed);
+            match tequila_input::render_paused() {
+                Some(true) if prior < 0 => prior,
+                Some(false) if prior > 0 => prior,
+                _ => 0,
+            }
+        } else { 0 };
+        let (visit, elapsed, after) = {
             let mut looked = lock(&self.looked);
             looked.visit.step(now, active, at);
-            looked.visit
+            // Some frame ends can postpone maintenance. Include all ended
+            // frames in the interval, even when is_due did not run.
+            let frame = super::frames::now();
+            let elapsed = u32::try_from(frame.saturating_sub(looked.last_scan_frame)).unwrap_or(u32::MAX).max(FRAMES);
+            looked.last_scan_frame = frame;
+            if streak.max(0) as u32 <= elapsed { looked.last_mixed = now; }
+            (looked.visit, elapsed, looked.last_mixed)
         };
+        // Keep the map's own visit and handoff rules independent.
+        let ui = ui_phase(streak, elapsed, after, crate::settings::output);
         if visit.open == 0 {
             static ENABLED: OnceLock<bool> = OnceLock::new();
             let pressure = left != Left::Enough
                 && *ENABLED.get_or_init(|| super::dlss_inputs::says("CUBA_HF2_REST"))
                 && hf2_pressure(super::governor::hint());
-            return self.scan_pool(all, left, small, visit, false, false, pressure);
+            return self.scan_with_ui(all, left, small, visit, false, false, pressure, ui);
         }
         let free = if left == Left::Short && (visit.close == 0 || now == visit.close) {
             card::memory_used().map_or(0, |[used, budget]| budget.saturating_sub(used))
@@ -321,7 +389,7 @@ impl Books {
             0
         };
         let protect = visit.protect(now, at, free, left);
-        let picked = self.select(all, left, small, visit, protect);
+        let picked = self.scan_with_ui(all, left, small, visit, protect, map_handoff(), false, ui);
         if now == visit.open || now == visit.open + 12 || (visit.close != 0 && matches!(now - visit.close, 0 | 4 | 10 | MAP_RECOVERY)) {
             let phase = if visit.close == 0 { "open" } else { "return" };
             let age = now - visit.close.max(visit.open);
@@ -344,8 +412,13 @@ impl Books {
 
     fn scan_pool<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool,
         visit: Visit, protect: bool, track: bool, pressure: bool) -> Vec<Pick> {
+        self.scan_with_ui(all, left, small, visit, protect, track, pressure, Ui::None)
+    }
+
+    fn scan_with_ui<'a>(&self, all: impl Iterator<Item = (usize, &'a Turns, u64)>, left: Left, small: bool,
+        visit: Visit, protect: bool, track: bool, pressure: bool, ui: Ui) -> Vec<Pick> {
         let pressure = pressure && small && left != Left::Enough && visit.open == 0 && !protect && !track;
-        let mut extra = None;
+        let mut extra: Option<(u64, usize, u32, u32, bool)> = None;
         let grace = first_rest(small, left);
         let now = self.now.fetch_add(1, Relaxed);
         let all: Vec<_> = all.collect();
@@ -355,6 +428,11 @@ impl Books {
             let written = turns.written.load(Relaxed);
             if track && visit.close == 0 && written > visit.open && written <= now {
                 Turns::note(&turns.menu_write, written);
+            }
+            if let Ui::Menu(size) = ui
+                && turns.color_size == Some(size) && written == now
+            {
+                Turns::note(&turns.pause_write, written);
             }
             for &page in &turns.pages {
                 last[page as usize] = last[page as usize].max(written);
@@ -378,17 +456,25 @@ impl Books {
                 // A later writer on only a subset of pages is not enough for
                 // this expedited path. Reject future stamps and compare the
                 // exact same use/write pair again under the object-table lock.
-                if pressure && back == 0 && written != 0 && written <= used
+                // Only a full-size, one-level color target written in a
+                // confirmed pause interval and never read or written since.
+                // At most one repeat, only at the tighter pressure level.
+                let paused_ui = small && !protect && can_hurry && back <= 1
+                    && matches!(ui, Ui::Returned { .. }) && written != 0 && written == used
+                    && turns.pause_write.load(Relaxed) == written;
+                let hf2 = pressure && back == 0 && written != 0 && written <= used
                     && now.saturating_sub(used) >= HF2_IDLE
-                    && ((1u64 << 20)..=HF2_MAX).contains(bytes)
+                    && ((1u64 << 20)..=HF2_MAX).contains(bytes);
+                let after = match ui { Ui::Returned { after } if !hf2 => after, _ => 0 };
+                if (hf2 || (paused_ui && *bytes <= MOST_BYTES))
                     && !turns.pages.is_empty()
                     && turns.pages.iter().all(|&page| {
                         let stamp = last[page as usize];
-                        stamp > used.saturating_add(1) && stamp <= now
+                        stamp > used.saturating_add(1) && stamp > after && stamp <= now
                     })
-                    && extra.is_none_or(|(size, _, _, _)| *bytes > size)
+                    && extra.is_none_or(|(size, _, _, _, was_ui)| (hf2, *bytes) > (!was_ui, size))
                 {
-                    extra = Some((*bytes, n, used, written));
+                    extra = Some((*bytes, n, used, written, !hf2));
                 }
                 continue;
             }
@@ -422,12 +508,12 @@ impl Books {
         };
         let mut picks: Vec<_> = may.into_iter().filter(fits).take(MOST).map(|(_, _, index, early_use)| Pick {
             index, early_use, handoff: track && visit.close != 0 && early_use.is_some_and(|(u, _)| u >= visit.close),
-            pressure: false,
+            pressure: false, paused_ui: false,
         }).collect();
-        if let Some((bytes, index, used, written)) = extra
+        if let Some((bytes, index, used, written, paused_ui)) = extra
             && picks.len() < MOST && bytes <= MOST_BYTES.saturating_sub(sum)
         {
-            picks.push(Pick { index, early_use: Some((used, written)), handoff: false, pressure: true });
+            picks.push(Pick { index, early_use: Some((used, written)), handoff: false, pressure: !paused_ui, paused_ui });
         }
         if track && visit.close != 0 {
             // Selection only. textures::let_rest verifies identity and turns
@@ -521,6 +607,58 @@ mod tests {
     }
 
     include!("rest_map_tests.rs");
+
+    #[test]
+    fn hf6_world_grace_counts_only_consecutive_engine_frames() {
+        let draws = super::super::frames::WORLD;
+        let output = || Some((2560, 1440));
+        assert!(matches!(ui_phase(-12, 12, 1, output), Ui::None));
+        assert!(matches!(ui_phase(-13, 12, 1, output), Ui::Menu((2560, 1440))));
+        assert!(matches!(ui_phase(-13, 12, 1, || None), Ui::None));
+        let mut streak = -24;
+        for _ in 0..119 { streak = advance(streak, Some(false), false, draws); }
+        assert!(matches!(ui_phase(streak, 12, 1, output), Ui::None));
+        assert_eq!(advance(streak, Some(false), false, draws - 1), 0);
+        assert_eq!(advance(streak, None, false, draws), 0);
+        assert_eq!(advance(streak, Some(false), true, draws), 0);
+        assert_eq!(advance(streak, Some(true), false, draws), -1);
+        let end = advance(streak, Some(false), false, draws);
+        assert!(matches!(ui_phase(end, 12, 1, output), Ui::Returned { .. }));
+    }
+
+    #[test]
+    fn hf6_pause_only_retires_confirmed_full_color_after_complete_world_overwrite() {
+        let b = Books::default();
+        let [mut ui, mut half, x, y] = [vec![1, 2], vec![1], vec![1], vec![2]].map(Turns::of);
+        ui.color_size = Some((2560, 1440));
+        half.color_size = Some((1280, 720));
+        let all = [(1, &ui, 16*MIB), (2, &half, 4*MIB), (3, &x, MIB), (4, &y, MIB)];
+        let scan = |now, left, small, pressure, phase| {
+            b.now.store(now, Relaxed);
+            b.scan_with_ui(all.iter().copied(), left, small, Visit::default(), false, false, pressure, phase)
+        };
+        ui.written(10);
+        half.written(10);
+        assert!(scan(10, Enough, true, false, Ui::Menu((2560, 1440))).is_empty());
+        let world = Ui::Returned { after: 12 };
+        x.written(15);
+        y.written(12);
+        assert!(scan(20, Short, true, false, world).is_empty());
+        y.written(18);
+        assert!(scan(20, Enough, true, false, world).is_empty());
+        assert!(scan(20, Little, false, false, world).is_empty());
+        assert!(scan(20, Short, true, false, Ui::None).is_empty());
+        let picks = scan(20, Short, true, false, world);
+        assert_eq!(picks.len(), 1);
+        assert!(picks[0].index == 0 && picks[0].paused_ui && picks[0].valid(&b, &ui, Short, true));
+        // The HF2 candidate overlaps. Only a single selection is allowed.
+        let same = scan(20, Little, true, true, world);
+        assert_eq!(same.len(), 1);
+        assert!(same[0].pressure && !same[0].paused_ui);
+        ui.used(21);
+        assert!(!picks[0].valid(&b, &ui, Short, true));
+        assert!(scan(21, Little, true, false, world).is_empty());
+    }
 
     #[test]
     fn hf2_rest_requires_persistent_current_demotion() {

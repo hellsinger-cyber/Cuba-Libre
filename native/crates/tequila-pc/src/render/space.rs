@@ -389,6 +389,9 @@ struct Backing {
     places: HashMap<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
     held: HashMap<u64, u32>,
+    /// Inclusive granule ranges of the strand buffer and, briefly, its replacement.
+    /// Even a hole must keep the same GPU address when a view names just that hole.
+    hair: Vec<(u64, u64)>,
     /// How many need the title's own memory in each granule that somebody needs it in ([`Wants`]).
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
@@ -681,6 +684,10 @@ impl Second {
 }
 
 impl Backing {
+    fn overlaps_hair(&self, address: u64, len: u64) -> bool {
+        self.hair.iter().any(|&(first, last)| address / GRANULE <= last && first <= (address + len.max(1) - 1) / GRANULE)
+    }
+
     /// Picks a free tile from the fullest partially-used heap first,
     /// falling back to an empty heap (`used == 0`) only when all active heaps are full.
     fn take_tile(&mut self) -> Option<(u32, u32)> {
@@ -742,6 +749,7 @@ impl Space {
                 free_tiles: 0,
                 places: HashMap::new(),
                 held: HashMap::new(),
+                hair: Vec::new(),
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
             }),
@@ -1097,7 +1105,7 @@ impl Space {
             return Ok(true);
         }
         let mut b = self.lock();
-        if Self::touched(address, len).any(|(g, _)| b.places.contains_key(&g)) {
+        if b.overlaps_hair(address, len) || Self::touched(address, len).any(|(g, _)| b.places.contains_key(&g)) {
             return Ok(false);
         }
         if let Err(why) = self.show_locked(address, len, &wants) {
@@ -1161,7 +1169,7 @@ impl Space {
         address < SPAN && self.shown(address).is_some()
     }
 
-    /// Only the unused console ray builder can keep a virtual address without a
+    /// The unused console ray builder can keep a virtual address without a
     /// backing allocation. Check *every* granule under the mapper lock, including
     /// both aliases of frame data. Never displace a mapping to make it fit.
     pub(super) fn unused_console_range(&self, address: u64, len: u64) -> bool {
@@ -1175,10 +1183,62 @@ impl Space {
                 return false;
             }
         }
-        if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0 || b.places.contains_key(&g) || b.held.contains_key(&g)) {
+        if b.overlaps_hair(address, len) || Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0 || b.places.contains_key(&g) || b.held.contains_key(&g)) {
             return false;
         }
         self.window(address / STEP).is_ok_and(|w| w.va != 0)
+    }
+
+    /// Reserve the one window for the strand buffer. A view of an unallocated
+    /// subrange must never switch to CPU memory while the buffer is alive.
+    pub(super) fn reserve_hair(&self, address: u64, len: u64) -> Result<(), &'static str> {
+        if len == 0 || !Self::holds(address, len) || address / STEP != (address + len - 1) / STEP {
+            return Err("invalid range or window boundary");
+        }
+        let mut b = self.lock();
+        if let Some(arena) = self.arena.get() {
+            let overlaps = |base: u64| address < base.saturating_add(arena.len) && base < address + len;
+            if overlaps(arena.address) || overlaps(arena.cpu) {
+                return Err("overlaps frame memory");
+            }
+        }
+        if b.overlaps_hair(address, len) || Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0 || b.held.contains_key(&g)) {
+            return Err("another buffer or CPU mapping occupies the range");
+        }
+        if !self.window(address / STEP).is_ok_and(|w| w.va != 0) {
+            return Err("no GPU address for the buffer");
+        }
+        b.hair.push((address / GRANULE, (address + len - 1) / GRANULE));
+        Ok(())
+    }
+
+    /// Remove the reservation just before releasing the real holds. A pending
+    /// retirement from a previous use of this address must not shorten their
+    /// grace period when the buffer is recreated twice in a few frames.
+    pub(super) fn release_hair(&self, address: u64, len: u64) {
+        let range = (address / GRANULE, (address + len - 1) / GRANULE);
+        let mut b = self.lock();
+        b.hair.retain(|r| *r != range);
+        let Backing { leaving, held, .. } = &mut *b;
+        leaving.retain(|&(_, g)| g < range.0 || g > range.1 || !held.contains_key(&g));
+    }
+
+    /// An old tile can still be visible even when the previous buffer no
+    /// longer holds it. Such a piece needs its own mapping immediately.
+    pub(super) fn shows_nothing(&self, address: u64, len: u64) -> bool {
+        let b = self.lock();
+        Self::holds(address, len) && !Self::touched(address, len).any(|(g, _)| {
+            b.places.contains_key(&g) || b.shown.contains_key(&((g / PER) as u32, 0, (g % PER) as u32))
+        })
+    }
+
+    pub(super) fn beside_card(&self, address: u64, len: u64) -> u64 {
+        let b = self.lock();
+        Self::touched(address, len).filter_map(|(g, _)| {
+            let &(heap, _) = b.places.get(&g)?;
+            let local = b.heaps[heap as usize].there().local;
+            (!local).then(|| (address + len).min((g + 1) * GRANULE) - address.max(g * GRANULE))
+        }).sum()
     }
 
     /// `asks`: who, for the log.
@@ -1322,7 +1382,7 @@ impl Space {
             }
             // Then all of it is that, as far as it goes: a buffer has one address on the card. (Where that cannot be, what is left gets the card's.)
             self.counts.with_others.fetch_add(1, Relaxed);
-            if self.show_locked(address, len, &"what lies there with others").is_err() {
+            if b.overlaps_hair(address, len) || self.show_locked(address, len, &"what lies there with others").is_err() {
                 self.counts.not_shown.fetch_add(1, Relaxed);
             }
         }

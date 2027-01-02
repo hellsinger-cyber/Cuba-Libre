@@ -116,14 +116,27 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let checked = Instant::now();
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     let opened = Instant::now();
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    let open_pack = || Pack::open(&places.programs).map(|p| p.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    let mut selected = open_pack()?;
+    selected.hf6_normals = super::renewed::normals::choose(&selected);
+    let mut pack = Arc::new(selected);
     let mapped = Instant::now();
     super::theirs::says(&pack);
-    // SAFETY: the caller's.
-    unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts).without(broken(&device, folder.as_deref()));
+    let make = |p, cache| Pipelines::with(&device, p, pipeline_threads(), cache)
+        .map(|set| set.at_most(most).drawn_stay(!evicts).without(broken(&device, folder.as_deref())));
+    let mut pipelines = make(pack.clone(), compiled)?;
+    if pack.hf6_normals && !super::renewed::normals::preflight(&pipelines) {
+        // A driver refusal or timeout keeps the whole old family. The old
+        // pipeline workers alone own their disk writer until they exit.
+        tracing::warn!("HF6 fallback to original RT programs and triangle positions");
+        std::thread::Builder::new().name("hf6-retire".into()).spawn(move || drop(pipelines)).map_err(|e| e.to_string())?;
+        pack = Arc::new(open_pack()?);
+        pipelines = make(pack.clone(), None)?;
+    }
+    // SAFETY: install only after the final pack is selected.
+    unsafe { raw::install(base, &pack, &device) }?;
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
@@ -378,6 +391,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let hf3_outside = hf3_ranks.iter().filter(|&&n| n > room - tail).count();
             tracing::info!(hf3_enabled, hf3_prefix, hf3_selected, hf3_catalog, hf3_outside, ?hf3_ranks,
                 "Cuba Libre HF3: cached pipeline priorities");
+            let hf5_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_HF5_PSO").is_ok_and(|v| v.trim() == "0");
+            let hf5_prefix = hf3_prefix + hf3_selected;
+            let (hf5_ranks, hf5_selected, hf5_catalog) = if hf5_enabled {
+                let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
+                super::ahead::hf3_restore(&mut before, hf5_prefix, room - tail, all, &super::ahead::HF5_WAITS,
+                    |p, q| r.programs.pipelines.cached_id_for_start(p, q))
+            } else { ([0; super::ahead::HF5_WAITS.len()], 0, 0) };
+            let hf5_outside = hf5_ranks.iter().filter(|&&n| n > room - tail).count();
+            tracing::info!(hf5_enabled, hf5_prefix, hf5_selected, hf5_catalog, hf5_outside, ?hf5_ranks,
+                "Cuba Libre HF5: cached pipeline priorities");
             let there = r.programs.ahead(&before[..before.len().min(room - tail)], 0);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),

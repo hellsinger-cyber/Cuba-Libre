@@ -94,6 +94,10 @@ pub(super) fn runtime(dir: PathBuf) -> Option<PathBuf> {
 
 pub(super) fn start(game: &Path) {
     if !super::gdeflate_loader::on() { return; }
+    if crate::mods::vise_stream_guard() {
+        tracing::info!("Fast-Stream Cache bypassed: VISE host or unreadable VISE path (HF6)");
+        return;
+    }
     if !super::dlss_inputs::says("LARP_PC_GDEFLATE_MOD_GUARD") || !crate::mods::fast_stream_clean() {
         tracing::info!("Fast-Stream Cache bypassed: plugin, proxy or unverified mod state");
         return;

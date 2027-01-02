@@ -260,7 +260,11 @@ unsafe extern "system" fn update_pad(pad: Object) {
         }
 
         // The engine sets the motors' levels anew in every frame that wants them, and says when the pad must hear of it.
-        if pad.add(field::CAN_SHAKE).read() == 1 {
+        let can_shake = pad.add(field::CAN_SHAKE).read() == 1;
+        if !there || !can_shake {
+            rumble::release(pad as usize, "pad-unavailable");
+        }
+        if can_shake {
             let shaking = [field::HIGH_MOTOR, field::LOW_MOTOR].into_iter().any(|motor| level(motor).abs() >= 1e-6);
             PAD_SET_SHAKING.get()(pad, shaking.into());
             if pad.add(field::SHAKE_CHANGED).read() == 1 {
@@ -268,7 +272,7 @@ unsafe extern "system" fn update_pad(pad: Object) {
                 if there {
                     // (Its two trigger levels are zero in the engine's own code.)
                     let [low, high, ..] = vibration::game_levels([level(field::LOW_MOTOR), level(field::HIGH_MOTOR), 0.0, 0.0]);
-                    rumble::set(low, high);
+                    rumble::set_for(pad as usize, low, high);
                 }
             }
             PAD_REST_LOW.get()(pad, 0);
@@ -289,10 +293,8 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
 /// A pad object has its pad stop shaking.
 unsafe extern "system" fn stop_shaking(pad: Object) {
-    // SAFETY: one of the engine's four pad objects.
-    if unsafe { has_pad(pad) } {
-        rumble::set(0.0, 0.0);
-    }
+    // The engine can detach a pad before its final stop callback.
+    rumble::release(pad as usize, "explicit-stop");
 }
 
 /// Which kind of pad: the newest of the console's own, the one with every effect. The engine picks its pictures of a pad by it, and what
