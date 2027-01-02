@@ -324,6 +324,21 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 super::ahead::v37_promote(&mut before, v37_prefix, room, cached)
             } else { (0, 0) };
             tracing::info!(v37_enabled, v37_rank, v37_selected, v37_prefix, "Cuba Libre 3.7: cached mission PSO");
+            let v39_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_V39_PSO").is_ok_and(|v| v.trim() == "0");
+            let v39_prefix = v37_prefix + v37_selected;
+            let (v39_rank, v39_selected) = if v39_enabled {
+                super::ahead::v39_promote(&mut before, v39_prefix, room, cached)
+            } else { (0, 0) };
+            tracing::info!(v39_enabled, v39_rank, v39_selected, v39_prefix, "Cuba Libre 3.9: cached 1440p draw");
+            let v42_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_V42_PSO").is_ok_and(|v| v.trim() == "0");
+            let v42_prefix = v39_prefix + v39_selected;
+            let (v42_ranks, v42_selected) = if v42_enabled {
+                super::ahead::v42_promote(&mut before, v42_prefix, room, super::ahead::V42_DRAW,
+                    |p, q| r.programs.pipelines.cached_id_for_start(p, q))
+            } else { ([0, 0], 0) };
+            tracing::info!(v42_enabled, ?v42_ranks, v42_selected, v42_prefix, "Cuba Libre 4.2: cached draw restores");
             let selected = &before[..protected];
             let v24_selected = super::ahead::v24_selected(selected);
             let v25_selected = super::ahead::v25_selected(selected);
@@ -333,6 +348,36 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let tail = if recent {
                 super::ahead::tail_size(before.len(), room, memory)
             } else { 0 };
+            // Same quota and deadline. Keep the previous protected work and
+            // reserved frequent tail intact, even with a small custom limit.
+            let v43_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_V43_PSO").is_ok_and(|v| v.trim() == "0");
+            let v43_prefix = v42_prefix + v42_selected;
+            let (v43_ranks, v43_selected) = if v43_enabled {
+                super::ahead::v43_promote(&mut before, v43_prefix, room - tail, &super::ahead::V43_WAITS,
+                    |p, q| r.programs.pipelines.cached_id_for_start(p, q))
+            } else { ([0; super::ahead::V43_WAITS.len()], 0) };
+            tracing::info!(v43_enabled, ?v43_ranks, v43_selected, v43_prefix, "Cuba Libre 4.3: cached draw restores");
+            let v44_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_V44_PSO").is_ok_and(|v| v.trim() == "0");
+            let v44_prefix = v43_prefix + v43_selected;
+            let (v44_ranks, v44_selected) = if v44_enabled {
+                super::ahead::v44_promote(&mut before, v44_prefix, room - tail, &super::ahead::V44_WAITS,
+                    |p, q| r.programs.pipelines.cached_id_for_start(p, q))
+            } else { ([0; super::ahead::V44_WAITS.len()], 0) };
+            let v44_outside = v44_ranks.iter().filter(|&&n| n > room - tail).count();
+            tracing::info!(v44_enabled, ?v44_ranks, v44_selected, v44_prefix, v44_outside, "Cuba Libre 4.4: cached draw restores");
+            let hf3_enabled = recent && set == WarmSet::Cuba34
+                && !std::env::var("CUBA_HF3_PSO").is_ok_and(|v| v.trim() == "0");
+            let hf3_prefix = v44_prefix + v44_selected;
+            let (hf3_ranks, hf3_selected, hf3_catalog) = if hf3_enabled {
+                let all = descriptions.iter().filter_map(|list| list.get().ok()).flatten();
+                super::ahead::hf3_restore(&mut before, hf3_prefix, room - tail, all, &super::ahead::HF3_WAITS,
+                    |p, q| r.programs.pipelines.cached_id_for_start(p, q))
+            } else { ([0; super::ahead::HF3_WAITS.len()], 0, 0) };
+            let hf3_outside = hf3_ranks.iter().filter(|&&n| n > room - tail).count();
+            tracing::info!(hf3_enabled, hf3_prefix, hf3_selected, hf3_catalog, hf3_outside, ?hf3_ranks,
+                "Cuba Libre HF3: cached pipeline priorities");
             let there = r.programs.ahead(&before[..before.len().min(room - tail)], 0);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
@@ -422,18 +467,47 @@ fn warm_exit(left: u64, elapsed: Duration, stalled: Duration, limit: Duration) -
     else { None }
 }
 
-fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<Vec<Wanted>>) {
+// An idle worker queue can still have a disk-validated tail waiting to be
+// submitted. Count that tail only for the exit decision, never as active work.
+fn hf3_left(waiting: u64, unsent: usize, refill: bool) -> u64 {
+    if refill { waiting.saturating_add(unsent as u64) } else { waiting }
+}
+
+fn hf3_wait() -> bool {
     use crate::panels::waiting::{self, Wish};
+    match waiting::wish() {
+        Wish::Wait => true,
+        Wish::GoOn => false,
+        Wish::End => { waiting::over(); crate::system::gone(0); }
+    }
+}
+
+fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<Vec<Wanted>>) {
+    use crate::panels::waiting;
+    use std::sync::mpsc::RecvTimeoutError;
     let limit = std::env::var("TEQUILA_R5_WARM_SECONDS").ok()
         .and_then(|v| v.parse::<u64>().ok()).unwrap_or(120).min(180);
-    if limit == 0 || waiting::wish() != Wish::Wait { return; }
+    if !hf3_wait() || limit == 0 { return; }
+    let hf3_refill = !std::env::var("CUBA_HF3_REFILL").is_ok_and(|v| v.trim() == "0");
     let started = Instant::now();
-    let Ok(extra) = queued.recv_timeout(Duration::from_secs(limit.min(4))) else {
-        tracing::warn!("Private R21: cache queue not published in time, continuing asynchronously");
-        return;
+    let publish = Duration::from_secs(limit.min(4));
+    let extra = loop {
+        let remaining = publish.saturating_sub(started.elapsed());
+        match queued.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(extra) => break extra,
+            Err(RecvTimeoutError::Timeout) if started.elapsed() < publish => {
+                if !hf3_wait() { return; }
+            }
+            Err(_) => {
+                if hf3_wait() {
+                    tracing::warn!("Private R21: cache queue not published in time, continuing asynchronously");
+                }
+                return;
+            }
+        }
     };
     let first = pipelines.stats();
-    if first.waiting == 0 { return; }
+    if !hf3_wait() || hf3_left(first.waiting, extra.len(), hf3_refill) == 0 { return; }
     let total = first.made + first.failed + first.waiting;
     if !waiting::warming() { return; }
     pipelines.hurry(true);
@@ -448,17 +522,15 @@ fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<Vec<Want
         let s = pipelines.stats();
         let finished = s.made + s.failed;
         if finished > previous { changed = Instant::now(); previous = finished; }
-        if let Some(reason) = warm_exit(s.waiting, started.elapsed(), changed.elapsed(), Duration::from_secs(limit)) {
+        if !hf3_wait() { break "play now"; }
+        let left = hf3_left(s.waiting, extra.len() - v35_queued, hf3_refill && v35_stop.is_none());
+        if let Some(reason) = warm_exit(left, started.elapsed(), changed.elapsed(), Duration::from_secs(limit)) {
             break reason;
         }
-        match waiting::wish() {
-            Wish::GoOn => break "play now",
-            Wish::End => { waiting::over(); crate::system::gone(0); }
-            Wish::Wait => {}
-        }
         if v35_stop.is_none() && v35_queued < extra.len() && s.waiting <= 128 {
-            let remaining = Duration::from_secs(limit).saturating_sub(started.elapsed());
             let capacity = v35_capacity(true, pipelines.most(), v35_host(), card::memory_used());
+            if !hf3_wait() { break "play now"; }
+            let remaining = Duration::from_secs(limit).saturating_sub(started.elapsed());
             match v35_batch(s.waiting, remaining, capacity) {
                 Ok(count) => {
                     let end = (v35_queued + count).min(extra.len());
@@ -467,7 +539,10 @@ fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<Vec<Want
                     }
                     v35_queued = end;
                 }
-                Err(reason) => v35_stop = Some(reason),
+                Err(reason) => {
+                    v35_stop = Some(reason);
+                    if s.waiting == 0 { break reason; }
+                }
             }
         }
         let fraction = finished as f32 / planned as f32;
@@ -480,7 +555,7 @@ fn warm_cached(pipelines: &Pipelines, queued: std::sync::mpsc::Receiver<Vec<Want
     };
     pipelines.hurry(false);
     let end = pipelines.stats();
-    tracing::info!(v35_queued, v35_unsent=extra.len() - v35_queued, ?v35_stop, "Cuba Libre 3.5: cached history queue");
+    tracing::info!(v35_queued, v35_unsent=extra.len() - v35_queued, ?v35_stop, hf3_refill, "Cuba Libre 3.5: cached history queue");
     tracing::info!(reason, left=end.waiting, restored=end.from_disk, failed=end.failed,
         ms=started.elapsed().as_millis() as u64, "Private R21: cache warmup ended");
     waiting::begins();
@@ -494,6 +569,34 @@ fn private_r5_warmup_is_bounded_and_can_finish_early() {
     assert_eq!(warm_exit(0, sec(12), sec(0), sec(120)), Some("ready"));
     assert_eq!(warm_exit(1, sec(90), sec(15), sec(120)), Some("no progress"));
     assert_eq!(warm_exit(3, sec(120), sec(1), sec(120)), Some("deadline"));
+}
+
+#[test]
+fn hf3_empty_queue_refills_the_bounded_cached_tail() {
+    let sec = Duration::from_secs;
+    let mut unsent = 768;
+    for _ in 0..24 {
+        // The workers can finish an entire batch between polls.
+        assert_eq!(warm_exit(hf3_left(0, unsent, true), sec(3), sec(0), sec(120)), None);
+        let batch = v35_batch(0, sec(117), 768).unwrap();
+        assert_eq!(batch, 32);
+        unsent -= batch;
+    }
+    assert_eq!(unsent, 0);
+    assert_eq!(warm_exit(hf3_left(0, unsent, true), sec(4), sec(0), sec(120)), Some("ready"));
+    assert_eq!(hf3_left(12, 0, true), 12);
+}
+
+#[test]
+fn hf3_refill_respects_deadline_stalls_memory_and_opt_out() {
+    let sec = Duration::from_secs;
+    let left = hf3_left(0, 704, true);
+    assert_eq!(warm_exit(left, sec(120), sec(0), sec(120)), Some("deadline"));
+    assert_eq!(warm_exit(left, sec(29), sec(15), sec(120)), Some("no progress"));
+    assert_eq!(v35_batch(0, sec(5), 768), Err("deadline margin"));
+    assert_eq!(v35_batch(0, sec(30), 0), Err("memory pressure"));
+    assert_eq!(hf3_left(0, 704, false), 0);
+    assert_eq!(hf3_left(19, 704, false), 19);
 }
 
 /// The engine ends itself when none of its frames got anywhere for 30 seconds. A draw waits for its pipeline, and where a world is entered for the

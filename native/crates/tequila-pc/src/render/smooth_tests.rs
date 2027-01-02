@@ -16,6 +16,66 @@ pub(in crate::render) static ONE: Mutex<()> = Mutex::new(());
 const PITCH: u32 = 1024;
 
 #[test]
+fn v44_water_original_is_unfiltered_and_legacy_switches_remain_supported() {
+    use WaterMode::*;
+    assert_eq!(choose_water(None, false, true), Original);
+    assert_eq!(choose_water(None, true, false), Legacy);
+    assert_eq!(choose_water(None, true, true), Fidelity);
+    assert_eq!(choose_water(Some("bad"), true, false), Legacy);
+    assert_eq!(choose_water(Some("original"), true, true), Original);
+    assert_eq!(choose_water(Some("adaptive"), true, false), Adaptive);
+    assert_eq!(choose_water(Some("fidelity"), true, false), Fidelity);
+    assert_eq!(route(false, false, false), 1);
+    assert_eq!(route(true, true, false), 2);
+    assert_eq!(route(true, false, true), 3);
+}
+
+#[test]
+fn v44_water_history_ignores_short_dips_and_requires_stable_headroom() {
+    let clear = Some(384 << 20);
+    let mut state = 0;
+    for _ in 1..8 {
+        state = next_adaptive(state, true, Some(40 << 20));
+        assert!(state < TIGHT_FRAMES);
+    }
+    assert_eq!(next_adaptive(state, false, clear), 0);
+    state = next_adaptive(state, true, None);
+    assert_eq!(state, TIGHT_FRAMES);
+    for _ in 0..15 {
+        state = next_adaptive(state, true, Some(0));
+        assert_eq!(state, TIGHT_FRAMES);
+    }
+    for _ in 1..6 {
+        state = next_adaptive(state, false, clear);
+        assert!(state >= TIGHT_FRAMES);
+    }
+    assert_eq!(next_adaptive(state, false, Some((384 << 20) - 1)), TIGHT_FRAMES);
+    assert_eq!(next_adaptive(state, false, None), TIGHT_FRAMES);
+    assert_eq!(next_adaptive(state, true, clear), TIGHT_FRAMES);
+    assert_eq!(next_adaptive(state, false, clear), 0);
+}
+
+#[test]
+fn v391_water_only_holds_repeated_tight_frames_with_little_margin() {
+    let edge = Some(280 << 20);
+    let mut s = 0;
+    for _ in 0..15 { s = next_recovery(s, true, edge); assert_eq!(s, 1); }
+    for i in 2..=9 { s = next_recovery(s, false, edge); assert_eq!(s, i); }
+    assert_eq!(next_recovery(s, false, edge), 0);
+    s = next_recovery(s, true, edge);
+    assert_eq!(s, 10);
+    for expected in [11,12,13,0] {
+        s = next_recovery(s, false, edge);
+        assert_eq!(s, expected);
+    }
+    assert_eq!(next_recovery(12, true, None), 10);
+    assert_eq!(next_recovery(10, false, None), 0);
+    assert_eq!(next_recovery(10, false, Some(384 << 20)), 0);
+    assert_eq!(next_recovery(0, true, Some(600 << 20)), 1);
+    assert_eq!(next_recovery(0, false, edge), 0);
+}
+
+#[test]
 fn v24_water_recovers_on_second_clear_frame() {
     let last = AtomicU64::new(u64::MAX);
     assert!(!water_pressure(&last, 0, false));
@@ -310,7 +370,23 @@ fn water_case(dimensions: [u32; 2], scene: WaterScene, timed: bool) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WaterTest { Original, Fidelity, Detail, History, SharedRays }
+enum WaterTest { Original, Fidelity, Detail, History, SharedRays, AdaptiveQuality }
+
+// One scene in a fresh process. The first draw goes through the normal
+// Adaptive shader selection. The reference explicitly binds v4.3's WATER_16.
+#[test]
+#[ignore = "isolated D3D12 fixture with CUBA_V44_WATER=adaptive"]
+fn v44_water_active_quality_preserves_fidelity() {
+    assert_eq!(water_mode(), WaterMode::Adaptive);
+    assert!(!paused());
+    let scene = match std::env::var("CUBA_TEST_V44_WATER_SCENE").as_deref() {
+        Ok("dry") => WaterScene::Dry,
+        Ok("wet") => WaterScene::Wet,
+        Ok("mixed") => WaterScene::Mixed,
+        _ => panic!("Select a single dry, wet or mixed scene"),
+    };
+    water_comparison([1712, 960], scene, false, WaterTest::AdaptiveQuality);
+}
 
 fn grey_ray(power: u32) -> u32 {
     (15 + power) << 6 | (15 + power) << 17 | (15 + power) << 27
@@ -390,7 +466,7 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
         gpu.copy_rows(&tex.resource, &buffer, DXGI_FORMAT(tex.format as i32), [w,h], pitch, true);
     };
     let [width, height] = dimensions;
-    let v16 = check == WaterTest::SharedRays;
+    let v16 = matches!(check, WaterTest::SharedRays | WaterTest::AdaptiveQuality);
     let faces = |x: u32, y: u32| match scene {
         WaterScene::Dry => 0,
         // A sloping shore, a single wet point at the outer edge and fully dry groups.
@@ -521,8 +597,11 @@ fn water_comparison(dimensions: [u32; 2], scene: WaterScene, timed: bool, check:
             rows.truncate(used * height as usize);
             rows
         };
-        let sample = |tiles| {
-            if v16 {
+        let sample = |tiles: bool| {
+            if check == WaterTest::AdaptiveQuality && !tiles {
+                // In this process there is no previous manually selected program.
+                water::forget();
+            } else if v16 {
                 water::select_v16_for_test(&gpu.device, tiles);
             } else if check == WaterTest::Fidelity {
                 water::select_v15_for_test(&gpu.device, tiles);

@@ -357,7 +357,7 @@ enum Entered {
 
 impl Store {
     fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
-        let s = self.named.get_mut(&name).filter(|s| s.key == *key)?;
+        let s = self.named.get_mut(&name).filter(|s| s.key == *key && !s.tex.upload_failed())?;
         if s.users == 0 {
             if self.extended && self.kept_bytes > KEPT_CAP_SMALL { self.idle_hits_while_extended += 1; }
             self.kept.remove(&s.since);
@@ -374,7 +374,7 @@ impl Store {
         if let Some(s) = self.named.get(&name) {
             if share && key == s.key && s.tex.held == name.first {
                 if s.tex.bytes() != 0 {
-                    let existing = self.find(name, &key).expect("same entry under the books lock");
+                    let Some(existing) = self.find(name, &key) else { return Entered::Private };
                     self.late_shared += 1;
                     return Entered::Shared(existing);
                 }
@@ -678,6 +678,12 @@ impl Books {
         record(&mut self.all, handle)
     }
 
+    /// The same slot can still appear in older records until their next sweep.
+    fn at_turn(&mut self, handle: u64, slot: u32, turn: u32) -> Option<&Record> {
+        let r = self.get(handle)?; // validates both the index and its generation
+        (r.slots.get(&slot)?.0 == turn).then_some(r)
+    }
+
     fn insert(&mut self, r: Record) -> Option<u64> {
         let n = match self.free.pop_front() {
             Some(n) => n,
@@ -977,10 +983,14 @@ impl Files {
     }
 
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
+        Ok(Self::over(Card::new(device)?))
+    }
+
+    pub(super) fn over(card: Arc<Card>) -> Arc<Self> {
         let mip_mode = mip_mode(std::env::var("TEQUILA_R20_MIPS").ok().as_deref());
         tracing::info!("Private R20 texture handling = {mip_mode:?} (TEQUILA_R20_MIPS)");
-        Ok(Arc::new(Files {
-            card: Card::new(device)?,
+        Arc::new(Files {
+            card,
             mip_mode,
             share_uploads: super::dlss_inputs::says("TEQUILA_R21_UPLOADS"),
             share_tails: super::dlss_inputs::says("CUBA_V30_TAIL"),
@@ -999,7 +1009,7 @@ impl Files {
             frame: AtomicU64::new(0),
             counts: Counts::default(),
             odd: Mutex::default(),
-        }))
+        })
     }
 
     /// Who writes the slots. (Once.)
@@ -1214,6 +1224,29 @@ impl Files {
         }
     }
 
+    /// Accept an exact, outstanding mip request without a dummy source buffer.
+    /// No driver calls, file reads or waits are performed under the books lock.
+    pub(super) fn supply(&self, handle: u64, supply: super::gdeflate_loader::Supply) -> bool {
+        if self.card.gdeflate().is_none() { return false; }
+        let ask = supply.ask;
+        let mut books = self.books();
+        let Some(r) = books.get(handle) else { return false };
+        if r.cpu_read || r.shifted || r.content != Some(ask.content) || r.key != ask.key { return false; }
+        let Some(layout) = r.layout.as_ref() else { return false };
+        let Some(c) = r.changes.back_mut() else { return false };
+        if c.first != ask.first || c.issued || c.open != 0 || c.found || !c.uploads.is_empty() || !c.done.is_empty() {
+            return false;
+        }
+        let (first, end) = c.new;
+        if first != ask.first || first >= end || end > layout.desc.mips { return false; }
+        let Some(tex) = c.tex.as_ref() else { return false };
+        let Some(upload) = Upload::from_cache(tex, layout, first..end, supply) else { return false };
+        c.since.get_or_insert_with(Instant::now);
+        c.uploads.push(upload);
+        c.done.extend((first..end).map(|level| (level, 0)));
+        true
+    }
+
     pub(super) fn bytes_landed(&self, b: &Arc<Buffer>, from: usize, bytes: usize, ok: bool) {
         let failed = {
             let mut l = lock(&b.landed);
@@ -1231,7 +1264,7 @@ impl Files {
             self.counts.failed.fetch_add(1, Relaxed);
             self.odd("a read that failed", || format!("{} bytes at {:#x} of {:#x}", b.bytes, b.offset, b.handle));
         }
-        let (layout, image, tex, new, plain) = {
+        let (layout, image, tex, new, plain, key, shifted, content) = {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
@@ -1245,7 +1278,7 @@ impl Files {
                     let all = b.offset == 0 && b.bytes as u64 >= l.size && kind == Kind::InPlace && !shifted && !tiles::volume(&l);
                     let more = all && c.new.0 < c.new.1 && c.new.1 < l.desc.mips && (held.is_none_or(|h| h > c.new.1) || front != Some(c.id));
                     let new = if more { (c.first, l.desc.mips) } else { c.new };
-                    (l, image, tex, new, cpu_read)
+                    (l, image, tex, new, cpu_read, key, shifted, r.content)
                 }
                 _ => {
                     // (There is nothing to lay out: the change goes on without it.)
@@ -1266,6 +1299,9 @@ impl Files {
             self.odd("a read with levels cut in two", || format!("{} bytes at {:#x} of {:#x} for {new:?} of {:?}, slices of {:#x}", b.bytes, b.offset, b.handle, layout.desc, layout.slice_size));
         }
         let laid = if pieces.is_empty() { None } else { self.card.lay(&tex, &read, &pieces) };
+        if !partly && laid.as_ref().is_some_and(|(_, done)| done.len() == pieces.len()) {
+            super::gdeflate_bridge::note_live_read(content, key, plain, shifted, &layout, b.offset, bytes, &pieces);
+        }
         let slices: Vec<(u32, Vec<u8>)> = if plain { pieces.iter().filter(|p| p.0 == 0).filter_map(|&p| Some((p.1, plain_rows(&read, p)?))).collect() } else { Vec::new() };
         self.counts.laid.fetch_add(b.bytes as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -1460,7 +1496,7 @@ impl Files {
         self.card.send(job);
     }
 
-    fn done(&self, what: Done) {
+    pub(super) fn done(&self, what: Done) {
         match what {
             Done::Filled(job) => self.publish(job),
             Done::Moved(tex) => self.moved(&tex),
@@ -1752,22 +1788,17 @@ impl Files {
         Seen::Here { what: shown(&tex, words, &self.counts, demand, tail), coming, written }
     }
 
-    /// What the books say of the textures a slot shows, for the log.
-    pub(crate) fn said_of(&self, slot: u32) -> String {
-        let books = self.books();
-        let of = books.all.iter().filter_map(|(_, r)| r.as_deref()).filter_map(|r| r.slots.get(&slot).map(|s| (r, s.0)));
-        let all: Vec<String> = of
-            .map(|(r, turn)| {
-                let own = r.own.as_ref().map(|p| {
-                    let (writes, left) = ([p.asked, p.read, p.there], p.left);
-                    format!(", the title's own at {:#x} (writes told of, read, shown: {writes:?}, left: {left})", p.address)
-                });
-                let shown = r.shown.as_ref().map(|t| r.tail_first.unwrap_or(t.held));
-                let (what, open) = (&r.key[2..10], r.changes.iter().map(|c| (c.first, c.open, c.issued)).collect::<Vec<_>>());
-                format!("turn {turn}, {what:?} shown from {shown:?}, {} on their way, {} came, changes {open:?}{}", r.flying, r.came, own.unwrap_or_default())
-            })
-            .collect();
-        if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
+    /// One timeout sample only. Never park the render thread behind texture bookkeeping for diagnostics.
+    /// The caller also checks that the original slot is still current. No references escape the lock.
+    pub(super) fn said_of(&self, handle: u64, slot: u32, turn: u32) -> String {
+        let (size, held, target, flying, came, changes, writes) = {
+            let Ok(mut books) = self.books.try_lock() else { return "books busy".into() };
+            let Some(r) = books.at_turn(handle, slot, turn) else { return "stale binding".into() };
+            let writes = r.own.as_ref().map(|p| [p.asked, p.read, p.there]);
+            let held = r.shown.as_ref().map(|t| r.tail_first.unwrap_or(t.held));
+            ([r.key[4], r.key[6]], held, r.target, r.flying, r.came, r.changes.len(), writes)
+        };
+        format!("size={size:?} held={held:?} target={target} flying={flying} came={came} changes={changes} writes={writes:?}")
     }
 
     /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.

@@ -1,5 +1,168 @@
 # Cuba Libre changes
 
+## v4.6.0 Stability HF4
+
+**2 January 2027 · Windows x64 Native prerelease** · [Test notes](docs/cuba-libre/hf4-validation.md) · [Credits](ATTRIBUTION.md)
+
+- Show the [Microsoft runtime terms](INSTALL.md#microsoft-runtime-terms) before the launcher opens. Remember acceptance locally per Windows account and ask again when the terms change.
+- Retain the HF2 fix for a Fast-Stream loading crash. Cache files stay open until the GPU finishes reading them.
+- Detect rapid growth in local memory demand on eligible 8 GB NVIDIA cards. Use fresh Windows samples to prioritize texture space that is already safe to reclaim.
+- Check nearby texture heaps for smaller gaps during rapid growth or sustained displacement. Keep the existing memory budget, GPU completion checks and texture detail.
+- Skip redundant D3D12 output bindings for identical depth and color views. Retain clears, draws and required state transitions.
+- Add separate diagnostic counters and A/B switches. Keep HF3’s shader recipe, startup priorities, cache formats and graphics settings. A matched gameplay comparison is still pending.
+
+## v4.6.0 Stability HF3
+
+**1 January 2027 · Windows x64 Native prerelease** · [Test notes](docs/cuba-libre/hf3-validation.md) · [Credits](ATTRIBUTION.md)
+
+- Prioritize ten specific pipeline variants that caused waits during an HF2 drive. Keep the existing protected priorities. Recover missing history only when both the exact draw state and the current cache entry match.
+- Keep the 6,144-entry startup budget and up to 768 additional eligible entries. A gap between batches can trigger a refill. Time, memory, cancellation and **Play Now** still take precedence.
+- Report prior ranks, catalog matches, submitted work and stop reasons. Keep HF2 rendering, shader identity and cache formats. Startup can take longer. The effect on gameplay 1% lows still needs a controlled comparison.
+
+## v4.6.0 Stability HF2
+
+- Start new profiles with Fast-Stream **Off**. When enabled, wait for 32 consecutive qualifying world frames, hold cache file references until GPU completion and fall back to ordinary reads on detected batch failures.
+- Bound in-flight mip requests on smaller cards. Under sustained Windows memory demotion and urgent pressure, consider one extra superseded render target per scan for deferred release. Recheck its lifetime before release.
+- Add dropdown indicators for Fast-Stream and VIPT and expose the waiting and fallback state.
+
+## v4.6.0 Stability HF1
+
+**Modified by the Cuba Libre project on 1 January 2027.** This was an intermediate development build. HF2 changed the default Fast-Stream setting to Off.
+
+This Native hotfix keeps the v4.6.0 SSA optimizations, fog tuning and reference profile. See [what to test](RELEASE-NOTES.md#verify-hf4) and [source credits](ATTRIBUTION.md).
+
+- Added the DirectStorage 1.4 Fast-Stream texture cache with an initial 8 GiB request, disk and mod checks, and fallback to ordinary reads. Full mode fills during gameplay.
+- Added optional VIPT 0.4.2 path tracing with a split comparison and DXGI budget checks. The default is Off.
+- Removed shared poll counter updates for the default unlimited worker schedule. The launcher distinguishes requested async compute from the observed worker mode.
+- Preserved keyboard layouts after the weapon wheel and adjusted mouse and trigger routing in scripted scenes.
+- Delayed cleanup of the benchmark camera and guarded against a change of owner or an active handle.
+
+The broad high-FPS script and physics changes remain outside HF1. No gameplay or FPS benefit is claimed.
+
+## v4.6.0 Stability
+
+Separate Native test build based on v4.5.0. The reference profile remains 1440p DLSS Quality with hardware RT and XeSS 2×.
+
+- Auto requests six recording workers sharing five async compute contexts on an eligible i5-10400F. The fallback keeps five workers. Existing manual choices remain available.
+- Added batched descriptor copies for asynchronous compute dispatches and cache-line separation for the locks guarding view tables.
+- Added per-worker reuse of 2D texture upload layouts. Only geometry and placement are cached. Every read uses the current texture bytes.
+- Updated the SSA shader compiler passes with an NVIDIA default of eight and enabled the EngineHook fog adjustment by default. The separate shader recipe requires first-run preparation. Leave previous caches intact.
+
+See [release notes](RELEASE-NOTES.md) for the comparison procedure and [credits](ATTRIBUTION.md) for source details. No gameplay performance result is available yet.
+
+## v4.5.0 Stability
+
+Standalone Native test build based on v4.4.0. The desktop reference uses an RTX 3050 8 GB, an i5-10400F and 32 GB RAM. 
+
+- **VRAM pressure.** On eligible 8 GB NVIDIA cards, three fresh Windows samples with at least 128 MiB of displaced memory enable an extra search for an exact local fit. If earlier searches would split a large gap, the allocator checks up to 16 more slots. Stale data cancels eligibility. A sustained recovery to 64 MiB or less clears the signal. No additional reservation, shader changes or forced eviction.
+- **Small texture uploads.** During that pressure window the allocator can place a 64–192 KiB upload in an existing gap with up to 128 KiB left over. The previous exact-fit path takes priority. The bounded search only uses ready local heaps and keeps the normal ownership and release checks.
+- **Command recording.** Dispatches on the graphics queue can batch CPU descriptor copies and reuse bounded CPU scratch capacity. Existing draw controls still apply. The asynchronous compute queue keeps its previous path. Two groups of 1712×960 mesh commands now have separate time counters from existing GPU samples. These counters overlap the parent timing.
+
+The first comparison uses Series S, 2560×1440, DLSS Quality, hardware RT, Smooth lighting, Adaptive water and XeSS 2×. Keep the same route, weather and camera. Compare real FPS, the slowest 1% of frames and time above 100 ms separately from generated output. No gameplay gain has been measured in this build. The launcher can revalidate compatible caches on first start.
+
+For isolated tests, set `CUBA_V45_DRAW=0` to restore the prior dispatch path. Set `CUBA_V45_HEAPS=0` to disable the small-upload extension. Set `CUBA_V45_WDDM=0` to disable the pressure signal and both extra searches. Restart the launcher after changing the environment.
+
+## v4.4.0 Stability
+
+Local Native test build based on v4.3.0. The reference setup is Series S, hardware ray tracing, 2560×1440 DLSS Quality (1712×960 internal), Smooth and XeSS 2×. 
+
+- **Adaptive water** uses the existing Fidelity shader. After eight consecutive frames under pressure it detaches the history buffers. Release waits for the relevant GPU work to finish. Six consecutive clear frames with at least 384 MiB of headroom allow recovery. Original now uses the engine alone. Fidelity retains the previous pressure limits.
+- **Texture memory** on eligible 8 GB cards can bring larger, already discarded local allocations forward within the existing release batch when memory is tight. The batch limit, quality levels, ray tracing and texture detail stay unchanged. Set `CUBA_V44_VRAM=0` for the previous ordering.
+- **Pipeline reuse** checks fifteen previously slow variants against local history and the current driver cache. They follow the earlier protected entries. This keeps them near the front as history changes. The build does not increase the preparation budget. Use `CUBA_V44_PSO=0` for the v4.3.0 ordering.
+
+There are no shader changes. Play can still validate caches for the new path. No gameplay speedup or quality comparison has been established on this version.
+
+## v4.3.0 Stability
+
+Local test build based on v4.2.1. The reference profile uses Series S, hardware ray tracing, DLSS Quality at 2560×1440 (1712×960 internal) and XeSS frame generation 2×. The goal is to sustain 16–18 rendered frames per second on the desktop RTX 3050. A matched gameplay test is still needed.
+
+- **Draw setup** looks for a matching read-only descriptor range inside an existing table before writing another one. The scope is bounded to avoid an open-ended search on busy frames. Compare with `CUBA_V43_DRAW=0`.
+- **Texture memory** uses exact small gaps when Windows has repeatedly moved data out of local memory. After an observed allocation burst, it can avoid an intermediate 8 MiB block while both memory checks allow a regular block. The existing budget, quality and urgent upload rules still apply. Compare with `CUBA_V43_REUSE=0`.
+- **Pipeline warmup** moves up to seven known slow cache hits forward within the existing queue. It preserves the earlier priorities and checks the draw state, quad mask and local disk entry. Compare with `CUBA_V43_PSO=0`.
+
+Set one optional switch at a time before launch. The GPU driver can validate or prepare entries for the new path. Keep the existing cache. 
+
+## v4.2.1 Hotfix
+
+This is a local Native test build for the RTX 3050 desktop, i5-10400F and 32 GB RAM. The reference configuration starts at 1440p with Series S, DLSS Quality, hardware RT and XeSS 2×. The installations keep independent saves.
+
+- **Upscaler Off** requests 1:1 temporal antialiasing on supported outputs. This can increase GPU time. DLSS Quality still targets 1712×960 for 1440p. Native / DLAA remains a separate choice. Explicit scale overrides take priority. For a comparison, use `LARP_PC_TRUE_NATIVE_OFF=0` on a fresh start.
+- **Frame pacing** can move part of an existing frame limit wait ahead of input. It requires six recent positive waits and leaves a safety margin. At most 6 ms can move per tick. The original timing remains in use with frame generation, active Reflex or display pacing. Check `v421_preinput_ticks` and `v421_preinput_us` in the log. Use `LARP_PC_PREINPUT_PACE=0` to opt out.
+- **Cache protection** keeps the driver cache enabled when Windows has only a header or cannot confirm the matching cache. A separate local record can reuse a completed disk inspection. It distinguishes full preparation from the play subset. A new path, GPU, driver, runtime, changed pack or incomplete inventory can still trigger checks. Do not copy preparation markers manually.
+
+No shader changes. Frame times and visual quality still require a gameplay comparison.
+
+## v4.2.0 · Texture memory and cached draws
+
+This local test build uses the 8 GB RTX 3050 desktop, i5-10400F and 32 GB RAM as its reference. The starting profile is Series S at 2560×1440 with DLSS Quality, hardware ray tracing and XeSS frame generation 2×. Real FPS and frame pacing still need a gameplay comparison with v4.1.0.
+
+- Under sustained WDDM pressure, a required texture upload of at most 8 MiB can use one 8 MiB block when the usual 32 MiB background allocation has too little headroom. The allocator tries at most once in five seconds and keeps all previous fence checks and the ordinary fallback. The next upload can still require 32 MiB. Compare `sum_v42_created`, `sum_v42_hits` and `sum_v42_regrew` with the synchronous allocation times. Set `CUBA_V42_PRESSURE=0` for the previous behavior.
+- Two draws in the previous 1440p run waited 24 and 21 ms for disk restoration. The startup queue can move these exact device-specific recipes forward after protected entries if present in compatible history. The queue budget is unchanged. Check `v42_ranks` and `v42_selected`. Set `CUBA_V42_PSO=0` to restore the previous order.
+- The usual 16× anisotropic filter stays active. The optional `CUBA_V42_FILTER=1` experiment keeps ordinary non-tiled and border trilinear samplers at their original filtering while preserving anisotropy on tiled surfaces and samplers that request it. Inspect decals and distant signs at an angle. An explicit `LARP_ANISO_ALL` takes precedence. Candidate counters count registration attempts, including duplicates, at powers of two.
+
+Change one switch at a time and restart the launcher. Keep the two installations separate. This version uses the existing shader and pipeline formats. The launcher can still validate or fill missing data.
+
+## v4.1.0 · Exposure and texture memory
+
+> [!IMPORTANT]
+> **Optimized specifically for my desktop**
+>
+> I tune Cuba Libre on an **NVIDIA GeForce RTX 3050 desktop (8 GB VRAM), Intel Core i5-10400F (6 cores / 12 threads), 32 GB RAM, Windows 11 and a 2560×1440 G-SYNC monitor**. My reference profile uses Series S, 1440p DLSS Quality, hardware ray tracing and XeSS frame generation 2×.
+>
+> I cannot guarantee the same performance, stability or image quality on another system. Drivers, laptop power limits and available memory all matter.
+
+The development build targets the RTX 3050 8 GB, i5-10400F and 32 GB RAM. Start with Series S, 2560×1440, DLSS Quality, hardware RT and XeSS frame generation 2×. Frame generation is independent of the DLSS exposure adjustment. Gameplay results on this system are pending.
+
+- Automatic DLSS Super Resolution uses an exposure scale of 0.25, following [Tequila #615](https://github.com/recompdev/tequila/pull/615). Engine exposure, Native DLAA and Ray Reconstruction retain 1.0. Look for `v41_dlss_exposure` after a successful evaluation. To compare the scale alone set `LARP_DLSS_EXPOSURE_SCALE=1`.
+- After checking the owner, model, descriptor, DXR state and the entire memory range, the renderer can leave the console builder's unused workspace without physical backing. This adapts [Ememas07 #153](https://github.com/Ememas07/tequila/pull/153). The 40 MiB Series S descriptor is a potential saving. The actual change in residency depends on the driver. Look for `v41_console_scratch_mib=40 omit_copy=true`. The real D3D12 graphics and compute workspaces remain intact. Set `LARP_PC_RAY_SCRATCH=0` to restore ordinary allocation.
+- On supported NVIDIA cards during active rendering with fresh WDDM data, voluntary texture moves can use existing gaps only when the estimated margin is 512–1,280 MiB and the earlier pressure guard is inactive. Required migrations and new uploads keep priority. `sum_v41_move_sync_us` counts synchronous texture heap creation time for moves, including required migrations. It is part of the existing sync total. Set `CUBA_V41_LOCAL_MOVES=0` to compare with the previous policy.
+
+Use one switch per comparison and restart the launcher. Keep v4.0.0 separate. Let the launcher verify copied shader and pipeline data. No shader code or cache format changed.
+
+## v4.0.0 · Previous stability changes
+
+This build targets 2560×1440 with DLSS Quality, XeSS frame generation 2× and hardware RT on the 8 GB RTX 3050. The allocator and timeout changes also apply at other settings when their conditions are met. The test target was 15–16 real FPS.
+
+- During sustained WDDM demotion, ordinary local texture uploads may check up to 16 extra free ranges for an exact match. Existing GPU completion checks and quality limits remain in force. Set `CUBA_V40_GAPS=0` to disable this search for a comparison.
+- A texture that arrived between the first check and the urgent request can avoid a redundant wake-up. A timeout uses a single nonblocking lookup and preserves a replacement descriptor. Set `CUBA_V40_BRING=0` to disable the early recheck. The timeout protection remains active.
+- Session logs distinguish pending texture copies, render targets, buffer heaps and DXR scratch from completed work. Their byte counts describe renderer queues and can overlap. Use WDDM measurements for residency. The periodic report now includes snapshot and logging time.
+- The launcher explains DLSS frame generation 2× on RTX 20/30 hardware. The compact FPS panel uses the observed ratio when it has usable samples. A selected multiplier alone cannot produce a measured rate.
+- **PC Setup → Native Save Manager** supports local save import and restore after confirmation. Play snapshots changed saves before a normal launch. It retains ten verified automatic copies plus independent backups from an import or restore. Modified copies are preserved.
+- Shader code, ray tracing settings, texture detail and pipeline formats are unchanged. Keep both versions separate and let the launcher validate the copied cache on first use.
+
+## v3.9.1 · Launcher and water stability
+
+This patch keeps the v3.9.0 installation, graphics settings, saves and caches in place. The first launch can check the pipeline inventory after the Native library changes.
+
+* The launcher shows the chosen CPU profile, worker count and async compute request. Standby means that a saved choice needs different settings to take effect.
+* The existing MFG preference is used only when starting with DLSS frame generation or Auto and a multiplier. XeSS, FSR and disabled frame generation leave the module unloaded. Restart the game to change this startup choice. DLSS upscaling works separately.
+* Repeated memory pressure can delay the return of the water filter by up to two extra clear frames when the available budget is still small. The filter still stops immediately under pressure. No shader or RT quality settings change.
+* After a local upload misses the existing cache during sustained demotion, the renderer can check up to 128 older, fully released texture placements for one compatible slot. The original residency and lifetime checks remain in effect. The counters report additional attempts, returned slots, successful retries and held water passes.
+
+To compare one feature at a time, set either `CUBA_V391_WATER=0` or `CUBA_V391_REFIT=0` for one run and restart. Both are enabled by default. Gameplay results for this patch are pending.
+
+## v3.9.0 Stability · Native
+
+The independent desktop profile starts at 2560×1440 with DLSS Quality (1712×960 internally), XeSS frame generation 2×, hardware ray tracing, Series S, Smooth and RCAS 0.30. The target is 15–16 rendered frames per second on an RTX 3050 8 GB, i5-10400F and 32 GB RAM. Gameplay results are pending. The previous 1440p run used DLSS frame generation 3×, so it cannot isolate the effect of this version.
+
+* Repeated heap growth after compaction can defer one optional move in the affected size class. This requires sustained WDDM demotion, active frames and at least 256 MiB of headroom. Urgent uploads, cleanup and the existing safety checks remain in effect.
+* Repeated file streams over 4 MiB and up to 8 MiB may enter the highest adaptive tier. The cache keeps at most one such stream per shard within its existing 768 MiB budget. This is a selective adaptation of the idea in [Tequila #570](https://github.com/recompdev/tequila/pull/570). The worker queue now reports its peak urgent wait separately.
+* A previously delayed draw moves up the existing warmup list only if the exact state and local adapter cache match. A secondary table recovers immutable material uploads displaced in the same frame. Length and every word must match.
+* XeSS 2× may keep the exclusive HUD-free SDR image until Present across the standard 1080p and 1440p presets, including Native DLAA. Quality+ is specific to Series S at 1080p with DLSS. At 1440p it falls back to Quality. Depth and motion still use immediate copies. Existing error recovery remains enabled.
+* This build keeps the v3.8.0 shaders and the pipeline format. Keep any existing cache. A launcher check on first use can still take time.
+
+For isolated comparisons, set one of `CUBA_V39_HEAPS`, `CUBA_V39_WARM`, `CUBA_V39_PSO`, `CUBA_V39_TABLES` or `CUBA_V39_XESS` to `0` for one run and restart. Each disables only its corresponding experiment.
+
+## v3.8.0 Stability · Native
+
+The desktop test uses Series S, 1920×1080 DLSS Quality+ (1360×768 internally), XeSS FG 2× and hardware RT on an RTX 3050 8 GB. The independent test profile starts at RCAS 0.30. The optional 0.35 step increased contrast in an HDR edge test and slightly brightened a point highlight. The water, lighting, paint, hair, shadow and texture options carry over from v3.7.0. Other hardware may behave differently.
+
+* Long frames now report separate CPU timings for the DXGI Present call, XeLL Sleep, refresh waits and remaining presentation work. The FPS limiter, flip fence and existing XeSS fence samples provide context. These intervals can overlap. An asynchronous presentation has no synchronous breakdown.
+* Eligible graphics tables of 4–64 words classify descriptor slots with two bit masks. This preserves copy priority, resource lifetimes, geometry and draw order. Set `CUBA_V38_DRAW=0` before launching to compare with the earlier lookups. The sampled 1360×768 six-target GPU runs now show which mix of direct and indirect commands was issued. Each sample covers a whole run.
+* Choose 0.35 or 0.3 under **Settings → Upscaling & Frame Gen → Upscaler Sharpening**. The setting persists when changing presets. The renderer passes the selected value to the existing filter and records the actual amount in the log. It uses inline storage for the filter constants.
+
+The shader binaries and pipeline identifiers are unchanged. Keep your cache. A new path, a changed driver or missing entries can require a preparation check. Gameplay performance and visual stability still need a matched comparison.
+
 ## v3.7.0 Stability · Native
 
 > [!IMPORTANT]

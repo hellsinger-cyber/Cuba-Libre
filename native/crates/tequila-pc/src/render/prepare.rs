@@ -101,6 +101,9 @@ impl Ready {
     /// (2 did not know which pipelines fade in a first start: [`super::ahead::in_order`]. 3 may have been said while Windows kept nothing:
     /// [`driver::without_its_own`].)
     const TAG: &[u8; 8] = b"HPCDONE4";
+    // Same path + driver + dependencies as Ready, but a separate kind. This
+    // certifies only a complete disk inventory, never Windows' second half.
+    const DISK: &[u8; 8] = b"HPCDISK1";
 
     /// `head`: names the card and what belongs to it ([`compiled::card`]). `files`: a file that is another one has another length or time.
     fn new(folder: &Path, program: &Path, head: &[u8], files: &[PathBuf]) -> Ready {
@@ -119,20 +122,80 @@ impl Ready {
     }
 
     /// (Somebody may have deleted what is kept: then the list is shorter than it was, or Windows' file is another one.)
+    #[cfg(test)]
     fn is(&self) -> bool {
         self.valid(false)
     }
 
+    #[cfg(test)]
     fn valid(&self, require_place: bool) -> bool {
+        self.record().is_some_and(|p| p.map_or(!require_place, |p| p.bytes > 4096 && p.current().is_some()))
+    }
+
+    fn record(&self) -> Option<Option<Place>> {
         let have = std::fs::read(&self.file).unwrap_or_default();
         let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
         let Some(([len, made, bytes], name)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, name)| {
             let [len, made, bytes] = [0, 8, 16].map(|at| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("eight bytes")));
             ([len, made, bytes], String::from_utf8_lossy(name).into_owned())
         }) else {
-            return false;
+            return None;
         };
-        len > 0 && self.kept() >= len && ((!require_place && name.is_empty()) || Place { name, made, bytes }.is_there())
+        if len <= compiled::HEAD as u64 || self.kept() < len {
+            return None;
+        }
+        if name.is_empty() {
+            return (made == 0 && bytes == 0).then_some(None);
+        }
+        Some(Some(Place { name, made, bytes }))
+    }
+
+    // Two short reads. Never open Compiled for writing while checking older
+    // inventories. Its normal per-PSO checksum and driver checks still apply.
+    fn sizes(&self, head: &[u8; compiled::HEAD]) -> Option<[u64; 2]> {
+        use std::io::Read;
+        let size = |name| {
+            let mut file = std::fs::File::open(self.folder.join(name)).ok()?;
+            let mut found = [0; compiled::HEAD];
+            file.read_exact(&mut found).ok()?;
+            let len = file.metadata().ok()?.len();
+            (&found == head && len > compiled::HEAD as u64).then_some(len)
+        };
+        Some([size(compiled::LIST)?, size(compiled::CODE)?])
+    }
+
+    fn disk_matches(&self, head: &[u8; compiled::HEAD]) -> bool {
+        let Ok(bytes) = std::fs::read(&self.file) else { return false };
+        let Some(sizes) = bytes.strip_prefix(Self::DISK).and_then(|b| b.strip_prefix(&self.of.to_le_bytes())) else { return false };
+        let Some((a, b)) = sizes.split_first_chunk::<8>() else { return false };
+        let Ok(b) = b.try_into() else { return false };
+        let expected = [u64::from_le_bytes(*a), u64::from_le_bytes(b)];
+        self.sizes(head).is_some_and(|now| now.into_iter().zip(expected).all(|(n, old)| old > compiled::HEAD as u64 && n >= old))
+    }
+
+    fn say_disk(&self, head: &[u8; compiled::HEAD]) -> std::io::Result<()> {
+        let sizes = self.sizes(head).ok_or_else(|| std::io::Error::other("no matching pipeline inventory"))?;
+        let lengths = sizes.map(u64::to_le_bytes).concat();
+        std::fs::write(&self.file, [&Self::DISK[..], &self.of.to_le_bytes(), &lengths].concat())
+    }
+
+    fn prepared(&self, head: &[u8; compiled::HEAD], focused: bool) -> bool {
+        if self.disk_matches(head) {
+            tracing::info!("Cuba Libre 4.2.1: checked disk inventory reused; Windows cache unconfirmed, driver cache retained");
+            return true;
+        }
+        let Some(record) = self.record() else { return false };
+        if self.sizes(head).is_none() {
+            return false;
+        }
+        let Some(place) = record else { return !focused };
+        let Some(now) = place.current() else { return false };
+        if place.bytes <= 4096 || !Finished::confirmed(&self.folder, head, &now) {
+            tracing::info!(bytes = now.bytes, "Cuba Libre 4.2.1: checking disk inventory once; Windows cache unconfirmed");
+            return false;
+        }
+        driver::windows_confirmed(true);
+        true
     }
 
     /// A focused result can never satisfy a full preparation. Keep the path and
@@ -161,8 +224,13 @@ impl Ready {
             let file = entry.path();
             let Some(number) = file.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_prefix("ready-")).and_then(|s| s.strip_suffix(".bin"))
             else { return false };
-            file != self.file && number.len() == 16 && number.bytes().all(|b| b.is_ascii_hexdigit())
-                && Self { folder: self.folder.clone(), file, of: self.of }.valid(true)
+            if file == self.file || number.len() != 16 || !number.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            // A previous path can only request a focused identity check. It
+            // never certifies this path's Windows cache, even when it grew.
+            let old = Self { folder: self.folder.clone(), file, of: self.of };
+            old.disk_matches(head) || old.record().flatten().and_then(|p| p.current()).is_some()
         })
     }
 
@@ -176,6 +244,35 @@ impl Ready {
     fn no_longer(&self) {
         let _ = std::fs::remove_file(&self.file);
     }
+}
+
+#[test]
+fn v421_disk_inventory_reuses_only_the_matching_path_and_scope() {
+    let folder = super::compiled::tests::folder("v421-disk");
+    std::fs::create_dir_all(&folder).unwrap();
+    let head = [4; compiled::HEAD];
+    let full = Ready::new(&folder, Path::new("one.exe"), &head, &[]);
+    let play = full.for_play();
+    assert!(play.say_disk(&head).is_err());
+    for file in [compiled::CODE, compiled::LIST] {
+        std::fs::write(folder.join(file), [&head[..], &[1u8; 48]].concat()).unwrap();
+    }
+    play.say_disk(&head).unwrap();
+    assert!(play.prepared(&head, true));
+    assert!(!play.valid(true));
+    assert!(!full.prepared(&head, false));
+    assert!(!Ready::new(&folder, Path::new("two.exe"), &head, &[]).for_play().prepared(&head, true));
+    assert!(!Ready::new(&folder, Path::new("one.exe"), &head, &[folder.join("new")]).for_play().prepared(&head, true));
+    assert!(!play.prepared(&[3; compiled::HEAD], true));
+    let marker = std::fs::read(&play.file).unwrap();
+    std::fs::write(&play.file, &marker[..marker.len() - 1]).unwrap();
+    assert!(!play.prepared(&head, true));
+    std::fs::write(&play.file, marker).unwrap();
+    std::fs::write(folder.join(compiled::CODE), [&head[..], &[2u8; 64]].concat()).unwrap();
+    assert!(play.prepared(&head, true));
+    std::fs::write(folder.join(compiled::CODE), [&head[..], &[2u8; 47]].concat()).unwrap();
+    assert!(!play.prepared(&head, true));
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// For a start the player asked for in the menu: `look`: whether everything is there is looked at again; `clear`: and nothing of what was compiled
@@ -372,6 +469,7 @@ impl Drop for Shared {
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
 /// begin behind this; what is not kept is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
+    driver::windows_confirmed(false);
     let Some(folder) = folder(places) else { return Came::Unknown };
     if std::env::var(LOOKS).is_ok_and(|v| v.trim() == "0") {
         return Came::Unknown;
@@ -384,13 +482,13 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
     let base = [&head[..], OFTEN, seconds.as_bytes(), theirs::named().as_bytes()].concat();
     let current = [&base[..], &super::pack::r7_identity().to_le_bytes()[..]].concat();
     let mut ready = Ready::new(&folder, &program, &current, &files);
-    if ready.is() {
+    if ready.prepared(&head, false) {
         return Came::Whole;
     }
     let mut focused = false;
     if std::env::var(SEEDED_PLAY).as_deref() == Ok("1") {
         let play = ready.for_play();
-        if play.valid(true) {
+        if play.prepared(&head, true) {
             tracing::info!("Private R21: requested pipelines ready for this path and driver");
             return Came::Whole;
         }
@@ -479,9 +577,16 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
             } else {
                 tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
             }
-            if focused && place.is_none() {
-                tracing::info!("Private R21: no Windows cache identified, validating again next time");
-            } else if let Err(why) = ready.say(place.as_ref()) {
+            let confirmed = place.as_ref().is_some_and(|p| Finished::confirmed(&folder, &head, p));
+            driver::windows_confirmed(confirmed);
+            let saved = if confirmed {
+                ready.say(place.as_ref())
+            } else {
+                tracing::info!(bytes = place.as_ref().map_or(0, |p| p.bytes),
+                    "Cuba Libre 4.2.1: Windows cache unconfirmed; only disk inventory recorded, driver cache retained");
+                ready.say_disk(&head)
+            };
+            if let Err(why) = saved {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
         }
@@ -719,6 +824,8 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
                 }
                 tracing::warn!("PC renderer: the process that compiles crashed ({ended}) when it had made {} of {}; another one goes on", far.made, far.missing);
                 sheet.is(Far::default());
+                sheet.whole.store(0, Release);
+                sheet.len.store(0, Release);
                 (still, last, looked) = (Duration::ZERO, Far::default(), Instant::now());
                 other = start()?;
             }
@@ -754,7 +861,7 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     look(runs.far(sheet.far(), stopped.is_none()));
     let names = sheet.names();
     // Private keeps the OS cache intact, including entries owned by other paths.
-    match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
+    match (sheet.whole.load(Acquire) != 0 && ended.success() && stopped.is_none() && !hung, ended.success() || stopped.is_some()) {
         (whole, true) => Ok((whole, names)),
         (_, false) => Err(format!("the process that compiles ended with {ended}")),
     }
@@ -1067,7 +1174,8 @@ fn all(
     if pipelines.not_kept() >= LOST {
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
     }
-    Ok((said(at), whole && has_list))
+    let complete = whole && has_list && lock(&failed).is_empty() && pipelines.not_kept() == 0;
+    Ok((said(at), complete))
 }
 
 /// The pipelines that are a program of the pack and nothing else: those of compute. (What draws has a state besides, which only the engine says.) The

@@ -52,6 +52,10 @@ export interface LaunchOptions {
   asyncCompute: boolean
   weatherFix: boolean
   fidelityWater: boolean
+  gdeflateCacheMode: 'off' | '8gb' | '16gb' | '32gb' | 'full'
+  viptProfile: 'off' | 'light' | 'normal' | 'high' | 'max'
+  viptSplit: boolean
+  waterMode: 'original' | 'adaptive' | 'fidelity'
   adaptiveHeaps: boolean
   rtLightFix: boolean
   rainFidelity: boolean

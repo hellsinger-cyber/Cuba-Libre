@@ -1081,9 +1081,14 @@ impl Textures {
     pub(super) fn trace_retirement(&self, line: &mut String) {
         use std::fmt::Write;
         let c = &self.counts;
+        // Counters refer to queue lifetime. The wait gauge excludes entries
+        // still held by another reference after their lists have completed.
+        let waiting = self.waiting.load(Relaxed);
+        let retired = c.dropped_from_queue.load(Relaxed);
         let _ = write!(line, " target_wait_kib={} sum_target_made={} sum_target_fail={} sum_target_kib={} sum_give_kib={} sum_retired_kib={} sum_handoff_out_bytes={}",
-            self.waiting.load(Relaxed) >> 10, c.made.load(Relaxed), c.failed.load(Relaxed), c.bytes.load(Relaxed) >> 10,
-            c.given_up.load(Relaxed) >> 10, c.dropped_from_queue.load(Relaxed) >> 10, c.handoff_out.load(Relaxed));
+            waiting >> 10, c.made.load(Relaxed), c.failed.load(Relaxed), c.bytes.load(Relaxed) >> 10,
+            c.given_up.load(Relaxed) >> 10, retired >> 10, c.handoff_out.load(Relaxed));
+        let _ = write!(line, " v40_target_wait_bytes={waiting} sum_v40_target_out_bytes={retired}");
     }
 
     fn retire(&self, t: Arc<Tex>) {
@@ -1201,6 +1206,7 @@ impl Textures {
             return;
         }
         let mut went = Vec::new();
+        let mut pressure_bytes = 0u64;
         let mut early_bytes = 0u64;
         let mut handoff_bytes = 0u64;
         {
@@ -1209,7 +1215,9 @@ impl Textures {
                 let (object, t) = &all[pick.index];
                 // (Somebody may have come for it meanwhile.)
                 if books.get(object).is_some_and(|b| b.id == t.id) && pick.valid(&self.rest, &t.turns, left, small) {
-                    if pick.early() {
+                    if pick.pressure {
+                        pressure_bytes += t.held_bytes();
+                    } else if pick.early() {
                         early_bytes += t.held_bytes();
                         if pick.handoff { handoff_bytes += t.held_bytes(); }
                     }
@@ -1226,6 +1234,9 @@ impl Textures {
             tell(&went.iter().map(|(t, _)| t.id).collect());
         }
         went.into_iter().for_each(|(t, handoff)| self.retire_tagged(t, handoff));
+        if pressure_bytes != 0 {
+            tracing::info!("Cuba Libre HF2: superseded pool target queued for normal retirement hf2_rest_queued_bytes={pressure_bytes}");
+        }
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.

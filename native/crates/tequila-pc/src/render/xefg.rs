@@ -43,9 +43,25 @@ fn retain_picture(allowed: bool, paired: bool, many: u32, size: [u32; 2], render
     // Motion and depth stay at render resolution with immediate copies.
     let verified = matches!((size, render),
         ([1920, 1080], [1920, 1080]) | ([2560, 1440], [1968, 1104]))
+        || (uq && more_verified_sizes(size, render) && preset_retention())
         || (uq && size == [1920, 1080] && render == [1472, 832])
         || (uq && size == [1920, 1080] && render == [1360, 768] && quality_plus_retention());
     allowed && paired && many == 1 && verified
+}
+
+// Same private SDR output and Present lifetime across these tested presets.
+// The motion/depth buffers and the HUD keep their original lifetimes.
+fn more_verified_sizes(size: [u32; 2], render: [u32; 2]) -> bool {
+    match size {
+        [1920, 1080] => matches!(render, [1280, 720] | [1120, 624] | [960, 544] | [640, 368]),
+        [2560, 1440] => matches!(render, [2560, 1440] | [1712, 960] | [1488, 832] | [1280, 720] | [848, 480]),
+        _ => false,
+    }
+}
+
+fn preset_retention() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| super::dlss_inputs::says("CUBA_V39_XESS"))
 }
 
 // Quality+ uses the same exclusive 1080p output as Ultra Quality. Keep
@@ -446,14 +462,17 @@ impl Proxy {
 
     /// The latency library's wait, once for each frame, before anything else is said of it: right behind the present before it, so that what the
     /// engine sends from there on is late rather than old.
-    fn sleep(&mut self) {
+    fn sleep(&mut self) -> u64 {
         if self.slept.replace(self.frame) != Some(self.frame) {
             let start = Instant::now();
             // SAFETY: a live context.
             unsafe { (self.contexts.api.xell_sleep)(self.contexts.xell, self.frame) };
-            super::work::XELL.add(start.elapsed());
+            let elapsed = start.elapsed();
+            super::work::XELL.add(elapsed);
             self.mark(TICK_BEGINS);
+            return elapsed.as_micros() as u64;
         }
+        0
     }
 
     fn mark(&self, what: u32) {
@@ -558,7 +577,7 @@ impl Proxy {
     pub(super) fn presenting(
         &mut self, present: impl FnOnce() -> Result<(), String>,
         sample: Option<super::work::XessSample>, target: u64, completed: impl Fn() -> u64,
-    ) -> (Result<(), String>, u32) {
+    ) -> (Result<(), String>, u32, u64, &'static str) {
         let mut sample = sample.filter(|_| self.on);
         let before = sample.as_ref().map(|_| Instant::now());
         self.mark(LISTS_END);
@@ -610,16 +629,17 @@ impl Proxy {
         if self.pending && number >= 0 && done.is_ok() {
             self.pending = false;
         }
+        let mut fence = "unobserved";
         if let Some((mut s, at)) = sample.zip(after) {
             s.after = at.elapsed();
             if done.is_ok() && number >= 0 && said.result >= 0 && generated > 0 {
-                s.record(target);
+                fence = s.record(target);
             }
         }
         // (The next frame's.)
-        self.sleep();
+        let xell_us = self.sleep();
         self.made += u64::from(generated);
-        (done, generated)
+        (done, generated, xell_us, fence)
     }
 }
 
@@ -693,6 +713,42 @@ mod tests {
     }
 
     #[test]
+    fn v39_quality_1440_requires_the_exclusive_sdr_pair_and_single_intermediate() {
+        let (output, quality) = ([2560, 1440], [1712, 960]);
+        assert_eq!(retain_picture(true, true, 1, output, quality, true), preset_retention());
+        assert!(!retain_picture(true, true, 1, output, quality, false));
+        assert!(!retain_picture(false, true, 1, output, quality, true));
+        assert!(!retain_picture(true, false, 1, output, quality, true));
+        assert!(!retain_picture(true, true, 2, output, quality, true));
+        assert!(!retain_picture(true, true, 1, output, [1712, 968], true));
+        assert!(!retain_picture(true, true, 1, [1920, 1080], quality, true));
+        assert_eq!([DEPTH, MOTION].map(|kind| validity(kind, true)), [ONLY_NOW; 2]);
+    }
+
+    #[test]
+    fn v39_all_extra_preset_pairs_keep_guards_and_no_neighbouring_sizes() {
+        for (size, render) in [
+            ([1920, 1080], [1280, 720]),
+            ([1920, 1080], [1120, 624]),
+            ([1920, 1080], [960, 544]),
+            ([1920, 1080], [640, 368]),
+            ([2560, 1440], [2560, 1440]),
+            ([2560, 1440], [1712, 960]),
+            ([2560, 1440], [1488, 832]),
+            ([2560, 1440], [1280, 720]),
+            ([2560, 1440], [848, 480]),
+        ] {
+            assert!(more_verified_sizes(size, render));
+            assert_eq!(retain_picture(true, true, 1, size, render, true), preset_retention());
+            assert!(!retain_picture(false, true, 1, size, render, true));
+            assert!(!retain_picture(true, false, 1, size, render, true));
+            assert!(!retain_picture(true, true, 2, size, render, true));
+            assert!(!retain_picture(true, true, 1, size, render, false));
+            assert!(!retain_picture(true, true, 1, size, [render[0] + 8, render[1]], true));
+        }
+    }
+
+    #[test]
     fn v36_quality_plus_only_retains_the_paired_sdr_picture() {
         let hd = [1920, 1080];
         let plus = [1360, 768];
@@ -701,7 +757,8 @@ mod tests {
         assert!(!retain_picture(true, false, 1, hd, plus, true));
         assert!(!retain_picture(true, true, 2, hd, plus, true));
         assert!(!retain_picture(true, true, 1, hd, plus, false));
-        assert!(!retain_picture(true, true, 1, hd, [1280, 720], true));
+        assert_eq!(retain_picture(true, true, 1, hd, [1280, 720], true), preset_retention());
+        assert!(!retain_picture(true, true, 1, hd, [1280, 736], true));
         assert_eq!(validity(DEPTH, true), ONLY_NOW);
         assert_eq!(validity(MOTION, true), ONLY_NOW);
     }

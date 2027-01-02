@@ -95,7 +95,7 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
 }
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
-const SHORT: u64 = 768 << 20;
+pub(super) const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 /// With less than this it is nearly used up: soon Windows puts some of it away, and what a frame needs comes back over the bus.
 const TIGHT: u64 = 256 << 20;
@@ -146,7 +146,9 @@ pub(super) fn look() {
     super::governor::frame(memory);
     let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
     IS_SHORT.store(short, Relaxed);
-    IS_TIGHT.store(refused || memory.is_some_and(|[used, room]| used + TIGHT > room), Relaxed);
+    let tight = refused || memory.is_some_and(|[used, room]| used + TIGHT > room);
+    IS_TIGHT.store(tight, Relaxed);
+    super::smooth::water_frame(tight, memory.map(|[used, budget]| budget.saturating_sub(used)));
     if let Some([used, room]) = memory {
         if small_vram() {
             let (level, cool) = step_tier(TIER.load(Relaxed), COOL.load(Relaxed), usage_tier(used, room));

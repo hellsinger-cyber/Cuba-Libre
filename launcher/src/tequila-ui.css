@@ -1158,10 +1158,14 @@ html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   --tone: var(--danger-ink);
 }
 
-/* The engine at work: a square badge as high as the button beside it */
+.quick-item .quick-hint[data-standby="true"] {
+  color: var(--warn-ink);
+}
+
+/* Saved CPU profile, not a runtime health indicator. */
 .teq-engine-badge {
-  --tone: var(--live-ink);
-  --tone-fill: var(--live-soft);
+  --tone: var(--accent-ink);
+  --tone-fill: var(--accent-soft);
   min-height: 32px;
   padding: 0 12px;
   border-radius: 8px;

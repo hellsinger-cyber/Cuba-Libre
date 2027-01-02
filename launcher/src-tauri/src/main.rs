@@ -28,6 +28,7 @@ mod process {
     include!("process.rs");
     mod tests_launch;
 }
+mod runtime_terms;
 mod runtimes;
 mod saves;
 mod settings;
@@ -257,7 +258,20 @@ fn reset_bindings(
     reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
-#[tauri::command]
+fn automatic_save_backup(kind: process::Kind, benchmark: bool) -> bool {
+    kind == process::Kind::Play && !benchmark
+}
+
+#[test]
+fn v40_only_an_interactive_play_takes_a_snapshot() {
+    use process::Kind;
+    assert!(automatic_save_backup(Kind::Play, false));
+    assert!(!automatic_save_backup(Kind::Play, true));
+    assert!(!automatic_save_backup(Kind::Shaders, false));
+    assert!(!automatic_save_backup(Kind::Profile, false));
+}
+
+#[tauri::command(async)]
 fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -274,7 +288,21 @@ fn start_process(
     let mut config = config;
     config.private_paths(&state.base);
     if kind == process::Kind::Profile { return Err("Cuba Libre leaves NVIDIA profiles unchanged".into()); }
-    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false)))
+    let benchmark = benchmark.unwrap_or(false);
+    if automatic_save_backup(kind, benchmark) {
+        // Keep the operation lock through Runner::start. A concurrent import
+        // or launch must not intervene between the backup and game startup.
+        if state.runner.busy() {
+            return Err("A game or preparation is already running.".into());
+        }
+        if native::running() {
+            return Err(native::RUNNING.into());
+        }
+        reply(saves::profile_data(&state.base, &config.paths.data_dir)
+            .and_then(|data| saves::snapshot_before_play(&data))
+            .context("Automatic save backup failed before Play. Check the profile folder and free space"))?;
+    }
+    reply(state.runner.start(app, &state.base, config, kind, changes, benchmark))
 }
 
 #[tauri::command]
@@ -510,39 +538,45 @@ async fn discover_external_saves(
 ) -> Reply<saves::Scan> {
     save_operation(state, SaveAccess::Inspect, move |state| {
         let root = larp_exe.as_deref().and_then(Path::parent).unwrap_or(&state.base);
-        saves::scan_save_sources(&data_dir, root, extra.as_slice())
+        saves::scan_save_sources(&saves::profile_data(&state.base, &data_dir)?, root, extra.as_slice())
     })
     .await
 }
 
 #[tauri::command]
 async fn import_external_save(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    save_operation(state, SaveAccess::Replace, move |_| {
-        saves::import_saves_universal(&source, &data_dir)
+    save_operation(state, SaveAccess::Replace, move |state| {
+        saves::import_saves_universal(&source, &saves::profile_data(&state.base, &data_dir)?)
     })
     .await
 }
 
 #[tauri::command]
 async fn list_save_backups(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Vec<saves::Backup>> {
-    save_operation(state, SaveAccess::Inspect, move |_| saves::list_save_backups(&data_dir)).await
+    save_operation(state, SaveAccess::Inspect, move |state| {
+        saves::list_save_backups(&saves::profile_data(&state.base, &data_dir)?)
+    }).await
 }
 
 #[tauri::command]
 async fn restore_save_backup(state: State<'_, Launcher>, data_dir: PathBuf, name: String) -> Reply<String> {
-    save_operation(state, SaveAccess::Replace, move |_| saves::restore_save_backup(&data_dir, &name)).await
+    save_operation(state, SaveAccess::Replace, move |state| {
+        saves::restore_save_backup(&saves::profile_data(&state.base, &data_dir)?, &name)
+    }).await
 }
 
 #[tauri::command]
 async fn open_saves_folder(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<()> {
-    save_operation(state, SaveAccess::Inspect, move |_| saves::open_saves_folder(&data_dir)).await
+    save_operation(state, SaveAccess::Replace, move |state| {
+        saves::open_saves_folder(&saves::profile_data(&state.base, &data_dir)?)
+    }).await
 }
 
 #[tauri::command]
 async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
     save_operation(state, SaveAccess::Replace, move |state| {
         let _settings = state.settings_io.lock().unwrap();
-        pcsetup::import_saves(&source, &data_dir)
+        saves::import_saves_universal(&source, &saves::profile_data(&state.base, &data_dir)?)
     })
     .await
 }
@@ -822,6 +856,45 @@ fn public_install_refuses_to_write_above_a_loose_executable() {
     assert!(!dir.path().join("Profile").exists());
 }
 
+// No launcher commands or profile initialization until this Windows user has
+// accepted the exact terms in the extracted package.
+#[tauri::command]
+fn runtime_terms(app: AppHandle, accepted_revision: Option<String>) -> Reply<Option<runtime_terms::Review>> {
+    reply((|| {
+        if app.try_state::<Launcher>().is_some() {
+            return Ok(None);
+        }
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().context("Missing Cuba Libre installation folder")?;
+        let receipts = app.path().local_data_dir()?.join("Cuba Libre").join("RuntimeTerms");
+        let review = runtime_terms::load(&root.join("Play"))?;
+        if !review.admitted(&receipts, accepted_revision.as_deref())? {
+            return Ok(Some(review));
+        }
+        app.manage(Launcher {
+            base: public_profile(&exe)?,
+            operations: Arc::default(),
+            settings_io: Arc::default(),
+            runner: process::Runner::default(),
+            discord: discord_rpc::DiscordRpcService::inert(),
+        });
+        Ok(None)
+    })())
+}
+
+type Request = tauri::ipc::Invoke<tauri::Wry>;
+
+fn after_terms(handler: impl Fn(Request) -> bool) -> impl Fn(Request) -> bool {
+    move |invoke| {
+        let ready = invoke.message.webview_ref().try_state::<Launcher>().is_some();
+        if !runtime_terms::allows(invoke.message.command(), ready) {
+            invoke.resolver.reject("Review the Microsoft runtime terms before continuing.");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
@@ -830,16 +903,23 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let exe = std::env::current_exe()?;
-            let base = public_profile(&exe)?;
-            let webview_data = base.join("webview");
-            let discord = discord_rpc::DiscordRpcService::inert();
-            app.manage(Launcher {
-                base,
-                operations: Arc::default(),
-                settings_io: Arc::default(),
-                runner: process::Runner::default(),
-                discord,
-            });
+            let root = exe.parent().context("Missing Cuba Libre installation folder")?;
+            if !root.join("Play").is_dir() {
+                return Err("Extract Cuba Libre.exe and the entire Play folder together.".into());
+            }
+            // A fresh laptop install needs Profile to be absent until the
+            // preset is seeded. Declining must not create a partial profile.
+            let profile = config::writable_dir(&root.join("Profile"))?;
+            let webview_data = if profile.try_exists()? {
+                let path = profile.join("webview");
+                fs::create_dir_all(&path)?;
+                path
+            } else {
+                let fresh = tempfile::Builder::new().prefix("cuba-first-run-").tempdir()?;
+                let path = fresh.path().to_owned();
+                app.manage(fresh);
+                path
+            };
             let window = &app.config().app.windows[0];
             let win = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
@@ -850,12 +930,13 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let state = window.state::<Launcher>();
+                let Some(state) = window.try_state::<Launcher>() else { return };
                 state.discord.shutdown();
                 let _ = state.runner.stop();
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(after_terms(tauri::generate_handler![
+            runtime_terms,
             bootstrap,
             hardware_info,
             check_path,
@@ -914,7 +995,7 @@ fn main() {
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,
-        ])
+        ]))
         .run(tauri::generate_context!())
         .expect("Cuba Libre failed to start");
 }

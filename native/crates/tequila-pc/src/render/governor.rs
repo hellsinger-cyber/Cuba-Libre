@@ -80,6 +80,34 @@ struct Window {
     peak_us: u128,
     idle_samples: u32,
     idle_starts: u32,
+    demoted_pressure_samples: u32,
+    demoted_pressure_starts: u32,
+    hf4_samples: u32,
+    hf4_starts: u32,
+    hf4_before_demotion: u32,
+}
+
+// Local heap placement only. Three consecutive samples with the equivalent
+// of four large texture heaps demoted, even if DXGI reports plenty of room.
+// Never charge the demotion twice or infer which resources WDDM displaced.
+#[derive(Default)]
+struct DemotedPressure {
+    count: u8,
+    calm_since: Option<Instant>,
+}
+
+impl DemotedPressure {
+    fn active(&self) -> bool { self.count == 3 }
+
+    fn sample(&mut self, l: Look) {
+        if !self.active() {
+            self.count = if l.local.demoted >= 128 * MIB { self.count + 1 } else { 0 };
+        } else if l.local.demoted > 64 * MIB {
+            self.calm_since = None;
+        } else if l.at.saturating_duration_since(*self.calm_since.get_or_insert(l.at)) >= CALM {
+            *self = Self::default();
+        }
+    }
 }
 
 // Only affect the engine's default speed cutoff. The user can still explicitly
@@ -112,8 +140,52 @@ impl Road {
     }
 }
 
+// HF4: two or more local growth steps within half a second on an 8 GiB
+// card. Check the actual drop in room as well as requested bytes. A smaller
+// Windows budget alone is not a streaming burst. Only change placement and
+// the order of work already eligible for early retirement.
+#[derive(Default)]
+struct UploadBurst {
+    recent: [Option<Look>; 5],
+    since_growth: Option<Instant>,
+}
+
+impl UploadBurst {
+    fn sample(&mut self, l: Look) {
+        if l.local.requested == 0 { *self = Self::default(); return; }
+        const STEP: u64 = 8 * MIB;
+        const RISE: u64 = 64 * MIB;
+        let mut later = l;
+        let mut rises = 0;
+        if l.free < IDLE_LOW {
+            for earlier in self.recent.iter().flatten() {
+                if l.at.saturating_duration_since(earlier.at) > Duration::from_millis(500) { break; }
+                let gain = later.local.requested.saturating_sub(earlier.local.requested);
+                if gain >= STEP { rises += 1; }
+                // Do not renew a burst on a flat or falling sample.
+                if rises >= 2 && l.local.requested.saturating_sub(earlier.local.requested) >= RISE
+                    && earlier.free.saturating_sub(l.free) >= RISE {
+                    self.since_growth = Some(l.at);
+                    break;
+                }
+                if rises == 0 { break; }
+                later = *earlier;
+            }
+        }
+        if l.free >= IDLE_LOW || !self.active(l.at) { self.since_growth = None; }
+        self.recent.rotate_right(1);
+        self.recent[0] = Some(l);
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.since_growth.is_some_and(|at| now.saturating_duration_since(at) < CALM)
+    }
+}
+
 #[derive(Default)]
 struct Watch {
+    hf4_enabled: bool,
+    hf4: UploadBurst,
     road: Road,
     last: Option<Look>,
     next: Option<Instant>,
@@ -126,6 +198,10 @@ struct Watch {
     rebound_enabled: bool,
     retire_enabled: bool,
     lead_enabled: bool,
+    priority_enabled: bool,
+    demoted_enabled: bool,
+    demoted_pressure: DemotedPressure,
+    priority_retire: bool,
     cluster_enabled: bool,
     recovery_enabled: bool,
     cluster: bool,
@@ -142,6 +218,7 @@ struct Watch {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Hint {
+    pub(super) hf4_burst: bool,
     pub(super) pressure: bool,
     pub(super) idle_guard: bool,
     pub(super) urgent: bool,
@@ -155,13 +232,17 @@ pub(super) struct Hint {
     pub(super) rebound_window: bool,
     pub(super) retire_early: bool,
     pub(super) retire_lead: bool,
+    pub(super) priority_retire: bool,
+    pub(super) demoted_pressure: bool,
     pub(super) cluster: bool,
     pub(super) recovering: bool,
 }
 
 impl Watch {
     fn forget(&mut self) {
+        self.hf4 = UploadBurst::default();
         self.road = Road::default();
+        self.demoted_pressure = DemotedPressure::default();
         self.last = None;
         self.cluster = false;
         self.recovery_armed = false;
@@ -169,6 +250,7 @@ impl Watch {
         self.confirmed_low = false;
         self.confirmed_demotion = false;
         self.retire_lead = false;
+        self.priority_retire = false;
         self.sustained_demotion = false;
         self.calm = None;
         self.pressure = false;
@@ -182,6 +264,23 @@ impl Watch {
     fn idle_update(&mut self, l: Look) {
         let last = self.last.filter(|old| l.at.saturating_duration_since(old.at) <= FRESH);
         // Use the existing WDDM sample. Never extrapolate across a gap.
+        if self.hf4_enabled {
+            if last.is_none() { self.hf4 = UploadBurst::default(); }
+            let before = self.hf4.active(l.at);
+            self.hf4.sample(l);
+            let on = self.hf4.active(l.at);
+            self.window.hf4_samples += u32::from(on);
+            self.window.hf4_starts += u32::from(on && !before);
+            self.window.hf4_before_demotion += u32::from(on && !before && l.local.demoted == 0);
+        }
+        if self.demoted_enabled {
+            if last.is_none() { self.demoted_pressure = DemotedPressure::default(); }
+            let was_active = self.demoted_pressure.active();
+            self.demoted_pressure.sample(l);
+            let active = self.demoted_pressure.active();
+            self.window.demoted_pressure_samples += u32::from(active);
+            self.window.demoted_pressure_starts += u32::from(active && !was_active);
+        }
         self.confirmed_low = self.scene_enabled && l.free < IDLE_HIGH
             && last.is_some_and(|p| p.free < IDLE_HIGH);
         let demoted = self.scene_enabled && l.local.demoted >= 32 * MIB
@@ -219,6 +318,11 @@ impl Watch {
         // hand back to v2.9 as soon as its normal pressure gate takes over.
         self.retire_lead = self.lead_enabled && !self.sustained_demotion
             && l.free < HIGH && last.is_some_and(|p| p.free < HIGH);
+        // Change only the order of the already scheduled v2.9/v3.0 batch.
+        // Use the existing combined headroom, not a second reservation.
+        self.priority_retire = self.priority_enabled && (self.retire_lead || self.sustained_demotion)
+            && last.is_some_and(|p| (l.free < 384 * MIB && p.free < 384 * MIB)
+                || (self.sustained_demotion && l.local.demoted >= CLUSTER_DEMOTED && p.local.demoted >= CLUSTER_DEMOTED));
         if last.is_none() {
             self.idle_guard = false;
             self.idle_calm = None;
@@ -244,7 +348,10 @@ impl Watch {
     fn hint(&self, now: Instant) -> Hint {
         let Some(l) = self.last.filter(|l| now.saturating_duration_since(l.at) <= FRESH) else { return Hint::default() };
         let pack_local = self.pack_enabled && (self.confirmed_low || self.confirmed_demotion);
+        let hf4_burst = self.hf4_enabled && self.hf4.active(now);
+        let lead = self.retire_lead || (hf4_burst && self.lead_enabled && !self.sustained_demotion);
         Hint {
+            hf4_burst,
             pressure: self.pressure,
             idle_guard: self.idle_guard,
             urgent: l.local.demoted >= 32 * MIB || l.free < 256 * MIB,
@@ -261,7 +368,7 @@ impl Watch {
             prefit: self.prefit_enabled && !pack_local && !self.pressure && !self.idle_guard
                 && l.local.requested > 0 && l.local.demoted == 0
                 && (IDLE_HIGH..=1280 * MIB).contains(&l.free),
-            cluster: pack_local && self.cluster,
+            cluster: pack_local && (self.cluster || (hf4_burst && self.cluster_enabled)),
             recovering: self.recovery_start.is_some_and(|t| now.saturating_duration_since(t) < RECOVERY_WINDOW),
             // Two fresh demotion samples, with room for prompt reclamation
             // if the budget tightens. This is a gate, never a reservation.
@@ -269,7 +376,9 @@ impl Watch {
             // Even at zero margin a dead resource can return its exact slot.
             // This never defers reclamation or reserves an extra heap.
             retire_early: self.sustained_demotion,
-            retire_lead: self.retire_lead,
+            retire_lead: lead,
+            priority_retire: self.priority_retire || (hf4_burst && self.priority_enabled && lead),
+            demoted_pressure: self.demoted_pressure.active(),
         }
     }
 
@@ -338,12 +447,20 @@ pub(super) fn frame(dxgi: Option<[u64; 2]>) {
         let rebound_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V28_PRESSURE");
         let retire_enabled = scene_enabled && super::dlss_inputs::says("CUBA_V29_PRESSURE");
         let lead_enabled = retire_enabled && super::dlss_inputs::says("CUBA_V30_PRESSURE");
+        let priority_enabled = retire_enabled && ((7 << 30)..(9 << 30)).contains(&c.memory)
+            && super::dlss_inputs::says("CUBA_V44_VRAM");
+        let demoted_enabled = pack_enabled && ((7 << 30)..(9 << 30)).contains(&c.memory)
+            && super::dlss_inputs::says("CUBA_V45_WDDM");
+        let hf4_enabled = demoted_enabled && super::dlss_inputs::says("CUBA_HF4_BURST");
         let cluster_enabled = pack_enabled && super::dlss_inputs::says("CUBA_V32_CLUSTER");
         let recovery_enabled = rebound_enabled && super::dlss_inputs::says("CUBA_V32_RECOVERY");
         tracing::info!("Cuba Libre 2.2 WDDM {active:?}, idle storage and heap packing, v25_idle={} v26_pressure={} v27_pressure={} v28_pressure={} v29_pressure={} v30_pressure={} v32_cluster_enabled={} v32_recovery_enabled={} v34_fit_enabled={}",
             u8::from(idle_enabled), u8::from(scene_enabled), u8::from(pack_enabled), u8::from(rebound_enabled), u8::from(retire_enabled), u8::from(lead_enabled),
             u8::from(cluster_enabled), u8::from(recovery_enabled), u8::from(prefit_enabled));
-        (active, Mutex::new(Watch { idle_enabled, scene_enabled, pack_enabled, prefit_enabled, rebound_enabled, retire_enabled, lead_enabled, cluster_enabled, recovery_enabled, ..Watch::default() }))
+        tracing::info!("Cuba Libre 4.4 v44_priority_enabled={}", u8::from(priority_enabled));
+        tracing::info!("Cuba Libre 4.5 v45_wddm_enabled={}", u8::from(demoted_enabled));
+        tracing::info!("Cuba Libre HF4 hf4_burst_enabled={}", u8::from(hf4_enabled));
+        (active, Mutex::new(Watch { hf4_enabled, demoted_enabled, idle_enabled, scene_enabled, pack_enabled, prefit_enabled, rebound_enabled, retire_enabled, lead_enabled, priority_enabled, cluster_enabled, recovery_enabled, ..Watch::default() }))
     });
     if *active != Mode::Off && let Ok(mut w) = watch.try_lock() {
         w.update(Instant::now(), c.memory, dxgi, || residency::read(&c.device));
@@ -397,6 +514,9 @@ fn write_trace(line: &mut String, now: Instant, l: Look, hint: Hint) {
         u8::from(hint.rebound_window), u8::from(hint.retire_early), u8::from(hint.retire_lead));
     let _ = write!(line, " v32_cluster={} v32_recovering={}", u8::from(hint.cluster), u8::from(hint.recovering));
     let _ = write!(line, " v34_fit_window={}", u8::from(hint.prefit));
+    let _ = write!(line, " v44_priority_retire={}", u8::from(hint.priority_retire));
+    let _ = write!(line, " v45_demoted_pressure={}", u8::from(hint.demoted_pressure));
+    let _ = write!(line, " hf4_burst={}", u8::from(hint.hf4_burst));
     let _ = write!(line, " v33_speed_gate={}", crate::engine::finer::active_gate());
     // Keep exact byte totals even for counters smaller than a KiB. Priority
     // indicates a WDDM bucket, not which individual resources were evicted.
@@ -417,8 +537,10 @@ pub(super) fn report() {
             l.local.requested >> 20, l.local.resident() >> 20, l.local.demoted >> 10,
             l.local.all >> 20, l.ceiling >> 20, l.free >> 20)
     });
-    tracing::info!("Cuba Libre 2.2 WDDM {mode:?} {current} samples={} missing={} pressure={} demoted_samples={} peak_demoted_kib={} probe_max_us={} v25_idle_samples={} v25_idle_starts={}",
-        window.valid, window.missing, window.pressure, window.demotions, window.peak >> 10, window.peak_us, window.idle_samples, window.idle_starts);
+    tracing::info!("Cuba Libre 2.2 WDDM {mode:?} {current} samples={} missing={} pressure={} demoted_samples={} peak_demoted_kib={} probe_max_us={} v25_idle_samples={} v25_idle_starts={} v45_demoted_pressure_samples={} v45_demoted_pressure_starts={} hf4_samples={} hf4_starts={} hf4_before_demotion={}",
+        window.valid, window.missing, window.pressure, window.demotions, window.peak >> 10, window.peak_us, window.idle_samples, window.idle_starts,
+        window.demoted_pressure_samples, window.demoted_pressure_starts,
+        window.hf4_samples, window.hf4_starts, window.hf4_before_demotion);
 }
 
 #[cfg(test)]
@@ -426,6 +548,79 @@ mod tests {
     use super::*;
     fn local(r: u64, d: u64, a: u64) -> Local {
         Local { requested: r*MIB, demoted: d*MIB, demoted_by_priority: [0, 0, d*MIB, 0, 0], all: a*MIB }
+    }
+
+
+    fn hf4_push(w: &mut Watch, start: Instant, ms: u64, requested: u64, budget: u64, demoted: u64) -> Hint {
+        let now = start + Duration::from_millis(ms);
+        w.update(now, 8192*MIB, Some([requested*MIB, budget*MIB]), ||
+            Ok(Some(local(requested, demoted, requested - demoted + 180))));
+        w.hint(now)
+    }
+
+    fn hf4_watch() -> Watch {
+        Watch { hf4_enabled: true, lead_enabled: true, priority_enabled: true, demoted_enabled: true,
+            retire_enabled: true, ..v32_watch() }
+    }
+
+    #[test]
+    fn v46_hf4_burst_leads_demotion_with_existing_budget() {
+        let t = Instant::now();
+        let mut on = hf4_watch();
+        let mut off = Watch { hf4_enabled: false, ..hf4_watch() };
+        // Synthetic 8-GiB ramp. Two growth steps, a gap between them,
+        // followed by confirmed demotion and then recovery.
+        for (ms, size, demoted, expected) in [(0, 6448, 0, false), (100, 6480, 0, false),
+            (200, 6480, 0, false), (300, 6512, 0, true), (400, 6656, 0, true),
+            (500, 6880, 64, true), (600, 7008, 192, true), (700, 7010, 256, true),
+            (800, 7010, 128, true), (900, 6100, 0, false)] {
+            let a = hf4_push(&mut on, t, ms, size, 6944, demoted);
+            let b = hf4_push(&mut off, t, ms, size, 6944, demoted);
+            assert_eq!(a.hf4_burst, expected, "at {ms}");
+            assert_eq!(b.hf4_burst, false);
+            assert_eq!(on.last.unwrap().free, off.last.unwrap().free);
+            assert_eq!(a, Hint { hf4_burst: expected, cluster: a.cluster, priority_retire: a.priority_retire,
+                retire_lead: a.retire_lead, ..b });
+            if ms == 300 {
+                assert!(a.priority_retire && a.cluster && !a.urgent && !a.mid_trim);
+                assert!(!b.priority_retire && !b.cluster);
+                let mut line = String::new();
+                write_trace(&mut line, t + Duration::from_millis(ms), on.last.unwrap(), a);
+                assert!(line.contains(" hf4_burst=1"));
+            }
+            // The early retirement gate takes three samples >=32 MiB,
+            // while sustained heap pressure takes three >=128 MiB.
+            if ms == 700 { assert!(a.retire_early && !a.retire_lead && !a.demoted_pressure); }
+            if ms == 800 { assert!(a.retire_early && !a.retire_lead && a.demoted_pressure); }
+        }
+        assert_eq!((on.window.hf4_starts, on.window.hf4_before_demotion, on.window.hf4_samples), (1, 1, 6));
+    }
+
+    #[test]
+    fn v46_hf4_growth_ignores_single_steps_budget_changes_and_stale_samples() {
+        let t = Instant::now();
+        for seq in [
+            [(0, 6400, 6900), (100, 6400, 6700), (200, 6400, 6500)],
+            [(0, 6400, 6900), (100, 6530, 6900), (200, 6530, 6900)],
+            [(0, 6400, 6900), (100, 6432, 6932), (200, 6464, 6964)],
+            [(0, 6400, 6900), (100, 6432, 6900), (500, 6512, 6900)],
+            [(0, 6100, 7100), (100, 6164, 7100), (200, 6230, 7100)],
+        ] {
+            let mut w = hf4_watch();
+            for (ms, requested, budget) in seq {
+                assert!(!hf4_push(&mut w, t, ms, requested, budget, 0).hf4_burst);
+            }
+        }
+        let mut w = hf4_watch();
+        for i in 0..=2 { hf4_push(&mut w, t, i*100, 6400 + i*32, 6900, 0); }
+        assert!(!w.hint(t + Duration::from_millis(551)).hf4_burst);
+        for i in 3..=10 {
+            assert_eq!(hf4_push(&mut w, t, i*100, 6464, 6900, 0).hf4_burst, i < 10);
+        }
+        for i in 1..=2 { hf4_push(&mut w, t, 1000+i*100, 6464+i*32, 6900, 0); }
+        assert_eq!(w.window.hf4_starts, 2);
+        w.update(t + Duration::from_millis(1300), 8192*MIB, None, || panic!("invalid budget"));
+        assert!(!hf4_push(&mut w, t, 1400, 6650, 6900, 0).hf4_burst);
     }
 
     #[test]
@@ -483,6 +678,83 @@ mod tests {
         let at = start + Duration::from_millis(ms);
         w.update(at, 8192*MIB, Some([6000*MIB, (6000 + room)*MIB]), || Ok(Some(local(6000, demoted, 6500))));
         w.hint(at)
+    }
+
+    #[test]
+    fn v45_demoted_pressure_tracks_persistent_displacement_without_a_second_budget() {
+        let start = Instant::now();
+        for room in [0, 360, 1024] {
+            let mut off = v32_watch();
+            let mut on = Watch { demoted_enabled: true, ..v32_watch() };
+            for (ms, demoted, active) in [
+                (0, 416, false), (100, 128, false), (200, 127, false),
+                (300, 128, false), (400, 160, false), (500, 416, true),
+                (600, 96, true), (700, 64, true), (1000, 0, true),
+                (1100, 65, true), (1200, 64, true), (1500, 32, true),
+                (1800, 0, true), (1950, 0, false),
+            ] {
+                let prior = v32_sample(&mut off, start, ms, room, demoted);
+                let next = v32_sample(&mut on, start, ms, room, demoted);
+                assert!(!prior.demoted_pressure);
+                assert_eq!(next, Hint { demoted_pressure: active, ..prior }, "at {ms} ms, room {room}");
+                assert_eq!(on.last.unwrap().free, off.last.unwrap().free);
+                if ms == 500 {
+                    let mut line = String::new();
+                    let l = on.last.unwrap();
+                    write_trace(&mut line, l.at, l, next);
+                    assert!(line.contains(" v45_demoted_pressure=1"));
+                }
+            }
+            assert_eq!(on.window.demoted_pressure_samples, 8);
+            assert_eq!(on.window.demoted_pressure_starts, 1);
+            assert_eq!(off.window.demoted_pressure_samples, 0);
+        }
+    }
+
+    #[test]
+    fn v45_demoted_pressure_forgets_gaps_missing_budgets_and_failed_samples() {
+        let start = Instant::now();
+        for kind in 0..3 {
+            let mut w = Watch { demoted_enabled: true, ..v32_watch() };
+            assert!(!v32_sample(&mut w, start, 0, 1000, 160).demoted_pressure);
+            assert!(!v32_sample(&mut w, start, 100, 1000, 160).demoted_pressure);
+            // Reading a hint repeatedly is not an additional sample.
+            assert!(!v32_sample(&mut w, start, 180, 1000, 160).demoted_pressure);
+            assert!(v32_sample(&mut w, start, 200, 1000, 160).demoted_pressure);
+            let at = start + EVERY * 3;
+            let restart = match kind {
+                0 => 600,
+                1 => { w.update(at, 8192*MIB, None, || panic!("no budget")); 400 }
+                _ => { w.update(at, 8192*MIB, Some([6000*MIB, 7000*MIB]), || Ok(None)); 400 }
+            };
+            assert_eq!(w.hint(start + Duration::from_millis(restart)), Hint::default());
+            for offset in [0, 100, 200] {
+                assert_eq!(v32_sample(&mut w, start, restart + offset, 1000, 160).demoted_pressure,
+                    offset == 200);
+            }
+            assert_eq!(w.window.demoted_pressure_starts, 2);
+        }
+    }
+
+    #[test]
+    fn v44_priority_requires_a_fresh_pair_and_existing_retirement() {
+        let start = Instant::now();
+        let mut baseline = Watch { retire_enabled: true, lead_enabled: true, ..v32_watch() };
+        let mut next = Watch { priority_enabled: true, retire_enabled: true, lead_enabled: true, ..v32_watch() };
+        for (ms, room, demoted, allow) in [
+            (0, 384, 0, false), (100, 383, 0, false), (200, 200, 0, true),
+            (300, 384, 0, false), (400, 800, 128, false), (500, 800, 96, false),
+            (600, 800, 96, true), (700, 800, 95, false), (800, 0, 0, false),
+            (900, 0, 0, true), (1400, 0, 0, false),
+        ] {
+            let old = v32_sample(&mut baseline, start, ms, room, demoted);
+            let got = v32_sample(&mut next, start, ms, room, demoted);
+            assert_eq!(got, Hint { priority_retire: allow, ..old }, "at {ms} ms");
+            assert!(!old.priority_retire);
+            assert!(!next.hint(start + Duration::from_millis(ms) + FRESH + EVERY).priority_retire);
+        }
+        let mut no_batch = Watch { priority_enabled: true, ..v32_watch() };
+        for ms in [0, 100, 200] { assert!(!v32_sample(&mut no_batch, start, ms, 0, 512).priority_retire); }
     }
 
     #[test]
@@ -826,7 +1098,7 @@ mod tests {
         let mut w = Watch::default();
         let good = Some([6000*MIB, 7100*MIB]);
         w.update(t, 8041*MIB, good, || Ok(Some(local(6000,32,6500))));
-        assert_eq!(w.hint(t), Hint { pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, prefit: false, rebound_window: false, retire_early: false, retire_lead: false, cluster: false, recovering: false });
+        assert_eq!(w.hint(t), Hint { hf4_burst: false, pressure: true, urgent: true, steady: false, guard_growth: true, idle_guard: false, scene_cap: None, mid_trim: false, pack_local: false, prefit: false, rebound_window: false, retire_early: false, retire_lead: false, priority_retire: false, demoted_pressure: false, cluster: false, recovering: false });
         assert_eq!(w.hint(t + FRESH + EVERY), Hint::default());
         w.update(t + EVERY/2, 8041*MIB, good, || panic!("early"));
         w.update(t + EVERY, 8041*MIB, good, || Ok(None));

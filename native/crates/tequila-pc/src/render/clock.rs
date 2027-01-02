@@ -356,12 +356,16 @@ pub(super) struct MeshIssued {
     counts: AtomicU64,
     groups: AtomicU64,
     last: AtomicU64,
+    // Recorded vertex/index commands, including indirect. Unlike a marker,
+    // this is counted only after state, arguments and recording succeeded.
+    raster: AtomicU64,
 }
 
 impl MeshIssued {
     fn reset(&self) {
         self.counts.store(0, Relaxed);
         self.groups.store(0, Relaxed);
+        self.raster.store(0, Relaxed);
         // The first indirect command always overwrites last.
     }
 
@@ -388,10 +392,48 @@ impl MeshIssued {
                 self.last.store(address, Relaxed);
                 counts += 1;
             }
+            Work::Vertices { .. } | Work::Indices { .. } | Work::Indirect { kind: 0 | 1, .. } => {
+                self.raster.store(self.raster.load(Relaxed) + 1, Relaxed);
+                return;
+            }
             _ => return,
         }
         self.counts.store(counts, Relaxed);
     }
+}
+
+// v3.8: only at retirement, after validating all the recorded mesh commands.
+// The time belongs to the entire run. Never prorate ticks using the number of
+// commands: the number of indirect groups is decided on the GPU.
+#[derive(Default)]
+struct MeshShare {
+    cost: ColourCost, // markers = issued indirect mesh commands
+    direct: u64,
+    groups: u64, // direct groups only
+}
+
+impl MeshShare {
+    #[inline]
+    fn bucket(dm: u64, im: u64) -> usize {
+        match (dm, im) {
+            (_, 0) => 0,
+            (0, _) => 1,
+            _ if dm >= 2 * im => 2,
+            _ if im >= 2 * dm => 3,
+            _ => 4,
+        }
+    }
+}
+
+// v4.3: partition the runs omitted by the mesh-only reports. These times
+// describe whole, already-timed draw runs, never an individual raster
+// command or a contribution to add to v29. One owner up to GPU retirement.
+#[derive(Default)]
+struct ExcludedRun {
+    cost: ColourCost,
+    dm: u64,
+    im: u64,
+    raster: u64,
 }
 
 // Each bin owns a complete, already timed run, including any setup and
@@ -405,7 +447,9 @@ struct MeshRuns {
     // and share of the SIX_MESH/SIX_PIXEL pair among all markers. Times
     // cover the whole run, including barriers, never a shader in isolation.
     by_pair: [[ColourCost; 4]; 3],
+    by_share: [MeshShare; 5],
     excluded: u64,
+    exclusions: [ExcludedRun; 3],
     direct: u64,
     groups: u64,
     adjacent: u64,
@@ -414,31 +458,68 @@ struct MeshRuns {
 }
 
 impl MeshRuns {
-    fn record(&mut self, issued: &MeshIssued, n: u64, dm: u64, im: u64, pair: u64, ticks: u64) {
-        let counts = issued.counts.load(Relaxed);
-        if dm + im != n || counts & 0xffff != im || (counts >> 16) & 0xffff != dm {
-            // Contains non-mesh work or a draw failed after the marker.
-            self.excluded += 1;
-            return;
-        }
-        self.direct += dm;
-        self.groups += issued.groups.load(Relaxed);
-        self.adjacent += im.saturating_sub(1);
-        self.same += (counts >> 32) & 0xffff;
-        self.near += counts >> 48;
-        let bin = match (dm, im) {
+    #[inline]
+    fn bin(dm: u64, im: u64) -> usize {
+        match (dm, im) {
             (_, 0) => 0,
             (0, 1..=63) => 1,
             (0, 64..=127) => 2,
             (0, _) => 3,
             (_, 1..=255) => 4,
             _ => 5,
-        };
+        }
+    }
+
+    fn record(&mut self, issued: &MeshIssued, n: u64, dm: u64, im: u64, pair: u64, ticks: u64) {
+        let counts = issued.counts.load(Relaxed);
+        if dm + im != n || counts & 0xffff != im || (counts >> 16) & 0xffff != dm {
+            // Contains non-mesh work or a draw failed after the marker.
+            self.excluded += 1;
+            let (actual_dm, actual_im) = ((counts >> 16) & 0xffff, counts & 0xffff);
+            let raster = issued.raster.load(Relaxed);
+            let complete = dm == actual_dm && im == actual_im && dm + im + raster == n;
+            let index = if !complete { 2 } else { usize::from(dm + im != 0) };
+            let run = &mut self.exclusions[index];
+            run.cost.add(n, ticks);
+            run.dm += actual_dm;
+            run.im += actual_im;
+            run.raster += raster;
+            return;
+        }
+        self.direct += dm;
+        let groups = issued.groups.load(Relaxed);
+        self.groups += groups;
+        let part = &mut self.by_share[MeshShare::bucket(dm, im)];
+        part.cost.add(im, ticks);
+        part.direct += dm;
+        part.groups += groups;
+        self.adjacent += im.saturating_sub(1);
+        self.same += (counts >> 32) & 0xffff;
+        self.near += counts >> 48;
+        let bin = Self::bin(dm, im);
         // "im" counts recorded ExecuteIndirect commands, not mesh groups.
         self.bins[bin].add(im, ticks);
         let route = if im == 0 { 0 } else if dm == 0 { 1 } else { 2 };
         let share = if pair == 0 { 0 } else if pair == n { 3 } else if pair * 2 < n { 1 } else { 2 };
         self.by_pair[route][share].add(n, ticks);
+    }
+
+    fn report_share(&self, line: &mut String, rate: f64, prefix: &str) {
+        for (name, part) in ["direct", "indirect", "mix_d", "mix_i", "mix_bal"].into_iter().zip(&self.by_share) {
+            let b = &part.cost;
+            if b.n == 0 { continue }
+            let _ = write!(line, " {prefix}_{name}_n={} {prefix}_{name}_dm={} {prefix}_{name}_im={} {prefix}_{name}_groups={} {prefix}_{name}_ms={:.4} {prefix}_{name}_peak_ms={:.4}",
+                b.n, part.direct, b.markers, part.groups, b.ticks as f64 / rate, b.peak as f64 / rate);
+        }
+    }
+
+    fn report_exclusions(&self, line: &mut String, rate: f64, resolution: &str) {
+        for (name, row) in ["raster", "mesh_raster", "incomplete"].into_iter().zip(&self.exclusions) {
+            let b = &row.cost;
+            if b.n == 0 { continue }
+            let _ = write!(line, " v43_{resolution}_{name}_n={} v43_{resolution}_{name}_marks={} v43_{resolution}_{name}_dm={} v43_{resolution}_{name}_im={} v43_{resolution}_{name}_vi={} v43_{resolution}_{name}_ms={:.4} v43_{resolution}_{name}_peak_ms={:.4}",
+                b.n, b.markers, row.dm, row.im, row.raster, b.ticks as f64 / rate, b.peak as f64 / rate);
+        }
     }
 
     fn report(&self, line: &mut String, rate: f64) {
@@ -555,13 +636,41 @@ struct FocusTotals {
     colours: u64,
     colour_ticks: u64,
     colour_marks: u64,
+    // v4.4.0: the two dominant mesh bins at 1712x960. Cumulative
+    // (runs, commands, ticks), subsets of colour, never additive to it.
+    // Compare their deltas with residency between adjacent trace samples.
+    q1440_mesh: [(u64, u64, u64); 2],
 }
 
 impl FocusTotals {
+    fn note_q1440(&mut self, slot: &SixSlot, n: u64, ticks: u64) {
+        if n == 0 || n >= 0xffff { return }
+        let counts = slot.issued.counts.load(Relaxed);
+        let (dm, im) = ((counts >> 16) & 0xffff, counts & 0xffff);
+        // All markers must be mesh commands that actually reached the
+        // command list. Exclude raster work, incomplete and saturated runs.
+        if dm + im != n || slot.issued.raster.load(Relaxed) != 0
+            || (slot.direct.load(Relaxed) >> 32) & 0xffff != dm
+            || (slot.indirect.load(Relaxed) >> 32) & 0xffff != im
+        { return }
+        let i = match MeshRuns::bin(dm, im) {
+            2 => 0,
+            5 => 1,
+            _ => return,
+        };
+        let row = &mut self.q1440_mesh[i];
+        row.0 += 1;
+        row.1 += n;
+        row.2 += ticks;
+    }
+
     fn trace(&self, line: &mut String, rate: f64) {
         let us = |ticks: u64| (ticks as f64 * 1000.0 / rate) as u64;
         let _ = write!(line, " v32_lists_n={} v32_lists_us={} v32_sample_n={} v32_draw_n={} v32_draw_us={} v32_colour_n={} v32_colour_us={} v32_colour_marks={}",
             self.lists, us(self.ticks), self.samples, self.draws, us(self.draw_ticks), self.colours, us(self.colour_ticks), self.colour_marks);
+        for (name, (runs, commands, ticks)) in ["i64", "mix256"].into_iter().zip(self.q1440_mesh) {
+            let _ = write!(line, " v45_q1440_{name}_n={runs} v45_q1440_{name}_cmd={commands} v45_q1440_{name}_us={}", us(ticks));
+        }
     }
 }
 
@@ -613,7 +722,11 @@ impl FocusTimes {
                 self.colours.record(shape, marks[1] & 0xffff, at[3] - at[2]);
                 if let Some(slot) = six {
                     match shape {
-                        SIX_SHAPE => self.six.record(slot, marks[1] & 0xffff, at[3] - at[2]),
+                        SIX_SHAPE => {
+                            let (n, ticks) = (marks[1] & 0xffff, at[3] - at[2]);
+                            self.six.record(slot, n, ticks);
+                            self.totals.note_q1440(slot, n, ticks);
+                        }
                         SIX_PLUS => self.plus.record(slot, marks[1] & 0xffff, at[3] - at[2]),
                         _ => {}
                     }
@@ -634,12 +747,16 @@ impl FocusTimes {
         self.draws.report(line, rate);
         self.colours.report(line, rate);
         self.six.report(line, rate);
+        self.six.issued.report_share(line, rate, "v39_q1440");
+        self.six.issued.report_exclusions(line, rate, "q1440");
         // Reuse the existing 1/32 sample and its timestamps. Namespace even
         // the nested mesh / indirect split to keep legacy counters unambiguous.
         let mut plus = String::new();
         self.plus.report(&mut plus, rate);
         if !plus.is_empty() {
             line.push_str(&plus.replace(" v", " v37_plus_v"));
+            self.plus.issued.report_share(line, rate, "v38_plus");
+            self.plus.issued.report_exclusions(line, rate, "plus");
         }
     }
 }
@@ -1548,6 +1665,76 @@ mod tests {
     }
 
     #[test]
+    fn v45_mesh_trace_counts_only_completed_q1440_runs_across_reports() {
+        let mut sums = Sums::default();
+        let slot = SixSlot::default();
+        let mask = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let tag = DRAW | IDENTIFIED | COLOUR_RUN;
+        let run = |s: &mut Sums, shape: u64, dm: u64, im: u64, complete: bool, ticks: u64| {
+            let n = dm + im;
+            for i in 1..=n {
+                let command = if i <= dm { Work::Groups { count: 5 } } else { Work::Indirect { kind: 3, address: i * 12 } };
+                slot.note(i, &command, None, None);
+                if complete || i < n { slot.issued.note(command); }
+            }
+            s.focus.record_sample(&[mask, n, tag], &[0, 1, 2, 2 + ticks], shape, Some(&slot));
+        };
+        run(&mut sums, SIX_SHAPE, 0, 63, true, 1);
+        run(&mut sums, SIX_SHAPE, 0, 64, true, 10);
+        run(&mut sums, SIX_SHAPE, 0, 127, true, 12);
+        run(&mut sums, SIX_SHAPE, 0, 128, true, 1);
+        run(&mut sums, SIX_SHAPE, 0, 90, false, 1);
+        run(&mut sums, SIX_PLUS, 0, 80, true, 1);
+        assert_eq!(sums.take_report().focus.six.issued.bins[2].ticks, 22);
+        run(&mut sums, SIX_SHAPE, 1, 255, true, 1);
+        run(&mut sums, SIX_SHAPE, 1, 256, true, 30);
+        run(&mut sums, SIX_SHAPE, 2, 300, false, 1);
+        assert_eq!(sums.focus.totals.q1440_mesh, [(2, 191, 22), (1, 257, 30)]);
+        let mut line = String::new();
+        sums.focus.totals.trace(&mut line, 2.0);
+        assert!(line.contains("v45_q1440_i64_n=2 v45_q1440_i64_cmd=191 v45_q1440_i64_us=11000"));
+        assert!(line.contains("v45_q1440_mix256_n=1 v45_q1440_mix256_cmd=257 v45_q1440_mix256_us=15000"));
+    }
+
+    #[test]
+    fn v43_exclusions_partition_sampled_runs_without_timing_one_draw() {
+        let mut f = FocusTimes::default();
+        let slot = SixSlot::default();
+        let mask = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let tag = DRAW | IDENTIFIED | COLOUR_RUN;
+        let mesh = Work::Indirect { kind: 3, address: 24 };
+        let raster = Work::Indices { count: 6, instances: 2, first: 0, base: 0 };
+        let direct = Work::Groups { count: 5 };
+        let indirect = Work::Indirect { kind: 0, address: 36 };
+        let mut record = |shape: u64, work: &[Work], issued: usize, ticks: u64| {
+            for (i, &command) in work.iter().enumerate() {
+                slot.note(i as u64 + 1, &command, None, None);
+                if i < issued { slot.issued.note(command); }
+            }
+            let marks = [mask, work.len() as u64, tag];
+            f.record_sample(&marks, &[0, 1, 2, 2 + ticks], shape, Some(&slot));
+        };
+        record(SIX_SHAPE, &[mesh, direct, raster, indirect], 4, 42);
+        record(SIX_SHAPE, &[raster, indirect], 2, 18);
+        record(SIX_SHAPE, &[mesh, raster], 1, 12);
+        record(SIX_SHAPE, &[mesh], 0, 8);
+        record(SIX_SHAPE, &[mesh], 1, 10);
+        record(SIX_PLUS, &[raster], 1, 4);
+        let s = &f.six.issued;
+        assert_eq!(s.excluded, 4);
+        assert_eq!(s.exclusions.each_ref().map(|b| b.cost.ticks), [18, 42, 20]);
+        assert_eq!(s.exclusions.iter().map(|b| b.cost.n).sum::<u64>(), s.excluded);
+        assert_eq!(s.exclusions.iter().map(|b| b.cost.ticks).sum::<u64>() + s.bins.iter().map(|b| b.ticks).sum::<u64>(),
+                   f.six.route.iter().map(|b| b.ticks).sum::<u64>());
+        let mut line = String::new();
+        f.report(&mut line, 2.0);
+        assert!(line.contains("v43_q1440_mesh_raster_n=1 v43_q1440_mesh_raster_marks=4 v43_q1440_mesh_raster_dm=1 v43_q1440_mesh_raster_im=1 v43_q1440_mesh_raster_vi=2 v43_q1440_mesh_raster_ms=21.0000"));
+        assert!(line.contains("v43_q1440_incomplete_n=2 v43_q1440_incomplete_marks=3"));
+        assert!(line.contains("v43_plus_raster_n=1"));
+        assert!(!line.contains("v43_plus_incomplete"));
+    }
+
+    #[test]
     fn v32_pair_share_partitions_complete_mesh_runs_by_route_without_double_counting() {
         let mut sums = SixRuns::default();
         let slot = SixSlot::default();
@@ -1658,6 +1845,38 @@ mod tests {
         assert!(line.contains("v29_six_n=3 v29_six_rejected=0"));
         assert!(line.contains("v29_both_n=1 v29_both_marks=6 v29_both_ms=6.0000"));
         assert!(line.contains("v29_present_n=1 v29_present_marks=6 v29_present_ms=6.0000"));
+    }
+
+    #[test]
+    fn v38_plus_retired_mesh_shares_count_whole_runs_once_and_exclude_missing_commands() {
+        let m = DRAW | DISPATCH | DISPATCH_TAGGED | (FOCUS_CS << 16);
+        let d = DRAW | IDENTIFIED | COLOUR_RUN;
+        let mut f = FocusTimes::default();
+        let slot = SixSlot::default();
+        for (dm, im, ticks) in [(2, 0, 3), (0, 2, 5), (4, 2, 7), (2, 4, 11), (2, 3, 13), (1, 3, 17)] {
+            for n in 1..=dm + im {
+                let work = if n <= dm { Work::Groups { count: 4 } } else { Work::Indirect { kind: 3, address: n * 12 } };
+                slot.note(n, &work, None, None);
+                slot.issued.note(work);
+            }
+            f.record_sample(&[m, dm + im, d], &[0, 1, 2, 2 + ticks], SIX_PLUS, Some(&slot));
+        }
+        let direct = Work::Groups { count: 7 };
+        slot.note(1, &direct, None, None);
+        f.record_sample(&[m, 1, d], &[0, 1, 2, 72], SIX_PLUS, Some(&slot));
+        slot.issued.note(direct);
+        f.record_sample(&[m, 1, d], &[0, 1, 2, 92], SIX_SHAPE, Some(&slot));
+        let s = &f.plus.issued;
+        assert_eq!(s.excluded, 1);
+        assert_eq!(s.by_share.each_ref().map(|b| b.cost.ticks), [3, 5, 7, 28, 13]);
+        assert_eq!(s.by_share.iter().map(|b| b.cost.ticks).sum::<u64>(), s.bins.iter().map(|b| b.ticks).sum::<u64>());
+        let mut line = String::new();
+        f.report(&mut line, 2.0);
+        assert!(line.contains(" v38_plus_mix_i_n=2 v38_plus_mix_i_dm=3 v38_plus_mix_i_im=7 v38_plus_mix_i_groups=12 v38_plus_mix_i_ms=14.0000 v38_plus_mix_i_peak_ms=8.5000"));
+        assert!(line.contains(" v38_plus_direct_n=1 v38_plus_direct_dm=2 v38_plus_direct_im=0 v38_plus_direct_groups=8 v38_plus_direct_ms=1.5000"));
+        assert!(!line.contains("v37_plus_v38"));
+        assert!(line.contains(" v39_q1440_direct_n=1 v39_q1440_direct_dm=1 v39_q1440_direct_im=0 v39_q1440_direct_groups=7 v39_q1440_direct_ms=45.0000"));
+        assert!(!line.contains("v39_q1440_mix"));
     }
 
     #[test]

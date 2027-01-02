@@ -10,6 +10,8 @@
 //!
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
+//! Adapted from Tequila Native RC2 (GPL-3.0-or-later). Skip the shared poll counter only on the ordinary unlimited
+//! schedule. LARP_PC_JOBS_OPT2=0 and any explicit polling schedule preserve the previous accounting.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -195,7 +197,9 @@ struct State {
     now: AtomicUsize,
     /// Since when, and what had been taken out of each queue then.
     since: Mutex<(Instant, Vec<u32>)>,
-    /// How many look on just now.
+    /// Immutable across all turns so a bounded turn always sees any polls still in progress.
+    skip_counter: bool,
+    /// How many look on just now, when the schedule uses a limit.
     looking: Alone,
 }
 
@@ -239,7 +243,11 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), skip_counter: false, looking: Alone(AtomicU32::new(0)) }
+    }
+
+    fn configure_poll_counter(&mut self, explicit: bool, enabled: bool) {
+        self.skip_counter = enabled && !explicit && self.looks.as_slice() == [USUAL];
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -365,7 +373,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         return 0;
     }
     let mut found = 0;
-    if state.looking.0.fetch_add(1, Relaxed) < look.at_once {
+    // The usual look allows all workers. The counter controls admission only, never job publication.
+    let counted = !state.skip_counter || look.at_once != ALL;
+    if !counted || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
         let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
@@ -390,7 +400,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
-    state.looking.0.fetch_sub(1, Relaxed);
+    if counted {
+        state.looking.0.fetch_sub(1, Relaxed);
+    }
     found
 }
 
@@ -467,8 +479,10 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
         vec![USUAL]
     });
-    tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
-    let _ = STATE.set(State::new(base, looks));
+    let mut state = State::new(base, looks);
+    state.configure_poll_counter(asked.is_some(), super::enabled("LARP_PC_JOBS_OPT2"));
+    tracing::info!(v46_skip_poll_counter = state.skip_counter, "the engine: its workers look on before they sleep: {:?}", state.looks);
+    let _ = STATE.set(state);
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
     // (With a mod: it may change these places itself.)
@@ -590,6 +604,30 @@ mod tests {
         let begun = Instant::now();
         assert_eq!(look_for(&state, Look { micros: 60_000_000, at_once: 1 }, &pools[1]).0, 0);
         assert!(begun.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn v46_only_default_unlimited_polling_skips_the_counter() {
+        let bounded = Look { micros: 30, at_once: 2 };
+        let mut state = State::new(0, vec![USUAL]);
+        for (explicit, enabled, expected) in [(true, true, false), (false, false, false), (false, true, true)] {
+            state.configure_poll_counter(explicit, enabled);
+            assert_eq!(state.skip_counter, expected);
+        }
+        let pools = pools([8, 5]);
+        pools[0].queues()[1].put.store(1, Relaxed);
+        pools[1].queues()[3].put.store(1, Relaxed);
+        // A sentinel would block a counted look. A bounded look must still honour it.
+        state.looking.0.store(ALL, Relaxed);
+        assert_eq!(look_for(&state, bounded, &pools[0]), (0, [0; 3]));
+        assert_eq!(look_for(&state, USUAL, &pools[0]).0, 2000);
+        assert_eq!(look_for(&state, USUAL, &pools[0]).0, 4000);
+        assert_eq!(state.looking.0.load(Relaxed), ALL);
+        state.looks.push(bounded);
+        state.configure_poll_counter(false, true);
+        assert!(!state.skip_counter);
+        assert_eq!(look_for(&state, USUAL, &pools[0]), (0, [0; 3]));
+        assert_eq!(state.looking.0.load(Relaxed), ALL);
     }
 
     #[test]

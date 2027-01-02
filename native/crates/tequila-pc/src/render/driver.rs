@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -33,12 +33,24 @@ const WAKE: &[u8] = include_bytes!("../../shaders/wake.dxil");
 /// Where such files are, below the user's `AppData\Local`.
 const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\"];
 
+// The compiler is a separate process. Keep its driver cache as a fallback without
+// waking a second D3D12 device. Only the game can confirm a completed Windows
+// cache for this path, after the compiler has exited and closed its files.
+static WINDOWS_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn windows_confirmed(confirmed: bool) {
+    WINDOWS_CONFIRMED.store(confirmed, Relaxed);
+}
+
 /// Windows lets a program switch the driver's own file off where the PC is set up for developers. What came of it, for the log.
 ///
 /// Never the other kind with it (`IMPLICIT_D3D_CACHE_FOR_DRIVER`): that is Windows' file, with the finished code ([`Place`]). On a PC in developer mode it
 /// was switched off here as well. Everything was compiled before play, nothing of it was kept, and each pipeline took 35 ms in play instead of one or two:
 /// 72 draws waited in the first two minutes of a play test, for 40 to 540 ms each (12-24).
 pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
+    if !WINDOWS_CONFIRMED.load(Relaxed) {
+        return "stays on (Windows cache unconfirmed)";
+    }
     let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
     // SAFETY: a plain call.
     match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) }) {
@@ -213,25 +225,49 @@ impl Place {
     }
 
     fn among_in(local: &Path, names: &[String]) -> Option<Place> {
-        let folder = names.iter().find_map(|name| name.strip_prefix(WINDOWS)?.split_once('\\')?.0.into()).filter(|name: &&str| number(name))?;
+        let mut folders = names.iter().filter_map(|name| {
+            let folder = name.strip_prefix(WINDOWS)?.split_once('\\')?.0;
+            number(folder).then_some(folder)
+        });
+        let folder = folders.next()?;
+        // Never borrow evidence from another device or another program.
+        if folders.any(|other| !folder.eq_ignore_ascii_case(other)) {
+            return None;
+        }
         Self::now(local, folder)
     }
 
     fn now(local: &Path, folder: &str) -> Option<Place> {
         let all = std::fs::read_dir(local.join(WINDOWS).join(folder)).ok()?.flatten().map(|file| file.path());
         // (There is one more for Direct3D's own. Both begin with the same length.)
-        let of_card = |path: &PathBuf| path.extension().is_some_and(|e| e == "dxcache") && path.to_string_lossy().contains("_VEN_");
+        let of_card = |path: &PathBuf| {
+            path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxcache"))
+                && path.file_name().is_some_and(|s| s.to_string_lossy().to_ascii_uppercase().contains("_VEN_"))
+        };
         let file = all.filter(of_card).filter_map(|path| std::fs::metadata(path).ok()).max_by_key(std::fs::Metadata::len)?;
         Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len() })
     }
 
     /// It is there still, with all that was in it.
-    pub(super) fn is_there(&self) -> bool {
-        local().is_some_and(|local| self.is_in(&local))
+    pub(super) fn current(&self) -> Option<Place> {
+        self.current_in(&local()?)
     }
 
+    #[cfg(test)]
+    pub(super) fn is_there(&self) -> bool {
+        self.current().is_some()
+    }
+
+    #[cfg(test)]
     fn is_in(&self, local: &Path) -> bool {
-        number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
+        self.current_in(local).is_some()
+    }
+
+    fn current_in(&self, local: &Path) -> Option<Place> {
+        if !number(&self.name) {
+            return None;
+        }
+        Self::now(local, &self.name).filter(|now| now.made == self.made && now.bytes >= self.bytes)
     }
 }
 

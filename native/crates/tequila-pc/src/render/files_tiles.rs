@@ -156,6 +156,14 @@ impl Read<'_> {
 
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
+        let mut status = vec![false; pieces.len().min(rows.len())];
+        self.lay_into(pieces, rows, to, &mut status);
+        status
+    }
+
+    /// The caller can keep a short status list on its stack. Always detile
+    /// the current read, including any replacements supplied by mods.
+    pub(super) fn lay_into(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8], status: &mut [bool]) {
         let whole = self.whole();
         // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part.
         let mut cut: Option<(u32, Layout)> = None;
@@ -178,7 +186,9 @@ impl Read<'_> {
             let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))
         };
-        pieces.iter().zip(rows).map(|(p, r)| lay(p, r).is_ok()).collect()
+        for ((p, r), ok) in pieces.iter().zip(rows).zip(status) {
+            *ok = lay(p, r).is_ok();
+        }
     }
 }
 

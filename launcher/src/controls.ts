@@ -337,7 +337,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
+    description: 'Request a separate queue for compute work. On supported systems, workers can share recording contexts. The game decides when to use the queue.',
     control: 'toggle',
   },
   {
@@ -349,7 +349,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Auto keeps 5 recording workers with async compute and requests up to 8 when it is off. Manual choices above 5 disable game async compute.',
+    description: 'Auto adapts to your CPU and GPU. Manual counts are requests. Above 5, the engine may disable async compute if it cannot share contexts.',
     control: 'select',
     choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
@@ -411,8 +411,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dstorageCacheGb',
-    label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
+    label: 'Decoded texture cache cap',
+    description: 'Existing unpacked texture store. Fast-Stream uses a separate budget in Quick Settings.',
     control: 'integer',
     min: 0,
     placeholder: '256',

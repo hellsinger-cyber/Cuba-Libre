@@ -8,6 +8,9 @@ use std::sync::atomic::AtomicUsize;
 use larp_game::hooks::{Function, Hooks};
 
 mod audio_cmd_ring;
+mod beside;
+mod command_pages;
+mod order_lent;
 pub mod budget;
 mod buffer_deadline;
 mod bvh_pool;
@@ -133,6 +136,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        threads::activate(base)?;
         audio_cmd_ring::start(crate::title::BUILD, base)?;
         buffer_deadline::install(crate::title::BUILD, base)?;
         bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());

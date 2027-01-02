@@ -22,6 +22,7 @@ use super::recorder::Recorder;
 use super::raw;
 use super::raw_shadows;
 use super::rr;
+use super::vipt;
 use super::sharpen;
 use super::upscaler::{self, Who};
 
@@ -247,7 +248,8 @@ struct Feature {
     params: usize,
     render: [u32; 2],
     output: [u32; 2],
-    auto_exposure: bool,
+    exposure: Exposure,
+    exposure_scale: f32,
     model: Option<u32>,
     /// The preset actually accepted, including any fallback.
     accepted: u32,
@@ -283,6 +285,8 @@ struct Asked {
     /// The one that takes the noise out of rays too ([`super::rr`]), and how many pictures in a row it made.
     rays: Option<Feature>,
     steady: u32,
+    /// A change of lighting source invalidates the previous denoising history.
+    of_paths: bool,
     /// So many pictures in a row went without what Ray Reconstruction wants to know, and without the wish for it.
     missed: u32,
     unwanted: u32,
@@ -617,8 +621,53 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     said
 }
 
+/// The NGX auto-exposure flag belongs to the feature for its entire life.
+/// Tequila #615 targets Super Resolution only. Preserve the native DLAA scale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Exposure {
+    Engine,
+    AutoSr,
+    AutoDlaa,
+    Reconstruction,
+}
+
+impl Exposure {
+    fn for_feature(auto: bool, rays: bool, quality: i32) -> Self {
+        match (rays, auto, quality) {
+            (true, _, _) => Self::Reconstruction,
+            (_, false, _) => Self::Engine,
+            (_, _, 5) => Self::AutoDlaa,
+            _ => Self::AutoSr,
+        }
+    }
+
+    fn automatic(self) -> bool {
+        matches!(self, Self::AutoSr | Self::AutoDlaa)
+    }
+
+    fn fits(self, wants_auto: bool) -> bool {
+        // Avoid rebuilding NGX when an exposure texture reappears. An automatic
+        // feature keeps estimating exposure and never binds the texture too.
+        self != Self::Engine || !wants_auto
+    }
+
+    fn scale(self, asked: Option<&str>) -> f32 {
+        if self != Self::AutoSr {
+            return 1.0;
+        }
+        asked.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_normal() && *v > 0.0).unwrap_or(0.25)
+    }
+}
+
+fn exposure_texture(shape: &super::textures::Shape, format: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT};
+    shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && shape.slices() == 1 && shape.samples == 1
+        && shape.width == 1 && shape.height == 1 && matches!(super::passes::plain(DXGI_FORMAT(format as i32)), DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT)
+}
+
 fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
     let Request { flags, render, output, quality, auto_exposure } = request;
+    let exposure = Exposure::for_feature(auto_exposure, rays, quality);
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
     let said = unsafe { (ngx.allocate)(&mut params) };
@@ -626,7 +675,7 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
-    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure, 64)];
+    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (exposure.automatic(), 64)];
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
@@ -667,7 +716,9 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
     tracing::info!("{}: made for {render:?} to {output:?}, mode {quality}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
-    Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, quality })
+    static SCALE: OnceLock<Option<String>> = OnceLock::new();
+    let exposure_scale = exposure.scale(SCALE.get_or_init(|| std::env::var("LARP_DLSS_EXPOSURE_SCALE").ok()).as_deref());
+    Ok(Feature { handle: handle as usize, params: params as usize, render, output, exposure, exposure_scale, model: asked, accepted: model, quality })
 }
 
 /// A model for people.
@@ -847,7 +898,8 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     map.resource(c"Output", told.out.as_raw());
     map.resource(c"Depth", told.depth.as_raw());
     map.resource(c"MotionVectors", told.vectors.as_raw());
-    map.resource(c"ExposureTexture", or_none(told.exposure));
+    let exposure = told.exposure.filter(|_| !f.exposure.automatic());
+    map.resource(c"ExposureTexture", or_none(exposure));
     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", or_none(told.mask));
     let numbers = told.numbers;
     for (name, value) in [
@@ -857,7 +909,7 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
         (c"MV.Scale.Y", numbers.vectors_scale[1]),
         (c"Sharpness", 0.0),
         (c"DLSS.Pre.Exposure", numbers.before_exposure),
-        (c"DLSS.Exposure.Scale", 1.0),
+        (c"DLSS.Exposure.Scale", f.exposure_scale),
         (c"FrameTimeDeltaInMsec", numbers.milliseconds),
     ] {
         map.f32(name, value);
@@ -871,15 +923,28 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
         return Err(format!("the library refuses a picture ({said:#x})"));
     }
     LAST_MODEL.store(f.accepted, Relaxed);
+    // Report actual successful evaluations, never a speculative make_ahead feature.
+    static LAST_EXPOSURE: AtomicU32 = AtomicU32::new(u32::MAX);
+    let source = (f.exposure as u32) * 2 + u32::from(exposure.is_some());
+    if LAST_EXPOSURE.load(Relaxed) != source {
+        LAST_EXPOSURE.store(source, Relaxed);
+        tracing::info!("v41_dlss_exposure source={:?} texture={} scale={}", f.exposure, exposure.is_some(), f.exposure_scale);
+    }
     Ok(())
 }
 
 /// What Ray Reconstruction is told on top of that.
-fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, (paths, turned): (Option<&vipt::guides::Told>, bool), evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let map = Map(f.params as *mut Params);
     let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
     names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
     map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
+    if let Some(paths) = paths {
+        paths.names.iter().for_each(|(name, texture)| map.resource(name, texture.as_raw()));
+    } else if turned {
+        // NGX keeps parameters between evaluations. Clear VIPT's extra guide on fallback.
+        map.resource(vipt::guides::RESPONSE, std::ptr::null_mut());
+    }
     // (It reads them during the call.)
     let camera = found.view.as_ref().map(|view| (view.of_world(), view.projection));
     map.pointer(c"WorldToViewMatrix", camera.as_ref().map_or(std::ptr::null(), |c| c.0.as_ptr().cast()));
@@ -1005,10 +1070,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             masks[1] = None;
         }
     }
+    // A stale alias or an incompatible texture must not become an NGX input.
+    // Other upscalers keep their own exposure contracts.
+    let exposure = exposure.filter(|t| asked.other.is_some()
+        || (asked.flags & AUTO_EXPOSURE == 0 && t.resource != out.resource && exposure_texture(&t.title, t.format)));
     let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
     let fits = |f: &Feature, model: Option<u32>| {
-        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
+        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && f.exposure.fits(auto_exposure)
     };
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
@@ -1085,7 +1154,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let area = if vectors_at_output { output } else { render };
     // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`overlap`]).
-    let goes_on = asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
+    let frame = renderer.space.frames();
+    // VIPT's guides read the active path buffer. Keep them on the current graphics list
+    // until the regular RR pipeline is active again, including its first reset.
+    let goes_on = !vipt::guides::wanted(frame) && !asked.of_paths && asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
     let beside = found.as_ref().filter(|_| goes_on && r.may_end_beside()).zip(asked.rays.as_ref()).zip(NGX.get());
     overlap::lives(beside.is_some());
     if let Some(((found, f), ngx)) = beside {
@@ -1146,7 +1218,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     numbers: &numbers,
                     reset: false,
                 };
-                done = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
+                done = tell_guides(f, found, &guides, (None, false), || tell(ngx, list, f, &told));
                 finish_output(list, &out.resource, between.as_ref(), done.is_ok(), |temp| {
                     sharpen::record(&renderer.device, list, temp, &out, output, hdr, sharpen::Route::Ordinary);
                 });
@@ -1158,6 +1230,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         match made {
             Ok(()) => {
                 rr::made();
+                vipt::pictured(render, frame, true);
                 raw::made(true);
                 raw_shadows::took(true, renderer.space.frames());
                 asked.steady += 1;
@@ -1226,9 +1299,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         begin_output(list, &out.resource, between.as_ref());
         let clean = if plainly { [None, None] } else { dlss_inputs::clean(&renderer.device, list, [(&color, render), (&vectors, area)]) };
         // What both of its kinds are told; the answer of the library.
-        let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
+        let source = clean[0].as_ref().unwrap_or(&color.resource);
+        let make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>, colour: &ID3D12Resource| {
             let told = Told {
-                color: clean[0].as_ref().unwrap_or(&color.resource),
+                color: colour,
                 depth: &depth.resource,
                 vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
                 exposure: exposure.as_ref().map(|t| &t.resource),
@@ -1248,11 +1322,24 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
-                    tell_guides(f, found, &guides, || make(f, asked.last != Some(true) || raw::begins(), guides.mask.as_ref()))
+                    let paths = if vipt::guides::wanted(frame) {
+                        let given = vipt::guides::Given {
+                            guides: guides.surfaces.each_ref(),
+                            mask: guides.mask.as_ref(),
+                            colour: source,
+                            view: found.view.as_ref(),
+                        };
+                        // SAFETY: this is the same open list as the title's guides, before evaluation.
+                        unsafe { vipt::guides::tell(&renderer.device, list, frame, render, &given) }
+                    } else { None };
+                    let turned = std::mem::replace(&mut asked.of_paths, paths.is_some()) != paths.is_some();
+                    let (colour, mask) = paths.as_ref().map_or((source, guides.mask.as_ref()), |p| (&p.colour, Some(&p.mask)));
+                    tell_guides(f, found, &guides, (paths.as_ref(), turned), || make(f, asked.last != Some(true) || raw::begins() || turned, mask, colour))
                 })();
                 match made {
                     Ok(()) => {
                         rr::made();
+                        vipt::pictured(render, frame, true);
                         raw::made(true);
                         raw_shadows::took(true, renderer.space.frames());
                         asked.last = Some(true);
@@ -1276,6 +1363,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             asked.steady = 0;
+            vipt::pictured(render, frame, false);
             raw::made(false);
             raw_shadows::took(false, 0);
             if refused {
@@ -1295,7 +1383,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 None => None,
             };
             let mask = made.as_ref().or(masks[0].as_ref().map(|m| &m.resource));
-            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask);
+            let done = make(asked.feature.as_ref().ok_or("it is not made")?, asked.last != Some(false), mask, source);
             // Once per observed pair and combiner result. These are input states,
             // not evidence of a particular road or wheel fragment in a guide.
             if crate::engine::rain::wet_strength() > 0.0 && done.is_ok() {
@@ -1340,6 +1428,54 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v41_dlss_exposure_scales_only_automatic_super_resolution() {
+        let output = [2560, 1440];
+        let sr = Exposure::for_feature(true, false, quality([1712, 960], output));
+        assert_eq!(sr, Exposure::AutoSr);
+        assert_eq!(sr.scale(None), 0.25);
+        assert_eq!(sr.scale(Some(" 1 ")), 1.0);
+        assert_eq!(sr.scale(Some("0.5")), 0.5);
+        for invalid in ["", "0", "-1", "nan", "inf", "1e-40", "bad"] {
+            assert_eq!(sr.scale(Some(invalid)), 0.25);
+        }
+        let native = Exposure::for_feature(true, false, quality(output, output));
+        assert!(native.automatic());
+        assert_eq!(native.scale(Some("0.5")), 1.0);
+        for auto in [false, true] {
+            for mode in [0, 1, 2, 3, 5] {
+                let rr = Exposure::for_feature(auto, true, mode);
+                assert!(!rr.automatic() && rr.fits(auto));
+                assert_eq!(rr.scale(Some("0.25")), 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn v41_dlss_exposure_feature_reuse_never_mix_sources() {
+        let engine = Exposure::for_feature(false, false, 2);
+        assert_eq!(engine.scale(Some("0.25")), 1.0);
+        assert!(!engine.automatic() && engine.fits(false) && !engine.fits(true));
+        for mode in [2, 5] {
+            let auto = Exposure::for_feature(true, false, mode);
+            assert!(auto.automatic() && auto.fits(false) && auto.fits(true));
+        }
+    }
+
+    #[test]
+    fn v41_dlss_exposure_accepts_only_single_float_texels() {
+        use super::super::textures::Shape;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let format = DXGI_FORMAT_R32_FLOAT.0 as u32;
+        let tex = Shape { dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32, width: 1, height: 1, depth: 1, mips: 1, format, samples: 1, flags: 0 };
+        assert!(exposure_texture(&tex, format));
+        assert!(exposure_texture(&tex, DXGI_FORMAT_R16_FLOAT.0 as u32));
+        assert!(!exposure_texture(&tex, DXGI_FORMAT_R8_UNORM.0 as u32));
+        for bad in [Shape { width: 2, ..tex }, Shape { height: 2, ..tex }, Shape { dimension: 0, ..tex }, Shape { samples: 2, ..tex }, Shape { depth: 2, ..tex }] {
+            assert!(!exposure_texture(&bad, format));
+        }
+    }
 
     #[test]
     fn v21_dlss_output_barriers_return_both_textures_home() {

@@ -328,6 +328,9 @@ impl State {
 
 /// How the recording of the frames since the last time went, for the log.
 pub(crate) fn line() -> Option<String> {
+    if super::beside::get().is_some() {
+        return super::order_lent::line();
+    }
     STATE.get()?.line()
 }
 
@@ -367,6 +370,16 @@ extern "system" fn record(what: usize) -> u64 {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
+    if super::beside::get().is_some() {
+        // SAFETY: same verified image. Exactly one scheduler owns the worker lock.
+        return unsafe { super::order_lent::install(base, hooks) };
+    }
+    if super::split::wanted() && let Some(workers) = super::threads::installed_workers() {
+        super::split::install(crate::title::BUILD, super::known(hooks.subrender, "lighting split")?, base, workers);
+        if super::split::active() {
+            return Ok(());
+        }
+    }
     const WHAT: &str = "the recording jobs' order";
     let phases = super::known(hooks.render_phases.as_ref(), WHAT)?;
     let ring = &phases.ring;

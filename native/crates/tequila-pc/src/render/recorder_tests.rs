@@ -574,7 +574,26 @@ fn a_long_dispatch_runs_in_parts() {
     d.quiet();
 }
 
+#[test]
+fn v46_async_copy_preserves_bound_descriptors_and_results() {
+    // The existing direct-list fixture exercises both CPU copy routes on
+    // identical GPU inputs. A six-entry bundle includes duplicates and gaps.
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n{FINDS}{READS}")) else {
+        eprintln!("v46 descriptor GPU check skipped: DXC unavailable");
+        return;
+    };
+    if !check_reads("v46_simple", 0, code.clone(), Some(false)) {
+        eprintln!("v46 descriptor GPU check skipped: test device unavailable");
+        return;
+    }
+    assert!(check_reads("v46_batch", 0, code, Some(true)));
+}
+
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
+    check_reads(name, flags, code, None)
+}
+
+fn check_reads(name: &str, flags: u32, code: Vec<u8>, async_copy: Option<bool>) -> bool {
     let data = Data {
         stage: COMPUTE,
         // (Number, title's parameter, source, dword.)
@@ -590,13 +609,22 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         cbvs: vec![[128, u32::from(TABLE_A), 4]],
         raw_srvs: vec![[128, u32::from(TABLE_A), 3, 0]],
         srvs: [(2, 10), (2, 10), (7, 10), (1, 11), (2, 10), (3, 11)].iter().zip(0..).map(|(&(entry, shape), n)| [n, u32::from(TABLE_A), entry, shape]).collect(),
-        bundle: 2,
+        bundle: if async_copy.is_some() { 6 } else { 2 },
         flags,
         ..Data::default()
     };
     let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
     let Some(mut d) = Desk::new(name, &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return false };
+    if let Some(batched) = async_copy {
+        // Leave the actual command list and queue untouched. Isolate
+        // descriptor-copy policy from every other recorder optimization.
+        d.rec.draw_setup = false;
+        d.rec.dispatch_setup = false;
+        d.rec.async_copy = batched;
+    }
     persistent(&d);
+    let sources = |d: &Desk| [7, 8, 9, 10].map(|s| (d.r.views.va(s), d.r.views.word(s, false), d.r.views.word(s, true)));
+    let before_copy = async_copy.map(|_| sources(&d));
     let floats = |f: [f32; 8]| f.map(f32::to_bits);
     d.write(HIGH + 0x100, &[0, 70, 71, 72, 73]);
     d.write(HIGH + 0x200, &[0, 0, 80, 81, 82]);
@@ -637,6 +665,17 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let mut want = [1234, 12, 72, 52, 200, 211, 222, 80, 42, 9.25f32.to_bits(), 0.5f32.to_bits(), 10.5f32.to_bits(), 80, 0, 1, 71, 81, 9.25f32.to_bits()];
     assert_eq!(d.results(want.len()), want);
     assert_eq!((d.ran.lock().unwrap().tokens.len(), d.count(|c| &c.lists), d.count(|c| &c.dispatches)), (1, 1, 1));
+
+    if let Some(enabled) = async_copy {
+        d.rec.tell();
+        assert_eq!(before_copy, Some(sources(&d)));
+        assert_eq!(d.count(|c| &c.async_copy_batches), u64::from(enabled));
+        // Source slots 9,9,10,7,9,8 require five ordered simple copies.
+        assert_eq!(d.count(|c| &c.async_copy_saved), if enabled { 4 } else { 0 });
+        assert_eq!(d.count(|c| &c.dispatch_copy_batches), 0);
+        d.quiet();
+        return true;
+    }
 
     // The same again: nothing is put together anew but what a new list has to have.
     unsafe {
@@ -1811,6 +1850,75 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
 }
 
 #[test]
+fn v46_hf4_depth_binding_requires_stable_slots_and_a_live_depth_view() {
+    let a = ColourBinding { count: 0, handles: [0; 8], depth: Some(31) };
+    assert!(a.depth_repeats(Some(a), true));
+    assert!(!a.depth_repeats(Some(a), false));
+    assert!(!a.depth_repeats(None, true));
+    assert!(!a.depth_repeats(Some(ColourBinding { depth: Some(32), ..a }), true));
+    let empty = ColourBinding { depth: None, ..a };
+    assert!(!empty.depth_repeats(Some(empty), true));
+    let colour = ColourBinding { count: 1, ..a };
+    assert!(!colour.depth_repeats(Some(colour), true));
+}
+
+#[test]
+fn v46_hf4_om_keeps_clear_and_six_target_transitions_on_the_device() {
+    let Some(mut d) = Desk::new("hf4-om", &[], &[]) else { return };
+    let (depth, obj, _) = d.texture(40, DEPTH, 1, false, 0);
+    let deep = d.onto(depth, obj, true, None);
+    let tested = d.onto(depth, obj, true, Some([40, 3, 1, 0, 0, 0]));
+    let tracker = d.m.take(0x200);
+    put(tracker + 0x84, 0.5f32);
+    let trackers = d.m.of([tracker]);
+    put(d.r.engine.trackers, trackers);
+    let colours: [usize; 6] = std::array::from_fn(|_| {
+        let (tex, obj, _) = d.texture(28, TARGET, 1, false, 0);
+        d.onto(tex, obj, false, None)
+    });
+    let enabled = d.rec.colour_reuse && d.rec.hf4_om;
+    d.set(at::DEPTH, deep);
+    d.set(at::TARGET_COUNT, 0u32);
+    // SAFETY: this test owns the context, descriptors and list. Simulate
+    // target dirty flags even when the descriptor contents have not changed.
+    unsafe {
+        d.rec.clear(0, true, false);
+        d.rec.targets_of = None;
+        d.rec.clear(0, true, false);
+        assert_eq!(d.count(|c| &c.clears), 2);
+        assert_eq!(d.rec.tally.hf4_depth_saved, u64::from(enabled));
+        let list = d.rec.list();
+        d.set(at::DEPTH, tested);
+        d.rec.bind_targets(&list).unwrap();
+        d.rec.tracker.emit_said(&list);
+        assert_eq!(d.rec.tally.hf4_depth_saved, u64::from(enabled));
+        d.set(at::TARGETS, colours);
+        d.set(at::TARGET_COUNT, 6u32);
+        d.rec.bind_targets(&list).unwrap();
+        d.rec.tracker.emit_said(&list);
+        let b = &d.rec.bound[0];
+        d.rec.tracker.state(&b.tex, b.range, false, true);
+        d.rec.tracker.emit_said(&list);
+        assert!(!d.rec.tracker.settled_on(&d.rec.bound));
+        let before = d.rec.tracker.counts.textures;
+        d.rec.targets_of = None;
+        d.rec.bind_targets(&list).unwrap();
+        d.rec.tracker.emit_said(&list);
+        assert!(d.rec.tracker.settled_on(&d.rec.bound));
+        assert_eq!(d.rec.tracker.counts.textures, before + 1);
+        assert_eq!(d.rec.tally.hf4_rebind_saved, u64::from(enabled));
+        assert_eq!(d.rec.tally.hf4_six_saved, u64::from(enabled));
+        d.rec.end();
+        assert!(d.rec.begin());
+        assert!(d.rec.fixed.colour.is_none());
+        assert!(d.rec.targets_of.is_none());
+        d.rec.end();
+    }
+    println!("HF4 OM enabled={enabled} depth_saved={} six_saved={} clears=2", d.count(|c| &c.hf4_depth_saved), d.count(|c| &c.hf4_six_saved));
+    d.quiet();
+}
+
+#[test]
 fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
     use super::super::plan::TableView;
     let Some(mut d) = Desk::new("v29-srv-slices", &[], &[]) else { return };
@@ -1965,6 +2073,26 @@ fn table_uploads_require_all_words_and_the_same_frame_even_on_collision() {
         }
     }
     unreachable!("more keys than buckets");
+}
+
+#[test]
+fn v39_repeated_wide_upload_requires_same_frame_length_and_all_words() {
+    let a = [23; WIDE_TABLE];
+    let mut b = a;
+    b[WIDE_TABLE - 1] = 45;
+    let mut old = WideUpload::default();
+    let mut extra = vec![WideUpload::default(); V39_EXTRA];
+    old.remember(12, 144, &a);
+    assert_eq!(displaced(&mut [], 0, &old, 12, &b), None);
+    assert_eq!(displaced(&mut extra, 5, &old, 12, &b), None);
+    old.remember(12, 288, &b);
+    assert_eq!(displaced(&mut extra, 5, &old, 12, &a), Some(144));
+    assert_eq!(displaced(&mut extra, 5, &old, 12, &a[..WIDE_TABLE - 1]), None);
+    assert_eq!(displaced(&mut extra, 5 + V39_EXTRA, &old, 12, &a), None);
+    assert_eq!(displaced(&mut extra, 5, &old, 13, &b), None);
+    old.remember(13, 432, &a);
+    assert_eq!(displaced(&mut extra, 5, &old, 13, &b), None);
+    assert!(extra_tables(true).is_empty());
 }
 
 #[test]

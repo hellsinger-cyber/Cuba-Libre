@@ -522,6 +522,10 @@ pub(crate) struct Counts {
     local: AtomicU64,
     pub(crate) heaps_most: AtomicU64,
     pub(crate) heaps_gone: AtomicU64,
+    // Detached upload heaps, including nonlocal fallbacks. Queue exits
+    // followed by reuse are distinct from heaps returned for destruction.
+    detached_bytes: AtomicU64,
+    drained_bytes: AtomicU64,
     /// Heaps made ahead, and by whoever needed one at once.
     pub(crate) ahead: AtomicU64,
     pub(crate) at_once: AtomicU64,
@@ -556,6 +560,18 @@ pub(crate) struct Counts {
     no_second_bytes: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
+}
+
+impl Counts {
+    pub(super) fn trace_retirement(&self, line: &mut String) {
+        use std::fmt::Write;
+        // Only HEAP_TIGHT can take the reuse_through path. Approximate
+        // snapshot across a batch boundary, never queried by the allocator.
+        let reused = (self.reused[0].load(Relaxed) + self.reused[1].load(Relaxed)) * HEAP_TIGHT;
+        let out = self.drained_bytes.load(Relaxed);
+        let waiting = self.detached_bytes.load(Relaxed).saturating_sub(out).saturating_sub(reused);
+        let _ = write!(line, " v40_buffer_wait_bytes={waiting} sum_v40_buffer_out_bytes={out} sum_v40_buffer_reused_bytes={reused}");
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and a mutex.
@@ -1145,6 +1161,26 @@ impl Space {
         address < SPAN && self.shown(address).is_some()
     }
 
+    /// Only the unused console ray builder can keep a virtual address without a
+    /// backing allocation. Check *every* granule under the mapper lock, including
+    /// both aliases of frame data. Never displace a mapping to make it fit.
+    pub(super) fn unused_console_range(&self, address: u64, len: u64) -> bool {
+        if len == 0 || len > STEP || !Self::holds(address, len) {
+            return false;
+        }
+        let b = self.lock();
+        if let Some(arena) = self.arena.get() {
+            let overlaps = |base: u64| address < base.saturating_add(arena.len) && base < address + len;
+            if overlaps(arena.address) || overlaps(arena.cpu) {
+                return false;
+            }
+        }
+        if Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0 || b.places.contains_key(&g) || b.held.contains_key(&g)) {
+            return false;
+        }
+        self.window(address / STEP).is_ok_and(|w| w.va != 0)
+    }
+
     /// `asks`: who, for the log.
     fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
@@ -1466,7 +1502,13 @@ impl Space {
         }
         let done = self.mapper.done();
         let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
-        b.gone.drain(..count).map(|(_, h)| h).collect()
+        let mut bytes = 0;
+        let gone = b.gone.drain(..count).map(|(_, h)| {
+            bytes += h.bytes;
+            h
+        }).collect();
+        if bytes != 0 { self.counts.drained_bytes.fetch_add(bytes, Relaxed); }
+        gone
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
@@ -1543,7 +1585,12 @@ impl Space {
         b.empty.extend(spared);
         if !going.is_empty() {
             let after = self.mapper.sent();
-            b.gone.extend(going.into_iter().map(|h| (after, h)));
+            let mut bytes = 0;
+            b.gone.extend(going.into_iter().map(|h| {
+                bytes += h.bytes;
+                (after, h)
+            }));
+            self.counts.detached_bytes.fetch_add(bytes, Relaxed);
         }
     }
 
@@ -2654,6 +2701,8 @@ mod tests {
             let mut b = space.lock();
             space.trim_empty(&mut b, KEPT_TIGHT, SPARE_TIGHT, KEPT_TIGHT, 8, false);
             assert_eq!((b.burst.active, b.gone.len()), (8, 1));
+            assert_eq!(space.counts.detached_bytes.load(Relaxed), HEAP_TIGHT);
+            assert_eq!(space.counts.drained_bytes.load(Relaxed), 0);
             if short {
                 space.trim_empty(&mut b, KEPT_TIGHT + 1, 2, KEPT_SHORT, 0, true);
                 assert_eq!((b.by_used[0].len(), b.burst.pressure_retired), (2, 8));
@@ -2664,6 +2713,7 @@ mod tests {
             assert_eq!((b.burst.active, b.burst.extended, b.burst.reused), (0, 8, 0));
             space.let_heaps_go(space.past(&mut b));
             assert_eq!(space.bytes_on_card(), b.by_used[0].len() as u64 * HEAP_TIGHT);
+            assert_eq!(space.counts.detached_bytes.load(Relaxed), space.counts.drained_bytes.load(Relaxed));
         }
     }
 

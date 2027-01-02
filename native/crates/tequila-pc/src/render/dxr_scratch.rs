@@ -77,6 +77,9 @@ pub(crate) struct Stats {
     notes: AtomicU64,
     used: AtomicU64,
     extra_splits: AtomicU64,
+    // Mirror just the deferred tickets for the lock-free one-second trace.
+    retired_wait: AtomicU64,
+    retired_out: AtomicU64,
 }
 
 /// This ticket follows the buffer into the existing deferred release list.
@@ -95,6 +98,7 @@ impl Ticket {
             t.recorders[self.queue] -= 1;
             t.bytes[self.queue] -= self.bytes;
             t.retired += self.bytes;
+            self.stats.retired_wait.store(t.retired, Relaxed);
         }
         self.retired = true;
         self
@@ -106,6 +110,8 @@ impl Drop for Ticket {
         let mut t = self.stats.lock();
         if self.retired {
             t.retired -= self.bytes;
+            self.stats.retired_wait.store(t.retired, Relaxed);
+            self.stats.retired_out.fetch_add(self.bytes, Relaxed);
         } else {
             t.recorders[self.queue] -= 1;
             t.bytes[self.queue] -= self.bytes;
@@ -114,6 +120,12 @@ impl Drop for Ticket {
 }
 
 impl Stats {
+    pub(crate) fn trace_retirement(&self, line: &mut String) {
+        use std::fmt::Write;
+        let _ = write!(line, " v40_scratch_wait_bytes={} sum_v40_scratch_out_bytes={}",
+            self.retired_wait.load(Relaxed), self.retired_out.load(Relaxed));
+    }
+
     fn lock(&self) -> MutexGuard<'_, Totals> {
         self.totals.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -201,11 +213,15 @@ mod tests {
             assert_eq!(t.recorders, [1, 1]);
             assert_eq!(t.bytes, [NORMAL, NORMAL]);
             assert_eq!(t.retired, SMALL);
+            assert_eq!(stats.retired_wait.load(Relaxed), SMALL);
+            assert_eq!(stats.retired_out.load(Relaxed), 0);
             assert_eq!(t.live(), 80 * MIB);
         }
         drop(old);
         assert_eq!(stats.lock().live(), 64 * MIB);
         drop((larger, second));
+        assert_eq!(stats.retired_wait.load(Relaxed), 0);
+        assert_eq!(stats.retired_out.load(Relaxed), SMALL);
         let t = stats.lock();
         assert_eq!(t.live(), 0);
         assert_eq!(t.peak, 80 * MIB);

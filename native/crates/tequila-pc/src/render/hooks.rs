@@ -105,6 +105,8 @@ pub(super) fn trace_resources(line: &mut String) {
         space.v32_piece_calls.load(Relaxed), space.v32_piece_bytes.load(Relaxed),
         space.v32_piece_us.load(Relaxed), space.v32_piece_failed.load(Relaxed));
     s.r.textures.trace_retirement(line);
+    s.r.space.counts.trace_retirement(line);
+    s.r.rays.scratch.trace_retirement(line);
 }
 
 /// Where the engine's program is mapped, once its functions are ours.
@@ -894,7 +896,11 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
     if result & 0xff != 0 {
         // SAFETY: the buffer the engine has just made.
-        listening("a buffer's creation", |s| unsafe { s.buffers.created(object) });
+        listening("a buffer's creation", |s| unsafe {
+            if !ray_scratch::omit_console_copy(s, object) {
+                s.buffers.created(object);
+            }
+        });
     }
     result
 }
@@ -1056,11 +1062,17 @@ impl State {
     }
 
     fn say(&self) {
+        // Keep every sample on its original frame and submit to the existing behind-writer.
+        // Separate snapshot/lock time from formatting and queue submission on this thread.
+        let start = Instant::now();
         let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
         let r = &self.r;
-        for line in [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()] {
+        let renderer = [r.line(), r.kept.line(), r.space.line(), r.textures.line(), r.views.line(), r.programs.line(), r.rays.line(), self.buffers.line(), self.lists.line(), self.screen.line(), self.given_back.line(), r.views.files.line()];
+        let snapshot = Instant::now();
+        for line in renderer {
             tracing::info!("PC renderer: {line}");
         }
+        let submitted = Instant::now();
         // SAFETY: the engine's image.
         unsafe {
             tracing::info!("PC renderer: {}", self.pool.line(self.base));
@@ -1082,7 +1094,11 @@ impl State {
             tracing::info!("PC renderer: who said it is done with memory since the last line: {}", who.join(", "));
         }
         let panics = self.panics.load(Relaxed);
-        tracing::info!("PC renderer: {}; {contexts} contexts, {panics} panics; {}", self.frame_end.line(), r.ends.line());
+        let (end, ends) = (self.frame_end.line(), r.ends.line());
+        let build = snapshot.duration_since(start).as_micros();
+        let submit = submitted.duration_since(snapshot).as_micros();
+        let rest = submitted.elapsed().as_micros();
+        tracing::info!("PC renderer: {end}; {contexts} contexts, {panics} panics; {ends}; v40_report_build_us={build} v40_report_submit_us={submit} v40_report_other_us={rest}");
     }
 }
 
@@ -1097,6 +1113,8 @@ macro_rules! table {
 
 #[path = "hooks_rays.rs"]
 pub(super) mod rays;
+#[path = "ray_scratch.rs"]
+mod ray_scratch;
 
 // ---------------------------------------------------------------------------
 // The table.

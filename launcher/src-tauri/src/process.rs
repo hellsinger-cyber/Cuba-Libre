@@ -505,6 +505,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_QUAD_PREWARM",
     "LARP_RAIN_BARRIERS",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_PC_GDEFLATE_CACHE", "LARP_PC_GDEFLATE_GB", "LARP_PC_GDEFLATE_DIR",
+    "LARP_PC_GDEFLATE_ENCODE", "LARP_PC_GDEFLATE_MOD_GUARD", "LARP_PC_DSTORAGE_DIR",
+    "CUBA_VIPT", "CUBA_VIPT_SPLIT",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -530,7 +533,84 @@ fn steady_objects_override(child: &mut Command, requested: Option<&str>) {
     }
 }
 
+// Native-only, independent of the legacy decoded texture cache. The renderer
+// validates Microsoft's binaries and mod state again before accepting work.
+// Count only existing data segments in this version's non-redirected store.
+// Never let existing segments waive the free-space reserve, even in Full mode.
+fn hf1_stream_room(store: &Path, free: Option<u64>) -> Option<u64> {
+    let free = free?;
+    let plain = |m: &fs::Metadata| {
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            m.file_attributes() & (0x400 | 0x200 | 0x800) == 0
+        }
+        #[cfg(not(windows))] { !m.is_symlink() }
+    };
+    let folder = store.join("cuba-v46-gdeflate");
+    for dir in [store,folder.as_path()] {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() && plain(&m) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(free),
+            _ => return None,
+        }
+    }
+    if free < (40u64 << 30) { return None; }
+    if !fs::symlink_metadata(folder.join("gdeflate-v1.journal")).is_ok_and(|m| m.is_file() && plain(&m)) {
+        return Some(free);
+    }
+    let mut total = free;
+    for file in fs::read_dir(&folder).ok()? {
+        let file = file.ok()?;
+        let name = file.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_prefix("gdeflate-v1-")).and_then(|n| n.strip_suffix(".data")) else { continue };
+        if id.len() < 6 || !id.bytes().all(|c| c.is_ascii_digit()) { continue; }
+        let m = file.metadata().ok()?;
+        if m.is_file() && plain(&m) { total = total.saturating_add(m.len()); }
+    }
+    Some(total)
+}
+
+fn hf1_stream_cap(mode: &str, free: Option<u64>) -> Option<&'static str> {
+    let (cap, minimum) = match mode {
+        "8gb" => ("8", 8u64), "16gb" => ("16", 16), "32gb" => ("32", 32),
+        "full" => ("full", 190), _ => return None,
+    };
+    (free? >= ((minimum + 40) << 30)).then_some(cap)
+}
+
+fn hf1_options(cmd: &mut Command, cfg: &Config, root: &Path, free: Option<u64>) {
+    let launch = &cfg.launch;
+    let dll = root.join("native").join("DirectStorage");
+    let store = cfg.paths.cache_dir.join("fast-stream-14");
+    let requested = hf1_stream_cap(&launch.gdeflate_cache_mode, hf1_stream_room(&store, free));
+    let cap = requested.filter(|_| store.is_absolute() && dll.is_absolute() &&
+        ["dstorage.dll", "dstoragecore.dll"].iter().all(|n| dll.join(n).is_file()));
+    let bit = if cap.is_some() { "1" } else { "0" };
+    cmd.env("LARP_PC_GDEFLATE_CACHE", bit)
+        .env("LARP_PC_GDEFLATE_ENCODE", bit)
+        .env("LARP_PC_GDEFLATE_MOD_GUARD", "1")
+        .env("LARP_PC_GDEFLATE_GB", cap.unwrap_or("0"));
+    if cap.is_some() {
+        cmd.env("LARP_PC_GDEFLATE_DIR", &store).env("LARP_PC_DSTORAGE_DIR", &dll);
+    } else {
+        cmd.env_remove("LARP_PC_GDEFLATE_DIR").env_remove("LARP_PC_DSTORAGE_DIR");
+        if launch.gdeflate_cache_mode != "off" {
+            eprintln!("launcher: v46_stream=fallback (check free disk space and Microsoft DirectStorage runtime)");
+        }
+    }
+    let vipt = match launch.vipt_profile.as_str() {
+        p @ ("light" | "normal" | "high" | "max") => p,
+        _ => "off",
+    };
+    cmd.env("CUBA_VIPT", vipt)
+        .env("CUBA_VIPT_SPLIT", if launch.vipt_split && vipt != "off" { "1" } else { "0" });
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    prepare_command_with_changes(config, root, kind, &Values::new())
+}
+
+fn prepare_command_with_changes(config: &Config, root: &Path, kind: Kind, changes: &Values) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
@@ -616,6 +696,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_MNK_BINDINGS", bindings_file.unwrap_or_else(|| root.join("bindings.ini")));
     }
 
+    hf1_options(&mut child, config, root, native::free(&paths.cache_dir));
+
     // Only Play needs the selected upscaler and frame generation runtimes.
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
@@ -642,44 +724,34 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         Values::new()
     };
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
-    {
-        match saved_settings.get("frame_generation").map(String::as_str) {
-            Some("2x") => Some("2"),
-            Some("3x") => Some("3"),
-            Some("4x") => Some("4"),
-            _ => None,
-        }
-    } else {
-        None
+    // Play saves its pending settings only after command validation. Honour those
+    // choices here too, including a reset to the default generator (Auto) or count (off).
+    let picture = |key: &str| changes.get(key).or_else(|| saved_settings.get(key)).map(String::as_str).unwrap_or(DEFAULT);
+    let multiplier = match picture("frame_generation") {
+        "2x" => Some("2"),
+        "3x" => Some("3"),
+        "4x" => Some("4"),
+        _ => None,
     };
-    if let Some(mult) = xess_fg_mult {
-        if kind == Kind::Play {
+    // These are startup-only choices. Keep the saved opt-in when launching
+    // XeSS or FSR, but leave the MFG library and its settings untouched.
+    match (kind, picture("frame_generator"), multiplier) {
+        (Kind::Play, "xess", Some(mult)) => {
             child.env("LARP_XESS_FG", mult);
         }
-    }
-    // Private: requesting the installed runtime is independent of the selected frame generator.
-    if kind == Kind::Play || xess_fg_mult.is_none() {
-        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
-            Ok(Some(mfg)) => {
+        (Kind::Play, "dlss" | DEFAULT, Some(_)) => {
+            if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())? {
                 child.env("LARP_MFG_UNLOCKER", mfg);
-                if kind == Kind::Play {
-                    // TEQUILA already configures the unlocker: keep its first-launch menu closed.
-                    let ini = root.join(MFG_UI_INI);
-                    let text = fs::read_to_string(&ini).unwrap_or_default();
-                    if let Some(seen) = mfg_menu_marked_seen(&text) {
-                        if let Err(error) = fs::write(&ini, seen) {
-                            eprintln!("could not write {}: {error}", ini.display());
-                        }
+                let ini = root.join(MFG_UI_INI);
+                let text = fs::read_to_string(&ini).unwrap_or_default();
+                if let Some(seen) = mfg_menu_marked_seen(&text) {
+                    if let Err(error) = fs::write(&ini, seen) {
+                        eprintln!("could not write {}: {error}", ini.display());
                     }
                 }
             }
-            Err(error) if kind == Kind::Play => return Err(error),
-            _ => {}
         }
+        _ => {}
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
@@ -770,17 +842,23 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
     if async_compute && workers > 5 {
-        // Never silent: the engine log says it too (`subrender.rs`).
         eprintln!(
-            "launcher: {} subrender workers turn the game's async compute OFF (1 + {}x2 > 12 context slots) \
-             unless async_compute_enabled is already off in settings.ini; choose Auto or 5 to keep it",
-            workers, workers
+            "launcher: requested {workers} subrender workers with async compute. \
+             Native checks whether contexts can be shared and logs the selected mode at startup."
         );
     }
     // Set both ways: the engine's weather fix is on when the variable is unset,
     // so turning it off in the launcher must reach the engine as `0`.
     child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
-    child.env("TEQUILA_R6_WATER", if launch.fidelity_water { "1" } else { "0" });
+    let water = match launch.water_mode.as_str() {
+        "original" => "original",
+        "fidelity" => "fidelity",
+        _ => "adaptive",
+    };
+    let filter = if water == "original" { "0" } else { "1" };
+    child.env("CUBA_V44_WATER", water);
+    child.env("TEQUILA_R4_WATER", filter);
+    child.env("TEQUILA_R6_WATER", filter);
     // A separate comparison from weather scheduling, water reflections and R16 lighting.
     if native::chosen(config) {
         child.env("CUBA_LIBRE_V13_RAIN_FIDELITY", if launch.rain_fidelity { "1" } else { "0" });
@@ -1177,7 +1255,7 @@ impl Runner {
         ensure!(!native::running(), native::RUNNING);
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let mut first = prepare_command(&config, &root, kind)?;
+        let mut first = prepare_command_with_changes(&config, &root, kind, &changes)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
             crate::benchmark::prepare(&mut first, &root, native::chosen(&config))?;
@@ -2187,7 +2265,7 @@ mod tests {
             },
             ..Default::default()
         };
-        for (count, expected) in [(0, "auto"), (5, "5"), (8, "8")] {
+        for (count, expected) in [(0, "auto"), (5, "5"), (6, "6"), (7, "7"), (8, "8")] {
             for enabled in [true, false] {
                 config.launch.subrender_workers = count;
                 config.launch.async_compute = enabled;
@@ -2422,6 +2500,124 @@ mod tests {
     }
 
     #[test]
+    fn hf1_cache_and_vipt_modes_survive_existing_config() {
+        let old: config::LaunchOptions = serde_json::from_str(r#"{"waterMode":"adaptive","privateLight":"smooth"}"#).unwrap();
+        assert_eq!(old.gdeflate_cache_mode, "off");
+        assert_eq!(old.vipt_profile, "off");
+        assert!(!old.vipt_split);
+        for mode in ["off", "8gb", "16gb", "32gb", "full", "unlimited"] {
+            for profile in ["off", "light", "normal", "high", "max", "force"] {
+                let mut wire = serde_json::to_value(&old).unwrap();
+                wire["gdeflateCacheMode"] = mode.into();
+                wire["viptProfile"] = profile.into();
+                wire["viptSplit"] = true.into();
+                let new: config::LaunchOptions = serde_json::from_value(wire).unwrap();
+                assert_eq!(new.gdeflate_cache_mode, if mode == "unlimited" { "off" } else { mode });
+                assert_eq!(new.vipt_profile, if profile == "force" { "off" } else { profile });
+                assert_eq!(new.vipt_split, !matches!(profile, "force"|"off"));
+                assert_eq!(new.water_mode, old.water_mode);
+                assert_eq!(new.rt, old.rt);
+            }
+        }
+    }
+
+    #[test]
+    fn hf1_resume_counts_only_segments_without_spending_reserve() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path();
+        let dir = store.join("cuba-v46-gdeflate");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("gdeflate-v1-000123.data"), [3; 64]).unwrap();
+        fs::write(dir.join("gdeflate-v1-xxx.data"), [3; 64]).unwrap();
+        let left = (48u64 << 30) - 64;
+        assert_eq!(hf1_stream_room(store, Some(left)), Some(left));
+        fs::write(dir.join("gdeflate-v1.journal"), b"fixture").unwrap();
+        assert_eq!(hf1_stream_room(store, Some(left)), Some(left+64));
+        assert_eq!(hf1_stream_cap("8gb",hf1_stream_room(store, Some(left))), Some("8"));
+        assert_eq!(hf1_stream_cap("8gb",hf1_stream_room(store, Some(left-1))), None);
+        assert!(hf1_stream_room(store, Some((40u64<<30)-1)).is_none());
+        assert!(hf1_stream_room(store, None).is_none());
+    }
+
+    #[test]
+    fn hf1_check_space_and_runtime_before_enabling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Play");
+        let dll = root.join("native/DirectStorage");
+        let mut cfg = Config::default();
+        cfg.private_paths(&temp.path().join("Profile"));
+        let env = |c: &Command, key: &str| c.get_envs().find(|(k,_)| *k == std::ffi::OsStr::new(key))
+            .and_then(|(_,v)|v).map(|p|p.to_string_lossy().to_string());
+        for (mode, gb, size) in [("8gb","8",8u64),("16gb","16",16),("32gb","32",32),("full","full",190)] {
+            let at = (size + 40) << 30;
+            assert_eq!(hf1_stream_cap(mode,None),None);
+            assert_eq!(hf1_stream_cap(mode,Some(at-1)),None);
+            assert_eq!(hf1_stream_cap(mode,Some(at)),Some(gb));
+        }
+        let mut cmd = Command::new("not-started");
+        assert_eq!(cfg.launch.gdeflate_cache_mode, "off");
+        cfg.launch.gdeflate_cache_mode = "8gb".into();
+        hf1_options(&mut cmd, &cfg, &root, Some(250<<30));
+        assert_eq!(env(&cmd,"LARP_PC_GDEFLATE_CACHE").as_deref(),Some("0"));
+        fs::create_dir_all(&dll).unwrap();
+        for n in ["dstorage.dll", "dstoragecore.dll"] { fs::write(dll.join(n), b"fixture").unwrap(); }
+        cfg.launch.vipt_profile = "light".into();
+        cfg.launch.vipt_split = true;
+        hf1_options(&mut cmd, &cfg, &root, Some(55<<30));
+        for (key,want) in [("LARP_PC_GDEFLATE_CACHE","1"),("LARP_PC_GDEFLATE_ENCODE","1"),("LARP_PC_GDEFLATE_GB","8"),("LARP_PC_GDEFLATE_MOD_GUARD","1"),("CUBA_VIPT","light"),("CUBA_VIPT_SPLIT","1")] {
+            assert!(is_managed_larp_env(key));
+            assert_eq!(env(&cmd,key).as_deref(), Some(want));
+        }
+        assert_eq!(PathBuf::from(env(&cmd,"LARP_PC_GDEFLATE_DIR").unwrap()), cfg.paths.cache_dir.join("fast-stream-14"));
+        assert_eq!(PathBuf::from(env(&cmd,"LARP_PC_DSTORAGE_DIR").unwrap()), dll);
+        cfg.launch.gdeflate_cache_mode = "off".into();
+        cfg.launch.vipt_profile = "off".into();
+        hf1_options(&mut cmd, &cfg, &root, Some(55<<30));
+        for key in ["LARP_PC_GDEFLATE_CACHE", "LARP_PC_GDEFLATE_ENCODE","LARP_PC_GDEFLATE_GB"] {
+            assert_eq!(env(&cmd,key).as_deref(),Some("0"));
+        }
+        assert_eq!(env(&cmd,"LARP_PC_GDEFLATE_DIR"),None);
+        assert_eq!(env(&cmd,"LARP_PC_DSTORAGE_DIR"),None);
+        assert_eq!(env(&cmd,"CUBA_VIPT_SPLIT").as_deref(),Some("0"));
+        assert!(!cfg.paths.cache_dir.join("fast-stream-14").exists());
+    }
+
+    #[test]
+    fn v44_water_controls_round_trip_and_preserve_rt() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Profile");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut cfg = Config::default();
+        cfg.private_paths(&base);
+        cfg.paths.game_dir = game;
+        cfg.launch.resolution = "2560x1440".into();
+        cfg.launch.console = "series-s".into();
+        private_r6_play_files(&temp.path().join("Play"));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(&cfg.paths.bindings, b"fixture").unwrap();
+        assert_eq!(cfg.launch.water_mode, "adaptive");
+        for mode in ["original", "adaptive", "fidelity"] {
+            let mut stored = serde_json::to_value(&cfg.launch).unwrap();
+            stored["waterMode"] = mode.into();
+            cfg.launch = serde_json::from_value(stored).unwrap();
+            assert_eq!(cfg.launch.fidelity_water, mode != "original");
+            assert_eq!(serde_json::to_value(&cfg.launch).unwrap()["waterMode"], mode);
+            let cmd = prepare_command(&cfg, &temp.path().join("Play"), Kind::Play).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name))
+                .and_then(|(_, v)| v.and_then(|v| v.to_str()));
+            assert_eq!(env("CUBA_V44_WATER"), Some(mode));
+            for key in ["TEQUILA_R4_WATER", "TEQUILA_R6_WATER"] {
+                assert_eq!(env(key), Some(if mode == "original" { "0" } else { "1" }));
+            }
+            assert_eq!(env("LARP_RT"), Some("hardware"));
+            assert_eq!(env("LARP_RESOLUTION"), Some("2560x1440"));
+            assert_eq!(cfg.paths.cache_dir, base.join("cache"));
+        }
+    }
+
+    #[test]
     fn private_r6_water_ab_keeps_the_other_choices() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("Profile");
@@ -2475,7 +2671,10 @@ mod tests {
             cfg.launch.fidelity_water = on;
             let stored = serde_json::to_value(&cfg.launch).unwrap();
             assert_eq!(stored["fidelityWater"], on);
-            cfg.launch = serde_json::from_value(stored).unwrap();
+            let mut legacy = stored;
+            legacy.as_object_mut().unwrap().remove("waterMode");
+            cfg.launch = serde_json::from_value(legacy).unwrap();
+            assert_eq!(cfg.launch.water_mode, if on { "fidelity" } else { "original" });
             let cmd = prepare_command(&cfg, &temp.path().join("Play"), Kind::Play).unwrap();
             let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(name))
                 .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
@@ -2531,9 +2730,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn private_mfg_toggle_keeps_xess_2x_and_resolution() {
-        let temp = tempfile::tempdir().unwrap();
+    fn mfg_fixture(temp: &tempfile::TempDir) -> (Config, PathBuf) {
         let base = temp.path().join("Profile");
         let root = temp.path().join("Play");
         let mut cfg = Config::default();
@@ -2541,7 +2738,6 @@ mod tests {
         cfg.paths.game_dir = temp.path().join("game");
         cfg.launch.resolution = "2560x1440".into();
         let ini = settings::path(&cfg.paths.data_dir);
-        let original = "[picture]\nframe_generator = xess\nframe_generation = 2x\nupscaler_mode = performance\n";
         for dir in [&cfg.paths.game_dir, ini.parent().unwrap(), &root.join("shader-replace"),
                     &root.join("streamline"), &root.join("mfg")] {
             fs::create_dir_all(dir).unwrap();
@@ -2551,6 +2747,16 @@ mod tests {
                      root.join("shader-replace/0123456789abcdef.compute.dxil"), root.join("streamline/sl.interposer.dll"), dll.clone()] {
             fs::write(file, b"fixture").unwrap();
         }
+        (cfg, root)
+    }
+
+    #[test]
+    fn private_mfg_toggle_keeps_xess_2x_and_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("Profile");
+        let (mut cfg, root) = mfg_fixture(&temp);
+        let ini = settings::path(&cfg.paths.data_dir);
+        let original = "[picture]\nframe_generator = xess\nframe_generation = 2x\nupscaler_mode = performance\n";
         fs::write(&ini, original).unwrap();
         for enabled in [false, true, false] {
             cfg.launch.use_mfg_unlocker = enabled;
@@ -2562,9 +2768,72 @@ mod tests {
             let cmd = prepare_command(&cfg, &root, Kind::Play).unwrap();
             let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
             assert_eq!(env("LARP_XESS_FG").and_then(|v| v.to_str()), Some("2"));
-            assert_eq!(env("LARP_MFG_UNLOCKER").map(Path::new), enabled.then_some(dll.as_path()));
+            assert!(env("LARP_MFG_UNLOCKER").is_none());
+            assert!(!root.join(MFG_UI_INI).exists());
             assert_eq!(fs::read_to_string(&ini).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn private_mfg_only_for_enabled_dlss_or_auto_at_play() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cfg, root) = mfg_fixture(&temp);
+        let ini = settings::path(&cfg.paths.data_dir);
+        let dll = root.join("mfg/MFGUnlocker.dll");
+        let overlay = root.join(MFG_UI_INI);
+        for (generator, count, opt_in, load) in [
+            ("dlss", "off", true, false),
+            ("dlss", "default", true, false),
+            ("fsr", "2x", true, false),
+            ("xess", "2x", true, false),
+            ("dlss", "3x", false, false),
+            ("dlss", "2x", true, true),
+            ("dlss", "3x", true, true),
+            ("default", "4x", true, true),
+        ] {
+            cfg.launch.use_mfg_unlocker = opt_in;
+            let source = format!("[picture]\nupscaler = dlss\nframe_generator = {generator}\nframe_generation = {count}\n");
+            fs::write(&ini, &source).unwrap();
+            let original = "[Overlay]\nFirstLaunchMenuShown=0\n";
+            fs::write(&overlay, original).unwrap();
+            let cmd = prepare_command(&cfg, &root, Kind::Play).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+            assert_eq!(env("LARP_MFG_UNLOCKER").map(Path::new), load.then_some(dll.as_path()), "{generator} {count}");
+            assert_eq!(env("LARP_XESS_FG").is_some(), generator == "xess");
+            assert!(env("LARP_DLSS_PATH").is_some());
+            assert!(env("LARP_STREAMLINE_DIR").is_some());
+            assert_eq!(fs::read_to_string(&overlay).unwrap() != original, load);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), source);
+            assert_eq!(cfg.launch.use_mfg_unlocker, opt_in);
+        }
+    }
+
+    #[test]
+    fn private_mfg_and_xess_honour_pending_generator_and_count_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut cfg, root) = mfg_fixture(&temp);
+        cfg.launch.use_mfg_unlocker = true;
+        let ini = settings::path(&cfg.paths.data_dir);
+        let source = "[picture]\nframe_generator = dlss\nframe_generation = 3x\n";
+        fs::write(&ini, source).unwrap();
+        let mut changes = Values::from([("frame_generator".into(), "xess".into()), ("frame_generation".into(), "2x".into())]);
+        let check = |values: &Values, mfg: bool, xess: Option<&str>| {
+            let cmd = prepare_command_with_changes(&cfg, &root, Kind::Play, values).unwrap();
+            let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v);
+            assert_eq!(env("LARP_MFG_UNLOCKER").is_some(), mfg);
+            assert_eq!(env("LARP_XESS_FG").and_then(|v| v.to_str()), xess);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), source);
+        };
+        check(&changes, false, Some("2"));
+        changes.remove("frame_generator");
+        changes.insert("frame_generation".into(), DEFAULT.into());
+        check(&changes, false, None);
+        changes.clear();
+        changes.insert("frame_generator".into(), "fsr".into());
+        check(&changes, false, None);
+        assert!(!root.join(MFG_UI_INI).exists());
+        changes.insert("frame_generator".into(), DEFAULT.into());
+        check(&changes, true, None);
     }
 
     #[test]
@@ -2627,7 +2896,7 @@ mod tests {
     /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
     fn prepare_command_literal_keys() -> Vec<String> {
         let source = include_str!("process.rs");
-        let start = source.find("fn prepare_command(").expect("prepare_command in process.rs");
+        let start = source.find("fn prepare_command_with_changes(").expect("prepare_command_with_changes in process.rs");
         // (up to its closing brace, the first line that is only `}`, whatever the line endings)
         let mut keys = Vec::new();
         let mut closed = false;

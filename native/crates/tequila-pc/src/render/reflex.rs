@@ -525,7 +525,9 @@ fn mark(to: To, frame: u64, kind: Kind) {
 }
 
 fn tick_begins() {
-    let Some(to) = api() else { return };
+    let to = api();
+    super::pace::before_input(to.is_some());
+    let Some(to) = to else { return };
     let given = GIVEN.load(Relaxed);
     let own = given & OWN != 0;
     // (Before the sleep: Streamline's is that of the frame the tick makes.)

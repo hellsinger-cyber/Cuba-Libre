@@ -1,0 +1,76 @@
+.runtime-screen {
+  height: 100%;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: clamp(12px, 3vh, 36px);
+  background: linear-gradient(105deg, #041521e8, #071e2a8c), url('./assets/malecon.webp') center / cover;
+}
+.runtime-panel {
+  width: min(800px, 100%);
+  border: 1px solid #82edd049;
+  background: linear-gradient(135deg, #0d3441fa, #071d2cfb);
+  border-radius: 22px;
+  padding: 18px 30px 24px;
+  box-shadow: 0 26px 80px #020e1a95;
+  color: #fff9e9;
+}
+.runtime-panel header, .runtime-panel footer, .runtime-options, .runtime-panel label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.runtime-panel header { justify-content: space-between; cursor: move; }
+.runtime-panel header img { width: 134px; height: 50px; object-fit: contain; pointer-events: none; }
+.runtime-panel h1 { margin: 12px 0 5px; font: 800 24px/1.3 var(--font-display); }
+.runtime-intro { color: #bdd5d8; max-width: 660px; font-size: 15px; }
+.runtime-panel button {
+  background: #103341;
+  border: 1px solid #456a75;
+  border-radius: 9px;
+  padding: 10px 18px;
+  color: #edf9f7;
+  font-weight: 700;
+}
+.runtime-panel button:enabled:hover { background: #214e5c; border-color: #86cbbb; }
+.runtime-panel button.runtime-close { background: none; border-color: transparent; padding: 0; width: 34px; font: 24px/32px var(--font-sans); }
+.runtime-options { margin: 18px 0 10px; flex-wrap: wrap; gap: 8px; }
+.runtime-options button { padding: 7px 14px; }
+.runtime-options button[aria-pressed="true"] { background: #14515a; border-color: #60d9c4; color: #b2fae9; }
+.runtime-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  overflow: auto;
+  height: clamp(144px, 100vh - 460px, 434px);
+  border: 1px solid #29515f;
+  border-radius: 10px;
+  padding: 17px 20px;
+  font: 400 15px/1.55 var(--font-sans);
+  background: #051923;
+  color: #e3edef;
+  scrollbar-color: #6a9ba3 transparent;
+}
+.runtime-panel label { cursor: pointer; margin: 16px 0; font-size: 15px; }
+.runtime-panel input[type="checkbox"] {
+  appearance: auto;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  cursor: pointer;
+  accent-color: #67ecd1;
+}
+.runtime-panel footer { justify-content: flex-end; flex-wrap: wrap; border-top: 1px solid #31515d; padding-top: 16px; }
+.runtime-panel button.runtime-agree { background: linear-gradient(105deg, #ffd276, #ff8659); border-color: transparent; color: #051923; min-width: 138px; }
+.runtime-panel button.runtime-agree:enabled:hover { background: #ffcb82; }
+.runtime-panel button:disabled { opacity: .48; }
+.runtime-panel :focus-visible { outline: 2px solid #ffda92 !important; outline-offset: 3px; }
+.runtime-error { color: #ffc0ae; user-select: text; overflow-wrap: anywhere; margin: 14px 0; }
+.runtime-blocked :is(.runtime-intro, .runtime-text, .runtime-options, label, .runtime-agree) { display: none; }
+@media (max-height: 640px) {
+  .runtime-panel { padding: 10px 22px 14px; }
+  .runtime-panel h1, .runtime-options, .runtime-panel label { margin-top: 8px; }
+  .runtime-panel header img { width: 108px; height: 38px; }
+  .runtime-panel footer { padding-top: 10px; }
+  .runtime-text { height: max(134px, 100vh - 398px); }
+}
