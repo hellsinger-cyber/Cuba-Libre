@@ -107,6 +107,7 @@ import './trophies/trophies.css'
 import './picker/picker.css'
 import './save-manager.css'
 import { createTrophiesPage } from './trophies/trophies'
+import { reviewRuntimeTerms } from './runtime-terms'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 
@@ -6235,7 +6236,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${cubaLogoUrl}" alt="Cuba Libre" draggable="false" />
                     <span class="teq-hero-fallback">Cuba Libre</span>
-                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · Stability HF3</span>
+                    <span class="cuba-edition" data-no-i18n>v${packageVersion} · Stability HF4</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>
@@ -6307,6 +6308,7 @@ async function detectHardware(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  if (!await reviewRuntimeTerms(app)) return
   document.documentElement.dataset.gameRunning = 'false'
   watchDom()
   // The rings around what has the focus: only for who uses the Tab key (tequila-ui.css).

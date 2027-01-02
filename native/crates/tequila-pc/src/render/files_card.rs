@@ -530,6 +530,51 @@ fn v45_tiny_fit(group: &[Option<Heap>], first: usize, bytes: u64, completed: u64
     choice
 }
 
+// HF4: an upload burst can consume the last continuous stretch just before
+// a multi-MiB texture arrives. Only improve a remaining first-fit choice.
+// The original placement and the alternative are inspected under the same
+// heap lock as take(). Neither a queue poll nor a new allocation is needed.
+fn hf4_fit(group: &[Option<Heap>], first: usize, bytes: u64, completed: u64, c: &Counts) -> Option<usize> {
+    let source = group.get(first)?.as_ref()?;
+    let spans = &source.stretches;
+    const MIN_GAIN: u64 = 1 << 20;
+    // take() consumes the shortest fitting gap, not necessarily longest.
+    if source.bytes != HEAP[1] || source.beside || source.pending || source.closing.is_some()
+        || source.spare || spans.longest < bytes + MIN_GAIN || spans.free.len() > 16 {
+        return None;
+    }
+    let old = spans.free.values().copied().filter(|&n| n >= bytes).min()?;
+    if old < bytes + MIN_GAIN { return None; }
+    c.hf4_probes.fetch_add(1, Relaxed);
+    // Only fill a gap at least 1 MiB smaller than the original, with at
+    // most 1 MiB left over. A later heap is eligible only if already busy.
+    let mut limit = (old - MIN_GAIN).min(bytes + MIN_GAIN);
+    let mut choice = None;
+    let mut left = 24;
+    for (n, slot) in group.iter().enumerate().skip(first + 1).take(48) {
+        let Some(h) = slot else { continue };
+        if h.beside || h.closing.is_some() || h.pending || h.spare || h.empty.is_some()
+            || h.used < h.bytes / 2 || (h.bytes != HEAP[1] && h.bytes != PRESSURE_HEAP)
+            || h.ready > completed || h.ready == u64::MAX || h.stretches.longest < bytes {
+            continue;
+        }
+        let mut fit = h.stretches.longest;
+        let gaps = &h.stretches.free;
+        if fit > limit && gaps.len() > 1 && gaps.len() <= left {
+            left -= gaps.len();
+            for &len in gaps.values() {
+                if len >= bytes { fit = fit.min(len); }
+            }
+        }
+        if fit <= limit {
+            if fit == bytes { return Some(n); }
+            choice = Some(n);
+            limit = fit - 1;
+        }
+    }
+    choice
+}
+
 #[cfg(test)]
 fn open_heap(heaps: &[Option<Heap>], beside: bool, bytes: u64, pack: bool, upload: bool, adaptive: bool) -> Option<(usize, Hole)> {
     find_heap(heaps, beside, bytes, pack, upload, adaptive, false, None)
@@ -1181,6 +1226,10 @@ pub(super) struct Counts {
     v45_probes: AtomicU64,
     v45_fits: AtomicU64,
     v45_bytes: AtomicU64,
+    hf4_probes: AtomicU64,
+    hf4_fits: AtomicU64,
+    hf4_burst_fits: AtomicU64,
+    hf4_bytes: AtomicU64,
     v46_row_hits: AtomicU64,
     v46_row_misses: AtomicU64,
     v46_row_fallbacks: AtomicU64,
@@ -1302,6 +1351,9 @@ pub(super) fn trace(line: &mut String) {
     // The bytes are placed uploads, not inferred VRAM savings.
     let _ = write!(line, " v40_gaps={} sum_v40_gap_probes={} sum_v40_gap_hits={} sum_v40_gap_kib={}",
         u8::from(card.gap_guard), n(&c.v40_gap_probes), n(&c.v40_gap_hits), n(&c.v40_gap_bytes) >> 10);
+    // Successful alternate placements and payload only, not inferred savings.
+    let _ = write!(line, " hf4_heaps={} sum_hf4_heap_probes={} sum_hf4_heap_fits={} sum_hf4_heap_burst_fits={} sum_hf4_heap_kib={}",
+        u8::from(card.hf4_heaps), n(&c.hf4_probes), n(&c.hf4_fits), n(&c.hf4_burst_fits), n(&c.hf4_bytes) >> 10);
     let Ok(heaps) = card.heaps.try_lock() else { return };
     let (mut local, mut other, mut free, mut span, mut pending) = (0u64,0u64,0u64,0u64,0u64);
     for h in heaps.iter().flatten().flatten() {
@@ -1340,6 +1392,7 @@ pub(super) struct Card {
     pressure_pool: bool,
     v43_reuse: bool,
     v45_heaps: bool,
+    hf4_heaps: bool,
     v46_rows: bool,
     gdeflate: OnceLock<Arc<Loader>>,
     move_wait: AtomicBool,
@@ -1410,6 +1463,7 @@ impl Card {
                 pressure_pool: super::dlss_inputs::says("CUBA_V42_PRESSURE"),
                 v43_reuse: super::dlss_inputs::says("CUBA_V43_REUSE"),
                 v45_heaps: super::dlss_inputs::says("CUBA_V45_HEAPS"),
+                hf4_heaps: super::dlss_inputs::says("CUBA_HF4_HEAPS"),
                 v46_rows: super::dlss_inputs::says("CUBA_V46_ROWS"),
                 gdeflate: OnceLock::new(),
                 move_wait: AtomicBool::new(false),
@@ -1585,10 +1639,17 @@ impl Card {
         let short = self.short.load(Relaxed);
         // Consult the cached, nonblocking governor only on the small-upload
         // path. Do not feed this signal to compaction or retirement.
-        let tiny_hint = if self.v43_reuse && self.reuse_heaps && enabled && kind == 1
+        let tiny_hint = if (self.v43_reuse || self.hf4_heaps) && self.reuse_heaps && enabled && kind == 1
             && bytes < (256 << 10) && request == Allocation::Upload && (short || tier >= 2)
             && v23_growth_enabled() { late_hint() } else { Default::default() };
-        let tiny = tiny_hint.pack_local && tiny_hint.mid_trim && tiny_hint.retire_early;
+        let tiny = self.v43_reuse && tiny_hint.pack_local && tiny_hint.mid_trim && tiny_hint.retire_early;
+        // Reuse the same cached WDDM sample. Before the first demotion,
+        // react to rapid growth. After it, require both sustained pressure
+        // and a fresh pair of samples confirming the cluster.
+        let signal = if bytes < (256 << 10) { tiny_hint } else { hint };
+        let hf4 = self.hf4_heaps && self.reuse_heaps && enabled && kind == 1
+            && request == Allocation::Upload && bytes <= (4 << 20)
+            && (signal.hf4_burst || (signal.demoted_pressure && signal.cluster && signal.pack_local));
         // A bounded best-fit search can preserve a large contiguous gap
         // for the next upload. Never change the placement of a relocation.
         let medium = guard && enabled && ((256 << 10)..(512 << 10)).contains(&bytes);
@@ -1630,7 +1691,12 @@ impl Card {
                 {
                     v45_tiny_fit(&heaps[kind], first, bytes, self.completed.load(Relaxed), &self.counts)
                 } else { None };
-                if let Some((n, packed)) = found.map(|(first, how)| (exact.or(alternate).unwrap_or(first), how))
+                let burst_fit = if hf4 && !full && !beside && exact.is_none() && alternate.is_none()
+                    && let Some((first, Hole::First)) = found
+                {
+                    hf4_fit(&heaps[kind], first, bytes, self.completed.load(Relaxed), &self.counts)
+                } else { None };
+                if let Some((n, packed)) = found.map(|(first, how)| (exact.or(alternate).or(burst_fit).unwrap_or(first), how))
                     && let Some(h) = &mut heaps[kind][n]
                     && let Some(at) = h.stretches.take(bytes)
                 {
@@ -1640,6 +1706,10 @@ impl Card {
                     } else if alternate.is_some() {
                         self.counts.v45_fits.fetch_add(1, Relaxed);
                         self.counts.v45_bytes.fetch_add(bytes, Relaxed);
+                    } else if burst_fit.is_some() {
+                        self.counts.hf4_fits.fetch_add(1, Relaxed);
+                        self.counts.hf4_bytes.fetch_add(bytes, Relaxed);
+                        if signal.hf4_burst { self.counts.hf4_burst_fits.fetch_add(1, Relaxed); }
                     }
                     if h.spare {
                         h.spare = false;
@@ -3657,6 +3727,117 @@ mod tests {
         assert_eq!(run(true, 320 << 20, false), old);
         println!("v43 burst fixture: baseline_mib={} reuse_mib={}", old >> 20, new >> 20);
         assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    #[test]
+    fn v46_hf4_burst_preserves_large_upload_without_growth() {
+        let gpu = Gpu::get().expect("HF4 texture placement requires D3D12");
+        let run = |enabled, burst, sustained, bytes, gap, index: usize, request| {
+            let mut inner = Arc::into_inner(v16_card(&gpu.device, true)).unwrap();
+            inner.residency = None;
+            inner.hf4_heaps = enabled;
+            inner.v43_reuse = true;
+            inner.v45_heaps = true;
+            let card = Arc::new(inner);
+            let fresh = super::super::governor::Hint {
+                hf4_burst: burst, demoted_pressure: sustained, guard_growth: true,
+                pack_local: sustained, cluster: sustained, mid_trim: sustained,
+                retire_early: sustained, ..Default::default()
+            };
+            let take = |n, how| card.take_with_late_hint(1, n, &Weak::new(), how, true, 2,
+                fresh, || fresh).unwrap().unwrap().1;
+            let large = take(16 << 20, Allocation::Upload);
+            let live = take(16 << 20, Allocation::Upload);
+            let mut busy = take(HEAP[1] - gap, Allocation::Upload);
+            assert_eq!(busy.heap, 1);
+            {
+                let mut heaps = lock(&card.heaps);
+                let slots = &mut heaps[1];
+                slots.resize_with(index + 1, || None);
+                slots.swap(1, index);
+                busy.heap = index;
+            }
+            card.give(large);
+            let small = take(bytes, request);
+            let next = take(large.bytes, Allocation::Upload);
+            let hit = enabled && (burst || sustained) && index <= 48 && request == Allocation::Upload
+                && (bytes >= (256 << 10) || v23_growth_enabled());
+            assert_eq!(small.heap == busy.heap, hit);
+            assert_eq!(next == large, hit);
+            assert_eq!(card.counts.hf4_fits.load(Relaxed), u64::from(hit));
+            assert_eq!(card.counts.hf4_bytes.load(Relaxed), u64::from(hit) * bytes);
+            assert_eq!(card.counts.hf4_burst_fits.load(Relaxed), u64::from(hit && burst));
+            assert_eq!(card.counts.moved.load(Relaxed), 0);
+            let calls = card.counts.v39_heap_sync_calls.load(Relaxed);
+            assert_eq!(calls, if hit { 2 } else { 3 });
+            let peak = card.memory().0;
+            assert_eq!(peak, calls * HEAP[1]);
+            for p in [small, next, live, busy] { card.give(p); }
+            card.empties();
+            assert_eq!(card.memory(), (0, 0));
+            (peak >> 20, calls)
+        };
+        let baseline = run(false, true, false, 2 << 20, 2560 << 10, 41, Allocation::Upload);
+        let packed = run(true, true, false, 2 << 20, 2560 << 10, 41, Allocation::Upload);
+        run(true, false, false, 2 << 20, 2560 << 10, 41, Allocation::Upload);
+        run(true, false, true, 2 << 20, 2560 << 10, 48, Allocation::Upload);
+        run(true, true, false, 2 << 20, 2560 << 10, 49, Allocation::Upload);
+        run(true, true, false, 128 << 10, 512 << 10, 1, Allocation::Upload);
+        run(true, true, false, 128 << 10, 512 << 10, 1, Allocation::OnlyFree);
+        run(true, true, false, 128 << 10, 512 << 10, 1, Allocation::Move);
+        println!("HF4 synthetic heap fixture (MiB, sync calls) baseline={baseline:?} packed={packed:?}");
+        assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+    }
+
+    #[test]
+    fn v46_hf4_fit_checks_actual_span_and_residency() {
+        let gpu = Gpu::get().expect("HF4 texture placement requires D3D12");
+        let mut inner = Arc::into_inner(v16_card(&gpu.device, true)).unwrap();
+        inner.residency = None;
+        let card = Arc::new(inner);
+        let take = |n| card.take(1, n, &Weak::new(), Allocation::Upload).unwrap().unwrap().1;
+        let large = take(12 << 20);
+        let a = take(20 << 20);
+        let gap = take(1 << 20);
+        let b = take(27 << 20);
+        // Keep the first heap full until the second one is created.
+        card.give(large);
+        card.give(gap);
+        {
+            let mut heaps = lock(&card.heaps);
+            let group = &mut heaps[1];
+            let find = |g: &[Option<Heap>], done| hf4_fit(g, 0, 512 << 10, done, &card.counts);
+            fn slot(g: &mut [Option<Heap>]) -> &mut Heap { g[1].as_mut().unwrap() }
+            assert_eq!(find(group, 0), Some(1));
+            slot(group).ready = 7;
+            assert_eq!(find(group, 6), None);
+            assert_eq!(find(group, 7), Some(1));
+            slot(group).ready = u64::MAX;
+            assert_eq!(find(group, u64::MAX), None);
+            slot(group).ready = 0;
+            slot(group).pending = true;
+            assert_eq!(find(group, 0), None);
+            slot(group).pending = false;
+            slot(group).closing = Some(Instant::now());
+            assert_eq!(find(group, 0), None);
+            slot(group).closing = None;
+            slot(group).spare = true;
+            assert_eq!(find(group, 0), None);
+            slot(group).spare = false;
+            slot(group).beside = true;
+            assert_eq!(find(group, 0), None);
+            slot(group).beside = false;
+            group.swap(0, 1);
+            // The first heap now has a 1 MiB gap before a larger tail.
+            // A 512 KiB request cannot preserve another MiB there.
+            let prior = card.counts.hf4_probes.load(Relaxed);
+            assert_eq!(find(group, 0), None);
+            assert_eq!(card.counts.hf4_probes.load(Relaxed), prior);
+            group.swap(0, 1);
+        }
+        for p in [a, b] { card.give(p); }
+        card.empties();
+        assert_eq!(card.memory(), (0, 0));
     }
 
     #[test]

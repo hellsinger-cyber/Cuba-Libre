@@ -1,4 +1,4 @@
-# Build Cuba Libre v4.6.0 Stability HF3 on Windows
+# Build Cuba Libre v4.6.0 Stability HF4 on Windows
 
 For the ready-to-run Windows package, follow [INSTALL.md](INSTALL.md). These steps are for developers rebuilding from the v4.6.0 source.
 
@@ -31,7 +31,7 @@ powershell.exe -NoProfile -File .\scripts\Build-Windows.ps1 -OutputDirectory C:\
 
 The script does not launch a game, create a release on GitHub, sign an application or upload anything. Builds use the locked dependencies in all three Rust workspaces and the launcher npm lockfile. A different build ID, SDK or toolchain can produce different binary hashes.
 
-## HF3 packaging
+## HF4 packaging
 
 The Windows release includes the x64 DirectStorage 1.4 runtime. The default source build downloads only Agility, XeSS and SDL3. To include Fast-Stream when building from source, supply a clean runtime folder with `-RuntimeSource`. The unmodified `Play` directory from this release is suitable. The packaging script checks the additional files against `packaging/directstorage.json` and includes them in `FILES.sha256`. If the DirectStorage folder is missing, the renderer can use ordinary reads.
 
@@ -61,6 +61,20 @@ For a controlled comparison, keep workers on Auto and async compute enabled. Set
 | `LARP_PC_JOBS_OPT2=0` | Always count polling workers. HF3 skips the shared counter only for the implicit unlimited 30 µs schedule. Manual and mixed schedules retain the counter. |
 
 The Native log reports `v46_views`, `v46_rows`, `v46_async_copy_batches` and `v46_async_copy_calls_saved`. The cumulative `sum_v46_row_hits`, `sum_v46_row_misses` and `sum_v46_row_fallbacks` count upload layout decisions. A hit still reads and converts the current pixels. These counters do not measure disk cache hits or FPS.
+
+### HF4 diagnostics
+
+The default path uses existing hardware and residency checks. For an isolated A/B test, set just one of these variables to `0` in the launch environment and restart the launcher. Remove the variable before the next test. No settings file edits are needed.
+
+| Optional variable | Scope | Counters to compare |
+| --- | --- | --- |
+| `CUBA_HF4_BURST=0` | Disable the early growth signal. Leave prior pressure thresholds intact. | `hf4_burst`, `hf4_samples`, `hf4_starts`, `hf4_before_demotion` |
+| `CUBA_HF4_HEAPS=0` | Disable the additional search for smaller gaps in local texture heaps. | `sum_hf4_heap_probes`, `sum_hf4_heap_fits`, `sum_hf4_heap_burst_fits`, `sum_hf4_heap_kib` |
+| `CUBA_HF4_OM=0` | Disable HF4 output binding reuse. | `hf4_depth_saved`, `hf4_colour_rebind_saved`, `hf4_six_saved` |
+
+The Windows memory sampler needs fresh data. On supported NVIDIA cards reporting at least 7 GiB and less than 9 GiB, it looks for two demand increases of at least 8 MiB each within 500 ms, with a net rise of at least 64 MiB, a corresponding loss of at least 64 MiB of headroom and less than 768 MiB left. A lower budget by itself cannot trigger that signal. For eligible local uploads up to 4 MiB, the allocator checks up to 48 subsequent positions for a tighter gap. This extra CPU work can pay off when a larger upload follows. Existing placement and completion checks still apply.
+
+Use differences of cumulative `sum_` fields. The KiB field counts bytes placed in tighter gaps. It cannot be used to calculate memory saved. The six-target count is a subset of the color rebind count. Compare the results with [HF4 validation](docs/cuba-libre/hf4-validation.md).
 
 ### HF3 runtime checks
 

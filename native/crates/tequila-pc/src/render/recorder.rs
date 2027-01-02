@@ -296,6 +296,10 @@ counts! {
     repeated_targets,
     colour_checks,
     colour_skipped,
+    hf4_depth_checks,
+    hf4_depth_saved,
+    hf4_rebind_saved,
+    hf4_six_saved,
     draw_table_retained,
     draw_slice_checks,
     draw_slice_hits,
@@ -638,7 +642,11 @@ impl Renderer {
                 n(&c.dispatch_copy_batches), n(&c.dispatch_copy_calls_saved), n(&c.dispatch_mask_tables),
                 n(&c.dispatch_mask_words), n(&c.dispatch_table_retained))
             + &format!(" ; v46_async_copy_batches={} v46_async_copy_calls_saved={}",
-                n(&c.async_copy_batches), n(&c.async_copy_saved)) + &self.shelf.line() + &vipt::line()
+                n(&c.async_copy_batches), n(&c.async_copy_saved))
+            + &format!(" ; hf4_om={} hf4_depth_checks={} hf4_depth_saved={} hf4_colour_rebind_saved={} hf4_six_saved={}",
+                u8::from(super::dlss_inputs::says("CUBA_V27_COLOUR") && super::dlss_inputs::says("CUBA_HF4_OM")),
+                n(&c.hf4_depth_checks), n(&c.hf4_depth_saved), n(&c.hf4_rebind_saved), n(&c.hf4_six_saved))
+            + &self.shelf.line() + &vipt::line()
     }
 }
 
@@ -1033,6 +1041,11 @@ impl ColourBinding {
     fn repeats(self, previous: Option<Self>, stable: bool) -> bool {
         stable && self.count != 0 && previous == Some(self)
     }
+
+    #[inline]
+    fn depth_repeats(self, previous: Option<Self>, stable: bool) -> bool {
+        stable && self.count == 0 && self.depth.is_some() && previous == Some(self)
+    }
 }
 
 /// The fixed state the list has.
@@ -1277,6 +1290,7 @@ pub(crate) struct Recorder {
     async_copy: bool,
     trim_stencil: bool,
     colour_reuse: bool,
+    hf4_om: bool,
     draw_reuse: bool,
     draw_masks: bool,
     slice_reuse: bool,
@@ -1396,6 +1410,7 @@ impl Recorder {
             async_copy,
             trim_stencil: !compute_queue && super::dlss_inputs::says("CUBA_V37_STENCIL"),
             colour_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V27_COLOUR"),
+            hf4_om: !compute_queue && super::dlss_inputs::says("CUBA_HF4_OM"),
             draw_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V28_DRAW"),
             draw_masks: !compute_queue && super::dlss_inputs::says("CUBA_V38_DRAW"),
             slice_reuse: !compute_queue && super::dlss_inputs::says("CUBA_V29_DRAW"),
@@ -2681,17 +2696,34 @@ impl Recorder {
                     Some(t.at)
                 }
             };
-            let same = if self.colour_reuse && colours != 0 {
+            // The output-merger descriptors stay bound on this list across a
+            // texture transition. The layout tracker may still have work to
+            // do. Never use the redundant OM call as proof of a settled layout.
+            let (same, settled) = if self.colour_reuse && (colours != 0 || (self.hf4_om && depth.is_some())) {
                 let next = ColourBinding { count: colours, handles: handles.map(|h| h.ptr), depth: depth.map(|h| h.ptr) };
                 self.fixed.colour = Some(next);
-                self.tally.colour_checks += 1;
-                next.repeats(previous, stable) && self.tracker.settled_on(&self.bound)
+                let repeated = if colours == 0 {
+                    self.tally.hf4_depth_checks += 1;
+                    next.depth_repeats(previous, stable)
+                } else {
+                    self.tally.colour_checks += 1;
+                    next.repeats(previous, stable)
+                };
+                let settled = repeated && self.tracker.settled_on(&self.bound);
+                let same = settled || (repeated && self.hf4_om && self.tracker.same_targets(&self.bound));
+                if same && colours == 0 {
+                    self.tally.hf4_depth_saved += 1;
+                } else if same && !settled {
+                    self.tally.hf4_rebind_saved += 1;
+                    self.tally.hf4_six_saved += u64::from(colours == 6);
+                } else if settled {
+                    self.tally.colour_skipped += 1;
+                }
+                (same, settled)
             } else {
-                false
+                (false, false)
             };
-            if same {
-                self.tally.colour_skipped += 1;
-            } else {
+            if !same {
                 // SAFETY: descriptors of our own heaps, read during the call.
                 unsafe {
                     list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
@@ -2701,9 +2733,9 @@ impl Recorder {
             if rr::on() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
-            // 'same' proves settled_on for these exact planes. No tracker mutation
-            // since that check. bind would walk them again and immediately return.
-            if same && self.draw_reuse {
+            // Only a settled match can skip the layout walk. After a
+            // transition bind() must restore every plane and emit its barriers.
+            if settled && self.draw_reuse {
                 self.tally.draw_target_walks_saved += 1;
                 return Ok(());
             }

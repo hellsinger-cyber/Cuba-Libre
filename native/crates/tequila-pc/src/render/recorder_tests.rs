@@ -1850,6 +1850,75 @@ fn the_sums_of_the_exposure_wait_for_their_empty_histogram() {
 }
 
 #[test]
+fn v46_hf4_depth_binding_requires_stable_slots_and_a_live_depth_view() {
+    let a = ColourBinding { count: 0, handles: [0; 8], depth: Some(31) };
+    assert!(a.depth_repeats(Some(a), true));
+    assert!(!a.depth_repeats(Some(a), false));
+    assert!(!a.depth_repeats(None, true));
+    assert!(!a.depth_repeats(Some(ColourBinding { depth: Some(32), ..a }), true));
+    let empty = ColourBinding { depth: None, ..a };
+    assert!(!empty.depth_repeats(Some(empty), true));
+    let colour = ColourBinding { count: 1, ..a };
+    assert!(!colour.depth_repeats(Some(colour), true));
+}
+
+#[test]
+fn v46_hf4_om_keeps_clear_and_six_target_transitions_on_the_device() {
+    let Some(mut d) = Desk::new("hf4-om", &[], &[]) else { return };
+    let (depth, obj, _) = d.texture(40, DEPTH, 1, false, 0);
+    let deep = d.onto(depth, obj, true, None);
+    let tested = d.onto(depth, obj, true, Some([40, 3, 1, 0, 0, 0]));
+    let tracker = d.m.take(0x200);
+    put(tracker + 0x84, 0.5f32);
+    let trackers = d.m.of([tracker]);
+    put(d.r.engine.trackers, trackers);
+    let colours: [usize; 6] = std::array::from_fn(|_| {
+        let (tex, obj, _) = d.texture(28, TARGET, 1, false, 0);
+        d.onto(tex, obj, false, None)
+    });
+    let enabled = d.rec.colour_reuse && d.rec.hf4_om;
+    d.set(at::DEPTH, deep);
+    d.set(at::TARGET_COUNT, 0u32);
+    // SAFETY: this test owns the context, descriptors and list. Simulate
+    // target dirty flags even when the descriptor contents have not changed.
+    unsafe {
+        d.rec.clear(0, true, false);
+        d.rec.targets_of = None;
+        d.rec.clear(0, true, false);
+        assert_eq!(d.count(|c| &c.clears), 2);
+        assert_eq!(d.rec.tally.hf4_depth_saved, u64::from(enabled));
+        let list = d.rec.list();
+        d.set(at::DEPTH, tested);
+        d.rec.bind_targets(&list).unwrap();
+        d.rec.tracker.emit_said(&list);
+        assert_eq!(d.rec.tally.hf4_depth_saved, u64::from(enabled));
+        d.set(at::TARGETS, colours);
+        d.set(at::TARGET_COUNT, 6u32);
+        d.rec.bind_targets(&list).unwrap();
+        d.rec.tracker.emit_said(&list);
+        let b = &d.rec.bound[0];
+        d.rec.tracker.state(&b.tex, b.range, false, true);
+        d.rec.tracker.emit_said(&list);
+        assert!(!d.rec.tracker.settled_on(&d.rec.bound));
+        let before = d.rec.tracker.counts.textures;
+        d.rec.targets_of = None;
+        d.rec.bind_targets(&list).unwrap();
+        d.rec.tracker.emit_said(&list);
+        assert!(d.rec.tracker.settled_on(&d.rec.bound));
+        assert_eq!(d.rec.tracker.counts.textures, before + 1);
+        assert_eq!(d.rec.tally.hf4_rebind_saved, u64::from(enabled));
+        assert_eq!(d.rec.tally.hf4_six_saved, u64::from(enabled));
+        d.rec.end();
+        assert!(d.rec.begin());
+        assert!(d.rec.fixed.colour.is_none());
+        assert!(d.rec.targets_of.is_none());
+        d.rec.end();
+    }
+    println!("HF4 OM enabled={enabled} depth_saved={} six_saved={} clears=2", d.count(|c| &c.hf4_depth_saved), d.count(|c| &c.hf4_six_saved));
+    d.quiet();
+}
+
+#[test]
 fn v29_graphics_srv_slices_keep_raw_shifts_in_the_device_ring() {
     use super::super::plan::TableView;
     let Some(mut d) = Desk::new("v29-srv-slices", &[], &[]) else { return };

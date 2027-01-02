@@ -1,11 +1,11 @@
 # Cuba Libre · Third-Party & Upstream Attribution
 
-Cuba Libre v4.6.0 Stability HF3 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
+Cuba Libre v4.6.0 Stability HF4 builds on Tequila Private R21 (47fb312b) and the original [Tequila project](https://github.com/recompdev/tequila). The Cuba Libre changes include the portable launcher, identity, per-install profile setup, release packaging and R21 rendering refinements. Tequila Engine Optimizations retains its original attribution. See [third-party notices](THIRD-PARTY-NOTICES.md) for the accompanying libraries and fonts.
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
 In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
 
-## v4.6.0 Stability HF3 technical references
+## v4.6.0 Stability HF4 technical references
 
 Cuba Libre adapts selected public Native code from [Ememas07/tequila v1.2.0-rc2](https://github.com/Ememas07/tequila/tree/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42) at commit `d0396d1eb9095c14f2454ae4d34975c5cf2e4e42`, under GPL-3.0-or-later. See the [upstream changelog](https://github.com/Ememas07/tequila/blob/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42/CHANGELOG.md) and [upstream attribution](https://github.com/Ememas07/tequila/blob/d0396d1eb9095c14f2454ae4d34975c5cf2e4e42/ATTRIBUTION.md).
 
@@ -23,7 +23,9 @@ The Cuba Libre HF2 and HF3 changes cover the Fast-Stream loading guard and file 
 
 ### Microsoft DirectStorage
 
-The Windows HF3 package uses [Microsoft.Direct3D.DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) for Windows x64. Keep the following files together under `Play/native/DirectStorage/`.
+HF4 adds a Cuba Libre memory growth signal, a bounded search for smaller texture gaps and D3D12 output binding reuse in the Native renderer. It extends the existing Windows memory sampler and resource tracking. HF3’s startup priorities remain in place.
+
+The Windows HF4 package uses [Microsoft.Direct3D.DirectStorage 1.4.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.4.0) for Windows x64. Keep the following files together under `Play/native/DirectStorage/`.
 
 | Files | Source and terms |
 | --- | --- |

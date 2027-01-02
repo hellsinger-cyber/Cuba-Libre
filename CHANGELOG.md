@@ -1,5 +1,16 @@
 # Cuba Libre changes
 
+## v4.6.0 Stability HF4
+
+**2 January 2027 · Windows x64 Native prerelease** · [Test notes](docs/cuba-libre/hf4-validation.md) · [Credits](ATTRIBUTION.md)
+
+- Show the [Microsoft runtime terms](INSTALL.md#microsoft-runtime-terms) before the launcher opens. Remember acceptance locally per Windows account and ask again when the terms change.
+- Retain the HF2 fix for a Fast-Stream loading crash. Cache files stay open until the GPU finishes reading them.
+- Detect rapid growth in local memory demand on eligible 8 GB NVIDIA cards. Use fresh Windows samples to prioritize texture space that is already safe to reclaim.
+- Check nearby texture heaps for smaller gaps during rapid growth or sustained displacement. Keep the existing memory budget, GPU completion checks and texture detail.
+- Skip redundant D3D12 output bindings for identical depth and color views. Retain clears, draws and required state transitions.
+- Add separate diagnostic counters and A/B switches. Keep HF3’s shader recipe, startup priorities, cache formats and graphics settings. A matched gameplay comparison is still pending.
+
 ## v4.6.0 Stability HF3
 
 **1 January 2027 · Windows x64 Native prerelease** · [Test notes](docs/cuba-libre/hf3-validation.md) · [Credits](ATTRIBUTION.md)
@@ -18,7 +29,7 @@
 
 **Modified by the Cuba Libre project on 1 January 2027.** This was an intermediate development build. HF2 changed the default Fast-Stream setting to Off.
 
-This Native hotfix keeps the v4.6.0 SSA optimizations, fog tuning and reference profile. See [what to test](RELEASE-NOTES.md#verify-hf3) and [source credits](ATTRIBUTION.md).
+This Native hotfix keeps the v4.6.0 SSA optimizations, fog tuning and reference profile. See [what to test](RELEASE-NOTES.md#verify-hf4) and [source credits](ATTRIBUTION.md).
 
 - Added the DirectStorage 1.4 Fast-Stream texture cache with an initial 8 GiB request, disk and mod checks, and fallback to ordinary reads. Full mode fills during gameplay.
 - Added optional VIPT 0.4.2 path tracing with a split comparison and DXGI budget checks. The default is Off.

@@ -28,6 +28,7 @@ mod process {
     include!("process.rs");
     mod tests_launch;
 }
+mod runtime_terms;
 mod runtimes;
 mod saves;
 mod settings;
@@ -855,6 +856,45 @@ fn public_install_refuses_to_write_above_a_loose_executable() {
     assert!(!dir.path().join("Profile").exists());
 }
 
+// No launcher commands or profile initialization until this Windows user has
+// accepted the exact terms in the extracted package.
+#[tauri::command]
+fn runtime_terms(app: AppHandle, accepted_revision: Option<String>) -> Reply<Option<runtime_terms::Review>> {
+    reply((|| {
+        if app.try_state::<Launcher>().is_some() {
+            return Ok(None);
+        }
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().context("Missing Cuba Libre installation folder")?;
+        let receipts = app.path().local_data_dir()?.join("Cuba Libre").join("RuntimeTerms");
+        let review = runtime_terms::load(&root.join("Play"))?;
+        if !review.admitted(&receipts, accepted_revision.as_deref())? {
+            return Ok(Some(review));
+        }
+        app.manage(Launcher {
+            base: public_profile(&exe)?,
+            operations: Arc::default(),
+            settings_io: Arc::default(),
+            runner: process::Runner::default(),
+            discord: discord_rpc::DiscordRpcService::inert(),
+        });
+        Ok(None)
+    })())
+}
+
+type Request = tauri::ipc::Invoke<tauri::Wry>;
+
+fn after_terms(handler: impl Fn(Request) -> bool) -> impl Fn(Request) -> bool {
+    move |invoke| {
+        let ready = invoke.message.webview_ref().try_state::<Launcher>().is_some();
+        if !runtime_terms::allows(invoke.message.command(), ready) {
+            invoke.resolver.reject("Review the Microsoft runtime terms before continuing.");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
@@ -863,16 +903,23 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let exe = std::env::current_exe()?;
-            let base = public_profile(&exe)?;
-            let webview_data = base.join("webview");
-            let discord = discord_rpc::DiscordRpcService::inert();
-            app.manage(Launcher {
-                base,
-                operations: Arc::default(),
-                settings_io: Arc::default(),
-                runner: process::Runner::default(),
-                discord,
-            });
+            let root = exe.parent().context("Missing Cuba Libre installation folder")?;
+            if !root.join("Play").is_dir() {
+                return Err("Extract Cuba Libre.exe and the entire Play folder together.".into());
+            }
+            // A fresh laptop install needs Profile to be absent until the
+            // preset is seeded. Declining must not create a partial profile.
+            let profile = config::writable_dir(&root.join("Profile"))?;
+            let webview_data = if profile.try_exists()? {
+                let path = profile.join("webview");
+                fs::create_dir_all(&path)?;
+                path
+            } else {
+                let fresh = tempfile::Builder::new().prefix("cuba-first-run-").tempdir()?;
+                let path = fresh.path().to_owned();
+                app.manage(fresh);
+                path
+            };
             let window = &app.config().app.windows[0];
             let win = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
@@ -883,12 +930,13 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let state = window.state::<Launcher>();
+                let Some(state) = window.try_state::<Launcher>() else { return };
                 state.discord.shutdown();
                 let _ = state.runner.stop();
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(after_terms(tauri::generate_handler![
+            runtime_terms,
             bootstrap,
             hardware_info,
             check_path,
@@ -947,7 +995,7 @@ fn main() {
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,
-        ])
+        ]))
         .run(tauri::generate_context!())
         .expect("Cuba Libre failed to start");
 }

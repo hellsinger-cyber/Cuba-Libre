@@ -753,7 +753,7 @@ impl Tracker {
         true
     }
 
-    fn same_targets(&self, targets: &[Bound]) -> bool {
+    pub(super) fn same_targets(&self, targets: &[Bound]) -> bool {
         self.bound.len() == targets.len()
             && self.bound.iter().zip(targets).all(|(a, b)| a.tex.id == b.tex.id && a.range == b.range && a.layout == b.layout)
     }

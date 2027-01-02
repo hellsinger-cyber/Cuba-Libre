@@ -67,7 +67,7 @@ for (const n of ['tequila_native.dll', 'tequila-native.exe', 'D3D12Core.dll', 'r
 const pins = require('../packaging/runtimes.json')
 for (const [name, hash] of Object.entries(pins)) put('Play/' + name, p.join(runtimes, name), hash)
 put('Play/native/D3D12/D3D12Core.dll', p.join(runtimes, 'D3D12/D3D12Core.dll'), pins['D3D12/D3D12Core.dll'])
-// HF3 can also be packaged without Fast-Stream. If supplied, the x64
+// HF4 can also be packaged without Fast-Stream. If supplied, the x64
 // DirectStorage runtime and its accompanying notices must match the pinned set.
 const ds = p.join(runtimes, 'native', 'DirectStorage')
 if (fs.existsSync(ds)) {
@@ -76,7 +76,7 @@ if (fs.existsSync(ds)) {
   }
 }
 for (const name of ['RELEASE-NOTES.md', 'docs/cuba-libre/major-update.png', 'docs/cuba-libre/save-manager.png',
-  'docs/cuba-libre/hf3-validation.md', 'docs/cuba-libre/v3.1.0-validation.md',
+  'docs/cuba-libre/hf4-validation.md', 'docs/cuba-libre/hf3-validation.md', 'docs/cuba-libre/v3.1.0-validation.md',
   'native/crates/tequila-pc/shaders/vipt/README.md']) {
   put(name, p.join(root, name))
 }
